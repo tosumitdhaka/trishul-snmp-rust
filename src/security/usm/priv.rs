@@ -12,7 +12,7 @@ use cfb_mode::{Decryptor as CfbDecryptor, Encryptor as CfbEncryptor};
 use des::TdesEde3;
 use des::cipher::generic_array::GenericArray;
 use des::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, ProtocolError};
 use crate::security::usm::PrivProtocol;
@@ -192,7 +192,7 @@ fn aes_cfb_dispatch(
         ))));
     }
     let iv = aes_iv(boots, time, salt);
-    let mut buf = data.to_vec();
+    let mut buf = Zeroizing::new(data.to_vec());
     match (key_length, decrypt) {
         (16, false) => {
             CfbEncryptor::<Aes128>::new_from_slices(key, &iv)
@@ -230,7 +230,7 @@ fn aes_cfb_dispatch(
             ))));
         }
     }
-    Ok(buf)
+    Ok(std::mem::take(&mut *buf))
 }
 
 /// AES-CFB encryption (RFC 3826).
@@ -306,10 +306,10 @@ fn cbc_ede_encrypt(key: &[u8; 24], iv: &[u8; 8], data: &[u8]) -> Vec<u8> {
 }
 
 /// 3DES-EDE-CBC decrypt: `P[i] = D(C[i]) ^ C[i-1]`.
-fn cbc_ede_decrypt(key: &[u8; 24], iv: &[u8; 8], data: &[u8]) -> Vec<u8> {
+fn cbc_ede_decrypt(key: &[u8; 24], iv: &[u8; 8], data: &[u8]) -> Zeroizing<Vec<u8>> {
     let cipher = TdesEde3::new_from_slice(key).expect("24-octet 3DES key");
     let mut prev = GenericArray::clone_from_slice(iv);
-    let mut out = Vec::with_capacity(data.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(data.len()));
     for chunk in data.chunks(8) {
         let mut block = GenericArray::clone_from_slice(chunk);
         let ciphertext_block = block;
@@ -319,6 +319,7 @@ fn cbc_ede_decrypt(key: &[u8; 24], iv: &[u8; 8], data: &[u8]) -> Vec<u8> {
         }
         prev = ciphertext_block;
         out.extend_from_slice(&block);
+        block.as_mut_slice().zeroize();
     }
     out
 }
@@ -365,7 +366,7 @@ pub fn tripledes_decrypt(
             .map_err(|_| Error::Protocol(ProtocolError::new("3DES key material truncated")))?,
     );
     let iv = xor8(&key_material[24..32], salt);
-    let padded: Zeroizing<Vec<u8>> = Zeroizing::new(cbc_ede_decrypt(&des_key, &iv, ciphertext));
+    let padded: Zeroizing<Vec<u8>> = cbc_ede_decrypt(&des_key, &iv, ciphertext);
     match ber_extent(&padded) {
         Some(extent) if extent <= padded.len() => Ok(padded[..extent].to_vec()),
         _ => Ok(padded.to_vec()),

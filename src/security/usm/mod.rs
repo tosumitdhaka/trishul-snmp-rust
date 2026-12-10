@@ -511,10 +511,12 @@ impl UsmModel {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.handle_report(&pdu, &view, data, &mut state) {
-                return UnwrapOutcome::EngineRecoveryPending;
+            match self.handle_report(&pdu, &view, data, &mut state) {
+                Ok(true) => return UnwrapOutcome::EngineRecoveryPending,
+                Ok(false) => return UnwrapOutcome::NotForUs,
+                Err(Error::Protocol(err)) => return UnwrapOutcome::Malformed(err),
+                Err(_) => return UnwrapOutcome::NotForUs,
             }
-            return UnwrapOutcome::NotForUs;
         }
         if actual_auth {
             let mut state = self
@@ -617,11 +619,21 @@ impl UsmModel {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.priv_key(engine_id, &mut state)?
         };
+        let boots = u32::try_from(engine_boots).map_err(|_| {
+            Error::Protocol(ProtocolError::new(format!(
+                "negative engine_boots in decrypt_scoped_pdu: {engine_boots}"
+            )))
+        })?;
+        let time = u32::try_from(engine_time).map_err(|_| {
+            Error::Protocol(ProtocolError::new(format!(
+                "negative engine_time in decrypt_scoped_pdu: {engine_time}"
+            )))
+        })?;
         privacy::decrypt_for_protocol(
             &key,
             msg_data,
-            engine_boots.max(0) as u32,
-            engine_time.max(0) as u32,
+            boots,
+            time,
             priv_params,
             self.user.priv_protocol,
         )
@@ -805,17 +817,27 @@ impl UsmModel {
         view: &crate::codec::v3::V3Message,
         data: &[u8],
         state: &mut UsmEngineState,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         let is_time_window = pdu
             .varbinds
             .iter()
             .any(|varbind| varbind.oid.arcs() == NOT_IN_TIME_WINDOWS_OID);
         if !is_time_window {
-            return false;
+            return Ok(false);
         }
         let engine_id = view.usm_params.engine_id.clone();
-        let engine_boots = view.usm_params.engine_boots.max(0) as u32;
-        let engine_time = view.usm_params.engine_time.max(0) as u32;
+        let engine_boots = u32::try_from(view.usm_params.engine_boots).map_err(|_| {
+            Error::Protocol(ProtocolError::new(format!(
+                "negative engine_boots in REPORT: {}",
+                view.usm_params.engine_boots
+            )))
+        })?;
+        let engine_time = u32::try_from(view.usm_params.engine_time).map_err(|_| {
+            Error::Protocol(ProtocolError::new(format!(
+                "negative engine_time in REPORT: {}",
+                view.usm_params.engine_time
+            )))
+        })?;
         state.adopt_engine_state(
             engine_id.clone(),
             engine_boots,
@@ -829,7 +851,7 @@ impl UsmModel {
             engine_boots,
             engine_time,
         });
-        true
+        Ok(true)
     }
 
     // ── key derivation ─────────────────────────────────────────────────────

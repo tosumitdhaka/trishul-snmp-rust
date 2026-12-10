@@ -442,7 +442,9 @@ impl RawBody {
         let request_id_i32 = i32::try_from(self.request_id).map_err(|_| {
             ProtocolError::new(format!("request-id {} out of i32 range", self.request_id))
         })?;
-        let request_id = u32::try_from(request_id_i32).unwrap_or(request_id_i32 as u32);
+        let request_id = u32::try_from(request_id_i32).map_err(|_| {
+            ProtocolError::new(format!("request-id {request_id_i32} cannot be negative"))
+        })?;
         let error_status = i32::try_from(self.error_status).map_err(|_| {
             ProtocolError::new(format!(
                 "error-status {} out of i32 range",

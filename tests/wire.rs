@@ -1013,3 +1013,18 @@ fn decode_message_enforces_v1_v2c_pdu_and_value_compatibility() {
         );
     }
 }
+
+#[test]
+fn decode_pdu_rejects_negative_request_id() {
+    // GetRequest (0xa0) with request-id = -1 (02 01 ff), error-status = 0, error-index = 0, empty varbinds
+    let pdu_bytes = hex("a00b0201ff0201000201003000");
+    let msg_bytes = [
+        vec![0x30, (3 + 8 + pdu_bytes.len()) as u8],
+        hex("020101"),           // v2c
+        hex("04067075626c6963"), // "public"
+        pdu_bytes,
+    ]
+    .concat();
+    let err = decode_message(&msg_bytes).unwrap_err();
+    assert!(err.to_string().contains("cannot be negative"), "{err}");
+}

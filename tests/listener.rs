@@ -1031,7 +1031,7 @@ async fn v3_listener_accepts_higher_boots_reboot() {
 }
 
 #[tokio::test]
-async fn v3_listener_does_not_ack_replayed_inform() {
+async fn v3_listener_rejects_out_of_window_inform_with_report() {
     // RFC 3414 §3.2.7a: InformRequest timeliness is validated against the
     // listener's local (engine_boots, engine_time) ±150 s window. Out-of-window
     // informs are rejected with an authNoPriv usmStatsNotInTimeWindows REPORT
