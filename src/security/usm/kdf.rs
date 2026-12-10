@@ -8,40 +8,56 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, ProtocolError};
 
-/// USM authentication protocols (RFC 3414 MD5/SHA-1 + RFC 7860 SHA-2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AuthProtocol {
-    /// No authentication.
-    None,
-    /// HMAC-MD5-96.
-    Md5,
-    /// HMAC-SHA-1-96.
-    Sha1,
-    /// HMAC-SHA-224-128 (RFC 7860).
-    Sha224,
-    /// HMAC-SHA-256-192 (RFC 7860).
-    Sha256,
-    /// HMAC-SHA-384-256 (RFC 7860).
-    Sha384,
-    /// HMAC-SHA-512-384 (RFC 7860).
-    Sha512,
+macro_rules! define_auth_protocols {
+    ($($(#[$meta:meta])* $variant:ident => ($name:literal, $key_len:expr, $tag_len:expr)),* $(,)?) => {
+        /// USM authentication protocols (RFC 3414 MD5/SHA-1 + RFC 7860 SHA-2).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum AuthProtocol {
+            $($(#[$meta])* $variant,)*
+        }
+
+        impl AuthProtocol {
+            /// Protocol label used in diagnostics and error messages.
+            #[inline]
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+
+            #[inline]
+            const fn localized_key_length(self) -> usize {
+                match self {
+                    $(Self::$variant => $key_len,)*
+                }
+            }
+
+            #[inline]
+            const fn tag_length(self) -> usize {
+                match self {
+                    $(Self::$variant => $tag_len,)*
+                }
+            }
+        }
+    };
 }
 
-impl AuthProtocol {
-    /// The reference's `AuthProtocol.X.name` label (used in error messages,
-    /// e.g. notify/v3.py:319).
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::None => "NONE",
-            Self::Md5 => "MD5",
-            Self::Sha1 => "SHA1",
-            Self::Sha224 => "SHA224",
-            Self::Sha256 => "SHA256",
-            Self::Sha384 => "SHA384",
-            Self::Sha512 => "SHA512",
-        }
-    }
+define_auth_protocols! {
+    /// No authentication.
+    None => ("NONE", 0, 0),
+    /// HMAC-MD5-96.
+    Md5 => ("MD5", 16, 12),
+    /// HMAC-SHA-1-96.
+    Sha1 => ("SHA1", 20, 12),
+    /// HMAC-SHA-224-128 (RFC 7860).
+    Sha224 => ("SHA224", 28, 16),
+    /// HMAC-SHA-256-192 (RFC 7860).
+    Sha256 => ("SHA256", 32, 24),
+    /// HMAC-SHA-384-256 (RFC 7860).
+    Sha384 => ("SHA384", 48, 32),
+    /// HMAC-SHA-512-384 (RFC 7860).
+    Sha512 => ("SHA512", 64, 48),
 }
 
 /// USM privacy protocols. DES-CBC is locked out (architecture §1).
@@ -64,30 +80,28 @@ pub enum PrivProtocol {
 #[inline]
 #[must_use]
 pub fn auth_localized_key_length(protocol: AuthProtocol) -> usize {
-    match protocol {
-        AuthProtocol::None => 0,
-        AuthProtocol::Md5 => 16,
-        AuthProtocol::Sha1 => 20,
-        AuthProtocol::Sha224 => 28,
-        AuthProtocol::Sha256 => 32,
-        AuthProtocol::Sha384 => 48,
-        AuthProtocol::Sha512 => 64,
-    }
+    protocol.localized_key_length()
 }
 
 /// Truncated HMAC tag length per protocol (RFC 3414 §3.3.2 / RFC 7860 §3.1).
 #[inline]
 #[must_use]
 pub fn auth_tag_length(protocol: AuthProtocol) -> usize {
-    match protocol {
-        AuthProtocol::None => 0,
-        AuthProtocol::Md5 => 12,
-        AuthProtocol::Sha1 => 12,
-        AuthProtocol::Sha224 => 16,
-        AuthProtocol::Sha256 => 24,
-        AuthProtocol::Sha384 => 32,
-        AuthProtocol::Sha512 => 48,
-    }
+    protocol.tag_length()
+}
+
+macro_rules! dispatch_digest {
+    ($proto:expr, $none:expr, $op:ident ($($arg:expr),+ $(,)?)) => {
+        match $proto {
+            AuthProtocol::None => $none,
+            AuthProtocol::Md5 => $op::<Md5>($($arg),+),
+            AuthProtocol::Sha1 => $op::<Sha1>($($arg),+),
+            AuthProtocol::Sha224 => $op::<Sha224>($($arg),+),
+            AuthProtocol::Sha256 => $op::<Sha256>($($arg),+),
+            AuthProtocol::Sha384 => $op::<Sha384>($($arg),+),
+            AuthProtocol::Sha512 => $op::<Sha512>($($arg),+),
+        }
+    };
 }
 
 /// Whether the protocol authenticates.
@@ -103,15 +117,7 @@ pub fn password_to_ku(password: &[u8], protocol: AuthProtocol) -> Zeroizing<Vec<
     if protocol == AuthProtocol::None {
         return Zeroizing::new(Vec::new());
     }
-    let digest = match protocol {
-        AuthProtocol::None => Vec::new(),
-        AuthProtocol::Md5 => stream_ku::<Md5>(password),
-        AuthProtocol::Sha1 => stream_ku::<Sha1>(password),
-        AuthProtocol::Sha224 => stream_ku::<Sha224>(password),
-        AuthProtocol::Sha256 => stream_ku::<Sha256>(password),
-        AuthProtocol::Sha384 => stream_ku::<Sha384>(password),
-        AuthProtocol::Sha512 => stream_ku::<Sha512>(password),
-    };
+    let digest = dispatch_digest!(protocol, Vec::new(), stream_ku(password));
     Zeroizing::new(digest)
 }
 
@@ -158,29 +164,13 @@ pub fn localize_key(
 /// RFC 3414 §2.6 step 2: `Kul = H(Ku || engine_id || Ku)` (plain digest, not
 /// HMAC), streamed directly into the hasher without intermediate concatenation.
 pub fn localize_ku(ku: &[u8], engine_id: &[u8], protocol: AuthProtocol) -> Zeroizing<Vec<u8>> {
-    let digest = match protocol {
-        AuthProtocol::Md5 => digest_slices::<Md5>(&[ku, engine_id, ku]),
-        AuthProtocol::Sha1 => digest_slices::<Sha1>(&[ku, engine_id, ku]),
-        AuthProtocol::Sha224 => digest_slices::<Sha224>(&[ku, engine_id, ku]),
-        AuthProtocol::Sha256 => digest_slices::<Sha256>(&[ku, engine_id, ku]),
-        AuthProtocol::Sha384 => digest_slices::<Sha384>(&[ku, engine_id, ku]),
-        AuthProtocol::Sha512 => digest_slices::<Sha512>(&[ku, engine_id, ku]),
-        AuthProtocol::None => Vec::new(),
-    };
+    let digest = dispatch_digest!(protocol, Vec::new(), digest_slices(&[ku, engine_id, ku]));
     Zeroizing::new(digest)
 }
 
 /// Plain hash digest (the RFC 3414 KDF steps use `H`, not HMAC).
 pub fn plain_digest(data: &[u8], protocol: AuthProtocol) -> Vec<u8> {
-    match protocol {
-        AuthProtocol::Md5 => digest_slices::<Md5>(&[data]),
-        AuthProtocol::Sha1 => digest_slices::<Sha1>(&[data]),
-        AuthProtocol::Sha224 => digest_slices::<Sha224>(&[data]),
-        AuthProtocol::Sha256 => digest_slices::<Sha256>(&[data]),
-        AuthProtocol::Sha384 => digest_slices::<Sha384>(&[data]),
-        AuthProtocol::Sha512 => digest_slices::<Sha512>(&[data]),
-        AuthProtocol::None => Vec::new(),
-    }
+    dispatch_digest!(protocol, Vec::new(), digest_slices(&[data]))
 }
 
 /// The full HMAC digest over `msg` with the localized `key` (usm.py:_compute_auth_tag).
@@ -199,15 +189,7 @@ pub(crate) fn hmac_digest_slices_into(
     protocol: AuthProtocol,
     out: &mut [u8; 64],
 ) -> usize {
-    match protocol {
-        AuthProtocol::None => 0,
-        AuthProtocol::Md5 => hmac_slices_of::<Md5>(key, slices, out),
-        AuthProtocol::Sha1 => hmac_slices_of::<Sha1>(key, slices, out),
-        AuthProtocol::Sha224 => hmac_slices_of::<Sha224>(key, slices, out),
-        AuthProtocol::Sha256 => hmac_slices_of::<Sha256>(key, slices, out),
-        AuthProtocol::Sha384 => hmac_slices_of::<Sha384>(key, slices, out),
-        AuthProtocol::Sha512 => hmac_slices_of::<Sha512>(key, slices, out),
-    }
+    dispatch_digest!(protocol, 0, hmac_slices_of(key, slices, out))
 }
 
 #[inline]

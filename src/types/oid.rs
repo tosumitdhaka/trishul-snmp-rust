@@ -6,6 +6,22 @@ use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
+/// Well-known SNMPv2/USM OID arc slices shared across modules.
+pub(crate) mod well_known {
+    /// `SNMPv2-MIB::sysUpTime.0` (`1.3.6.1.2.1.1.3.0`).
+    pub const SYS_UPTIME_OID: [u32; 9] = [1, 3, 6, 1, 2, 1, 1, 3, 0];
+    /// `SNMPv2-MIB::snmpTrapOID.0` (`1.3.6.1.6.3.1.1.4.1.0`).
+    pub const SNMP_TRAP_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0];
+    /// `SNMP-FRAMEWORK-MIB::enterprises` (`1.3.6.1.4.1`).
+    pub const ENTERPRISES_OID: [u32; 6] = [1, 3, 6, 1, 4, 1];
+    /// `SNMP-USER-BASED-SM-MIB::usmStatsNotInTimeWindows.0`.
+    #[cfg(feature = "v3")]
+    pub const NOT_IN_TIME_WINDOWS_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0];
+    /// `SNMP-USER-BASED-SM-MIB::usmStatsUnknownEngineIDs.0`.
+    #[cfg(feature = "v3")]
+    pub const UNKNOWN_ENGINE_IDS_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0];
+}
+
 /// Maximum value of a single OID arc (SNMP sub-identifier width, u32).
 pub(crate) const OID_ARC_MAX: u32 = u32::MAX;
 

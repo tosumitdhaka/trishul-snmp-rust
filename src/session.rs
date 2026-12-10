@@ -46,6 +46,64 @@ pub struct SnmpSession {
 }
 
 impl SnmpSession {
+    /// Connects a community-based (v1/v2c) session.
+    pub(crate) async fn connect_community(
+        host: String,
+        port: u16,
+        community: String,
+        timeout: Duration,
+        retries: u32,
+        rng: Arc<dyn Rng>,
+        version: crate::security::community::CommunityVersion,
+    ) -> Result<Self, Error> {
+        let security = Arc::new(SecurityModel::Community(
+            crate::security::community::CommunityModel::new(
+                community.into_bytes(),
+                version.into(),
+            )?,
+        ));
+        Self::connect(SessionConfig {
+            host,
+            port,
+            security,
+            #[cfg(feature = "mib")]
+            bundle: None,
+            timeout,
+            retries,
+            rng,
+            skip_prepare: false,
+        })
+        .await
+    }
+
+    /// Connects an SNMPv3 USM session.
+    #[cfg(feature = "v3")]
+    pub(crate) async fn connect_v3(
+        config: crate::security::usm::V3Config,
+        skip_prepare: bool,
+    ) -> Result<Self, Error> {
+        let model = crate::security::usm::UsmModel::new(
+            config.user,
+            config.context_name,
+            config.local_engine,
+            Arc::clone(&config.clock),
+            config.rng.clone(),
+        );
+        let security = Arc::new(SecurityModel::Usm(Box::new(model)));
+        Self::connect(SessionConfig {
+            host: config.host,
+            port: config.port,
+            security,
+            #[cfg(feature = "mib")]
+            bundle: None,
+            timeout: config.timeout,
+            retries: config.retries,
+            rng: config.rng,
+            skip_prepare,
+        })
+        .await
+    }
+
     /// Connects: opens the transport, then lets the security model prepare
     /// (community: no-op; USM: RFC 3414 engine discovery).
     pub(crate) async fn connect(config: SessionConfig) -> Result<Self, Error> {

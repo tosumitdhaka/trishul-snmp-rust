@@ -25,6 +25,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod log;
 pub(crate) mod server_support;
+pub(crate) mod util;
 
 #[cfg(feature = "cli")]
 #[doc(hidden)]

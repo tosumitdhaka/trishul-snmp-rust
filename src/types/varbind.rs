@@ -3,90 +3,81 @@
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 
-/// SNMP PDU error-status values (RFC 3416 §11.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorStatus {
-    NoError = 0,
-    TooBig = 1,
-    NoSuchName = 2,
-    BadValue = 3,
-    ReadOnly = 4,
-    GenErr = 5,
-    NoAccess = 6,
-    WrongType = 7,
-    WrongLength = 8,
-    WrongEncoding = 9,
-    WrongValue = 10,
-    NoCreation = 11,
-    InconsistentValue = 12,
-    ResourceUnavailable = 13,
-    CommitFailed = 14,
-    UndoFailed = 15,
-    AuthorizationError = 16,
-    NotWritable = 17,
-    InconsistentName = 18,
+macro_rules! define_error_status {
+    ($($variant:ident = $code:expr => $label:literal),* $(,)?) => {
+        /// SNMP PDU error-status values (RFC 3416 §11.5).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(i32)]
+        pub enum ErrorStatus {
+            $($variant = $code,)*
+        }
+
+        impl ErrorStatus {
+            /// The raw wire value of this status.
+            #[inline]
+            #[must_use]
+            pub const fn as_raw(self) -> i32 {
+                self as i32
+            }
+
+            /// Lower-case label (`"no_such_name"`, …).
+            #[inline]
+            #[must_use]
+            pub const fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)*
+                }
+            }
+
+            /// Maps a raw PDU error-status integer to the enum, if it is one of the
+            /// 19 defined values.
+            #[inline]
+            #[must_use]
+            pub const fn from_raw(raw: i32) -> Option<Self> {
+                match raw {
+                    $($code => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+
+        impl std::fmt::Display for ErrorStatus {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.label())
+            }
+        }
+
+        impl TryFrom<i32> for ErrorStatus {
+            type Error = i32;
+
+            #[inline]
+            fn try_from(raw: i32) -> Result<Self, Self::Error> {
+                Self::from_raw(raw).ok_or(raw)
+            }
+        }
+    };
 }
 
-impl ErrorStatus {
-    /// The raw wire value of this status.
-    #[must_use]
-    pub fn as_raw(self) -> i32 {
-        self as i32
-    }
-
-    /// Lower-case label (`"no_such_name"`, …).
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::NoError => "no_error",
-            Self::TooBig => "too_big",
-            Self::NoSuchName => "no_such_name",
-            Self::BadValue => "bad_value",
-            Self::ReadOnly => "read_only",
-            Self::GenErr => "gen_err",
-            Self::NoAccess => "no_access",
-            Self::WrongType => "wrong_type",
-            Self::WrongLength => "wrong_length",
-            Self::WrongEncoding => "wrong_encoding",
-            Self::WrongValue => "wrong_value",
-            Self::NoCreation => "no_creation",
-            Self::InconsistentValue => "inconsistent_value",
-            Self::ResourceUnavailable => "resource_unavailable",
-            Self::CommitFailed => "commit_failed",
-            Self::UndoFailed => "undo_failed",
-            Self::AuthorizationError => "authorization_error",
-            Self::NotWritable => "not_writable",
-            Self::InconsistentName => "inconsistent_name",
-        }
-    }
-
-    /// Maps a raw PDU error-status integer to the enum, if it is one of the
-    /// 19 defined values.
-    #[must_use]
-    pub fn from_raw(raw: i32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::NoError),
-            1 => Some(Self::TooBig),
-            2 => Some(Self::NoSuchName),
-            3 => Some(Self::BadValue),
-            4 => Some(Self::ReadOnly),
-            5 => Some(Self::GenErr),
-            6 => Some(Self::NoAccess),
-            7 => Some(Self::WrongType),
-            8 => Some(Self::WrongLength),
-            9 => Some(Self::WrongEncoding),
-            10 => Some(Self::WrongValue),
-            11 => Some(Self::NoCreation),
-            12 => Some(Self::InconsistentValue),
-            13 => Some(Self::ResourceUnavailable),
-            14 => Some(Self::CommitFailed),
-            15 => Some(Self::UndoFailed),
-            16 => Some(Self::AuthorizationError),
-            17 => Some(Self::NotWritable),
-            18 => Some(Self::InconsistentName),
-            _ => None,
-        }
-    }
+define_error_status! {
+    NoError = 0 => "no_error",
+    TooBig = 1 => "too_big",
+    NoSuchName = 2 => "no_such_name",
+    BadValue = 3 => "bad_value",
+    ReadOnly = 4 => "read_only",
+    GenErr = 5 => "gen_err",
+    NoAccess = 6 => "no_access",
+    WrongType = 7 => "wrong_type",
+    WrongLength = 8 => "wrong_length",
+    WrongEncoding = 9 => "wrong_encoding",
+    WrongValue = 10 => "wrong_value",
+    NoCreation = 11 => "no_creation",
+    InconsistentValue = 12 => "inconsistent_value",
+    ResourceUnavailable = 13 => "resource_unavailable",
+    CommitFailed = 14 => "commit_failed",
+    UndoFailed = 15 => "undo_failed",
+    AuthorizationError = 16 => "authorization_error",
+    NotWritable = 17 => "not_writable",
+    InconsistentName = 18 => "inconsistent_name",
 }
 
 /// Resolved view of a numeric OID against a loaded MIB bundle.

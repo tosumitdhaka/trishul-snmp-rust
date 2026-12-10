@@ -1,5 +1,6 @@
 //! ResponderSource trait, InMemoryObjectSource, CallbackObjectSource.
 
+use crate::util::RwLockExt;
 use std::collections::BTreeMap;
 #[cfg(feature = "mib")]
 use std::net::Ipv4Addr;
@@ -106,10 +107,7 @@ impl InMemoryObjectSource {
     pub fn set_object(&self, target: impl IntoTarget, value: ObjectValue) -> Result<Oid, Error> {
         let target = target.try_into_target()?;
         let oid = self.resolve(&target)?;
-        self.objects
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(oid.clone(), value);
+        self.objects.write_unpoisoned().insert(oid.clone(), value);
         Ok(oid)
     }
 
@@ -125,31 +123,18 @@ impl InMemoryObjectSource {
     pub fn delete_object(&self, target: impl IntoTarget) -> Result<bool, Error> {
         let target = target.try_into_target()?;
         let oid = self.resolve(&target)?;
-        Ok(self
-            .objects
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&oid)
-            .is_some())
+        Ok(self.objects.write_unpoisoned().remove(&oid).is_some())
     }
 
     /// Remove all stored objects.
     pub fn clear(&self) {
-        self.objects
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.objects.write_unpoisoned().clear();
     }
 
     /// Stored OIDs in lexicographic order.
     #[must_use]
     pub fn oids(&self) -> Vec<Oid> {
-        self.objects
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
-            .cloned()
-            .collect()
+        self.objects.read_unpoisoned().keys().cloned().collect()
     }
 
     /// The bundle used to resolve symbolic `set_object` targets.
@@ -170,10 +155,7 @@ impl InMemoryObjectSource {
     ) -> Result<Self, Error> {
         let source = Self::new(Some(bundle.clone()), Vec::new())?;
         {
-            let mut objects = source
-                .objects
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut objects = source.objects.write_unpoisoned();
             for node in bundle.iter_objects(None, None) {
                 if node.max_access.as_deref() == Some("not-accessible") {
                     continue;
@@ -213,18 +195,12 @@ impl InMemoryObjectSource {
 
 impl ResponderSource for InMemoryObjectSource {
     fn lookup_exact(&self, oid: &Oid) -> Option<SnmpValue> {
-        let objects = self
-            .objects
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let objects = self.objects.read_unpoisoned();
         objects.get(oid).map(ObjectValue::value)
     }
 
     fn lookup_next(&self, oid: &Oid) -> Option<(Oid, SnmpValue)> {
-        let objects = self
-            .objects
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let objects = self.objects.read_unpoisoned();
         objects
             .range::<Oid, _>((Bound::Excluded(oid), Bound::Unbounded))
             .next()
@@ -235,10 +211,7 @@ impl ResponderSource for InMemoryObjectSource {
         if max == 0 {
             return;
         }
-        let objects = self
-            .objects
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let objects = self.objects.read_unpoisoned();
         for (next_oid, value) in objects
             .range::<Oid, _>((Bound::Excluded(oid), Bound::Unbounded))
             .take(max)

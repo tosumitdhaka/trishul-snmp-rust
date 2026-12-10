@@ -1,5 +1,6 @@
 //! Peer/local engine state, compiled keys, and shared Ku cache (← usm.py engine state region)
 
+use crate::util::RwLockExt;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -98,19 +99,13 @@ impl UsmKeyCache {
     ) -> (Zeroizing<Vec<u8>>, bool) {
         let ku_key = KeyMaterial::new(&[passphrase]);
         {
-            let guard = self
-                .inner
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = self.inner.read_unpoisoned();
             if let Some(ku) = guard.get(&(protocol, ku_key.clone())) {
                 return (ku.clone(), false);
             }
         }
         let ku = password_to_ku(passphrase, protocol);
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.inner.write_unpoisoned();
         let entry = guard
             .entry((protocol, ku_key))
             .or_insert_with(|| ku.clone());

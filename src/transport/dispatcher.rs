@@ -1,5 +1,6 @@
 //! RequestDispatcher, request-id pool, dual-key leader-follower demux
 
+use crate::util::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -75,11 +76,7 @@ struct LeaderGuard<'a> {
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
         {
-            let mut demux = self
-                .dispatcher
-                .demux
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut demux = self.dispatcher.demux.lock_unpoisoned();
             demux.has_leader = false;
         }
         self.dispatcher.leader_notify.notify_waiters();
@@ -94,11 +91,7 @@ struct WaiterGuard<'a> {
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        let mut demux = self
-            .dispatcher
-            .demux
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut demux = self.dispatcher.demux.lock_unpoisoned();
         demux.request_waiters.remove(&self.request_id);
         if let Some(mid) = self.msg_id {
             demux.msg_id_waiters.remove(&mid);
@@ -113,11 +106,7 @@ struct RawWaiterGuard<'a> {
 
 impl Drop for RawWaiterGuard<'_> {
     fn drop(&mut self) {
-        let mut demux = self
-            .dispatcher
-            .demux
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut demux = self.dispatcher.demux.lock_unpoisoned();
         demux.raw_waiters.remove(&self.msg_id);
     }
 }
@@ -147,20 +136,14 @@ fn is_v3_security(security: &SecurityModel) -> bool {
 }
 
 fn deliver_waiter(slot: &WaiterSlot, result: WaiterResult) {
-    let tx = slot
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+    let tx = slot.lock_unpoisoned().take();
     if let Some(tx) = tx {
         let _ = tx.send(result);
     }
 }
 
 fn deliver_raw(slot: &RawSlot, result: Result<Vec<u8>, Error>) {
-    let tx = slot
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+    let tx = slot.lock_unpoisoned().take();
     if let Some(tx) = tx {
         let _ = tx.send(result);
     }
@@ -272,13 +255,7 @@ impl RequestDispatcher {
     /// Currently reserved request ids (test/diagnostic surface).
     #[must_use]
     pub fn issued_request_ids(&self) -> Vec<i32> {
-        let mut ids: Vec<i32> = self
-            .issued
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .copied()
-            .collect();
+        let mut ids: Vec<i32> = self.issued.lock_unpoisoned().iter().copied().collect();
         ids.sort_unstable();
         ids
     }
@@ -286,10 +263,7 @@ impl RequestDispatcher {
     /// Generates a fresh request id: 31-bit positive `i32` (never zero),
     /// Rng-backed, and collision-checked against the reserved set.
     fn new_request_id(&self) -> Result<i32, Error> {
-        let mut issued = self
-            .issued
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut issued = self.issued.lock_unpoisoned();
         for _ in 0..MAX_REQUEST_ID_ATTEMPTS {
             let mut buf = [0u8; 4];
             self.rng.fill_bytes(&mut buf);
@@ -306,10 +280,7 @@ impl RequestDispatcher {
 
     /// Releases a request id back to the pool (idempotent).
     pub fn release_request(&self, request_id: i32) {
-        self.issued
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&request_id);
+        self.issued.lock_unpoisoned().remove(&request_id);
     }
 
     /// Reserves an id, builds the PDU, and wraps it through the security model.
@@ -399,10 +370,7 @@ impl RequestDispatcher {
         let (tx, mut rx) = oneshot::channel();
         let slot: WaiterSlot = Arc::new(Mutex::new(Some(tx)));
         {
-            let mut demux = self
-                .demux
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut demux = self.demux.lock_unpoisoned();
             demux.request_waiters.insert(request_id, Arc::clone(&slot));
             if let Some(mid) = msg_id {
                 demux.msg_id_waiters.insert(mid, Arc::clone(&slot));
@@ -425,10 +393,7 @@ impl RequestDispatcher {
             }
 
             let is_leader = {
-                let mut demux = self
-                    .demux
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut demux = self.demux.lock_unpoisoned();
                 if !demux.has_leader {
                     demux.has_leader = true;
                     true
@@ -462,11 +427,7 @@ impl RequestDispatcher {
                 let notified = self.leader_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let leader_active = self
-                    .demux
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .has_leader;
+                let leader_active = self.demux.lock_unpoisoned().has_leader;
                 if !leader_active {
                     continue;
                 }
@@ -490,10 +451,7 @@ impl RequestDispatcher {
         let inbound_msg_id = extract_v3_msg_id(data);
         if let Some(mid) = inbound_msg_id {
             let raw_slot = {
-                let mut demux = self
-                    .demux
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut demux = self.demux.lock_unpoisoned();
                 demux.raw_waiters.remove(&mid)
             };
             if let Some(slot) = raw_slot {
@@ -506,10 +464,7 @@ impl RequestDispatcher {
             UnwrapOutcome::Ok(pdu) => {
                 let request_id = pdu.request_id();
                 let slot = {
-                    let mut demux = self
-                        .demux
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut demux = self.demux.lock_unpoisoned();
                     demux.request_waiters.remove(&request_id)
                 };
                 if let Some(slot) = slot {
@@ -534,10 +489,7 @@ impl RequestDispatcher {
 
     fn claim_error_waiter(&self, msg_id: Option<u32>) -> Option<WaiterSlot> {
         let mid = msg_id?;
-        let mut demux = self
-            .demux
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut demux = self.demux.lock_unpoisoned();
         demux.msg_id_waiters.remove(&mid)
     }
 
@@ -564,10 +516,7 @@ impl RequestDispatcher {
         let (tx, mut rx) = oneshot::channel();
         let slot: RawSlot = Arc::new(Mutex::new(Some(tx)));
         {
-            let mut demux = self
-                .demux
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut demux = self.demux.lock_unpoisoned();
             demux.raw_waiters.insert(mid, Arc::clone(&slot));
         }
         let _raw_guard = RawWaiterGuard {
@@ -586,10 +535,7 @@ impl RequestDispatcher {
             }
 
             let is_leader = {
-                let mut demux = self
-                    .demux
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut demux = self.demux.lock_unpoisoned();
                 if !demux.has_leader {
                     demux.has_leader = true;
                     true
@@ -626,11 +572,7 @@ impl RequestDispatcher {
                 let notified = self.leader_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let leader_active = self
-                    .demux
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .has_leader;
+                let leader_active = self.demux.lock_unpoisoned().has_leader;
                 if !leader_active {
                     continue;
                 }

@@ -3,17 +3,14 @@
 pub mod v1_bulk;
 pub mod walk;
 
-use std::sync::Arc;
-
 use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::PduKind;
 use crate::error::{Error, ProtocolError};
 use crate::manager::walk::{WalkOptions, WalkStream};
 #[cfg(feature = "mib")]
 use crate::mib::MibBundle;
-use crate::security::SecurityModel;
-use crate::security::community::{CommunityConfig, CommunityModel, CommunityVersion};
-use crate::session::{SessionConfig, SnmpSession};
+use crate::security::community::{CommunityConfig, CommunityVersion};
+use crate::session::SnmpSession;
 use crate::target::IntoTarget;
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
@@ -39,21 +36,15 @@ impl Manager {
         config: CommunityConfig,
         version: CommunityVersion,
     ) -> Result<Self, Error> {
-        let security = Arc::new(SecurityModel::Community(CommunityModel::new(
-            config.community.clone().into_bytes(),
-            version.into(),
-        )?));
-        let session = SnmpSession::connect(SessionConfig {
-            host: config.host,
-            port: config.port,
-            security,
-            #[cfg(feature = "mib")]
-            bundle: None,
-            timeout: config.timeout,
-            retries: config.retries,
-            rng: config.rng,
-            skip_prepare: false,
-        })
+        let session = SnmpSession::connect_community(
+            config.host,
+            config.port,
+            config.community,
+            config.timeout,
+            config.retries,
+            config.rng,
+            version,
+        )
         .await?;
         Ok(Self {
             session,
@@ -74,26 +65,7 @@ impl Manager {
     /// Connects a v3 manager (RFC 3414 discovery runs during connect).
     #[cfg(feature = "v3")]
     pub async fn connect_v3(config: crate::security::usm::V3Config) -> Result<Self, Error> {
-        let model = crate::security::usm::UsmModel::new(
-            config.user,
-            config.context_name,
-            config.local_engine,
-            Arc::clone(&config.clock),
-            config.rng.clone(),
-        );
-        let security = Arc::new(SecurityModel::Usm(Box::new(model)));
-        let session = SnmpSession::connect(SessionConfig {
-            host: config.host,
-            port: config.port,
-            security,
-            #[cfg(feature = "mib")]
-            bundle: None,
-            timeout: config.timeout,
-            retries: config.retries,
-            rng: config.rng,
-            skip_prepare: false,
-        })
-        .await?;
+        let session = SnmpSession::connect_v3(config, false).await?;
         Ok(Self {
             session,
             version: SnmpVersion::V3,

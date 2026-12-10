@@ -331,6 +331,28 @@ fn aes_iv(boots: u32, time: u32, salt: &[u8; 8]) -> [u8; 16] {
     iv
 }
 
+fn apply_aes_cfb<C>(
+    key: &[u8],
+    iv: &[u8; 16],
+    buf: &mut [u8],
+    decrypt: bool,
+    label: &str,
+) -> Result<(), Error>
+where
+    C: aes::cipher::BlockCipher + aes::cipher::BlockEncrypt + aes::cipher::KeyInit,
+{
+    if decrypt {
+        CfbDecryptor::<C>::new_from_slices(key, iv)
+            .map_err(|_| Error::Protocol(ProtocolError::new(label)))?
+            .decrypt(buf);
+    } else {
+        CfbEncryptor::<C>::new_from_slices(key, iv)
+            .map_err(|_| Error::Protocol(ProtocolError::new(label)))?
+            .encrypt(buf);
+    }
+    Ok(())
+}
+
 /// Full-block AES-CFB (RFC 3826).
 fn aes_cfb_dispatch(
     key: &[u8],
@@ -350,37 +372,10 @@ fn aes_cfb_dispatch(
     }
     let iv = aes_iv(boots, time, salt);
     let mut buf = Zeroizing::new(data.to_vec());
-    match (key_length, decrypt) {
-        (16, false) => {
-            CfbEncryptor::<Aes128>::new_from_slices(key, &iv)
-                .map_err(|_| Error::Protocol(ProtocolError::new("invalid AES-128 key/iv")))?
-                .encrypt(&mut buf);
-        }
-        (16, true) => {
-            CfbDecryptor::<Aes128>::new_from_slices(key, &iv)
-                .map_err(|_| Error::Protocol(ProtocolError::new("invalid AES-128 key/iv")))?
-                .decrypt(&mut buf);
-        }
-        (24, false) => {
-            CfbEncryptor::<Aes192>::new_from_slices(key, &iv)
-                .map_err(|_| Error::Protocol(ProtocolError::new("invalid AES-192 key/iv")))?
-                .encrypt(&mut buf);
-        }
-        (24, true) => {
-            CfbDecryptor::<Aes192>::new_from_slices(key, &iv)
-                .map_err(|_| Error::Protocol(ProtocolError::new("invalid AES-192 key/iv")))?
-                .decrypt(&mut buf);
-        }
-        (32, false) => {
-            CfbEncryptor::<Aes256>::new_from_slices(key, &iv)
-                .map_err(|_| Error::Protocol(ProtocolError::new("invalid AES-256 key/iv")))?
-                .encrypt(&mut buf);
-        }
-        (32, true) => {
-            CfbDecryptor::<Aes256>::new_from_slices(key, &iv)
-                .map_err(|_| Error::Protocol(ProtocolError::new("invalid AES-256 key/iv")))?
-                .decrypt(&mut buf);
-        }
+    match key_length {
+        16 => apply_aes_cfb::<Aes128>(key, &iv, &mut buf, decrypt, "invalid AES-128 key/iv")?,
+        24 => apply_aes_cfb::<Aes192>(key, &iv, &mut buf, decrypt, "invalid AES-192 key/iv")?,
+        32 => apply_aes_cfb::<Aes256>(key, &iv, &mut buf, decrypt, "invalid AES-256 key/iv")?,
         _ => {
             return Err(Error::Protocol(ProtocolError::new(format!(
                 "unsupported AES key length {key_length}"

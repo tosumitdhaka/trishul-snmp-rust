@@ -17,10 +17,9 @@ use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::VarBind;
 
-/// The sysUpTime.0 instance OID.
-const SYS_UPTIME_INSTANCE_OID: [u32; 9] = [1, 3, 6, 1, 2, 1, 1, 3, 0];
-/// The snmpTrapOID.0 instance OID.
-const SNMP_TRAP_OID_INSTANCE_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0];
+use crate::types::oid::well_known::{
+    SNMP_TRAP_OID as SNMP_TRAP_OID_INSTANCE_OID, SYS_UPTIME_OID as SYS_UPTIME_INSTANCE_OID,
+};
 
 /// The `pdu_type` label for a notification PDU kind.
 #[must_use]
@@ -139,102 +138,78 @@ impl NotificationEvent {
     #[cfg(feature = "mib")]
     #[must_use]
     pub fn to_dict(&self) -> serde_json::Value {
-        let mut payload = serde_json::Map::new();
-        payload.insert("request_id".to_string(), serde_json::json!(self.request_id));
-        payload.insert(
-            "community".to_string(),
-            opt_string(self.community.as_deref().map(community_to_string)),
-        );
-        payload.insert("source_host".to_string(), opt_string(self.source_host()));
-        payload.insert(
-            "source_port".to_string(),
-            self.source_port()
-                .map(|p| serde_json::json!(p))
-                .unwrap_or(serde_json::Value::Null),
-        );
-        payload.insert("pdu_type".to_string(), serde_json::json!(self.pdu_type));
-        payload.insert(
-            "notification_oid".to_string(),
-            opt_string(self.notification_oid.as_ref().map(Oid::display)),
-        );
-        payload.insert(
-            "notification_name".to_string(),
-            opt_string(self.notification_name.clone()),
-        );
-        payload.insert(
-            "notification_description".to_string(),
-            opt_string(self.notification_description.clone()),
-        );
-        payload.insert(
-            "uptime".to_string(),
-            self.uptime
-                .map(|v| serde_json::json!(v))
-                .unwrap_or(serde_json::Value::Null),
-        );
-        payload.insert(
-            "varbinds".to_string(),
-            serde_json::Value::Array(self.varbinds.iter().map(varbind_to_dict).collect()),
-        );
-        payload.insert(
-            "member_bindings".to_string(),
-            serde_json::Value::Array(
-                self.member_bindings
-                    .iter()
-                    .map(member_binding_to_dict)
-                    .collect(),
-            ),
-        );
-        if let Some(v1) = &self.v1 {
-            payload.insert(
-                "enterprise".to_string(),
-                serde_json::json!(v1.enterprise.display()),
-            );
-            payload.insert(
-                "agent_addr".to_string(),
-                serde_json::json!(v1.agent_addr.to_string()),
-            );
-            payload.insert(
-                "generic_trap".to_string(),
-                serde_json::json!(v1.generic_trap),
-            );
-            payload.insert(
-                "specific_trap".to_string(),
-                serde_json::json!(v1.specific_trap),
-            );
-            payload.insert("timestamp".to_string(), serde_json::json!(v1.timestamp));
+        let varbinds: Vec<_> = self.varbinds.iter().map(varbind_to_dict).collect();
+        let member_bindings: Vec<_> = self
+            .member_bindings
+            .iter()
+            .map(member_binding_to_dict)
+            .collect();
+        serde_json::to_value(NotificationDictJson {
+            common: self.common_json(varbinds, member_bindings),
+            source_host: self.source_host(),
+            source_port: self.source_port(),
+            notification_oid: self.notification_oid.as_ref().map(Oid::display),
+            notification_name: self.notification_name.as_deref(),
+            notification_description: self.notification_description.as_deref(),
+            uptime: self.uptime,
+        })
+        .expect("NotificationDictJson serializes cleanly")
+    }
+
+    /// Builds the CLI JSON payload using caller-supplied varbind/member views.
+    #[cfg(feature = "cli")]
+    pub(crate) fn to_cli_json<V: serde::Serialize, M: serde::Serialize>(
+        &self,
+        varbinds: Vec<V>,
+        member_bindings: Vec<M>,
+    ) -> serde_json::Value {
+        serde_json::to_value(NotificationCliJson {
+            common: self.common_json(varbinds, member_bindings),
+            source_address: self.source_address.map(|addr| SourceAddressJson {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            }),
+            notification_oid: self.notification_oid.as_ref().map(Oid::display),
+            notification_name: self.notification_name.as_deref(),
+            notification_description: self.notification_description.as_deref(),
+            uptime: self.uptime,
+        })
+        .expect("NotificationCliJson serializes cleanly")
+    }
+
+    #[cfg(feature = "mib")]
+    fn common_json<V: serde::Serialize, M: serde::Serialize>(
+        &self,
+        varbinds: Vec<V>,
+        member_bindings: Vec<M>,
+    ) -> NotificationCommonJson<'_, V, M> {
+        NotificationCommonJson {
+            request_id: self.request_id,
+            community: self
+                .community
+                .as_deref()
+                .map(crate::util::community_to_string),
+            pdu_type: &self.pdu_type,
+            varbinds,
+            member_bindings,
+            v1: self.v1.as_ref().map(|v1| V1TrapJson {
+                enterprise: v1.enterprise.display(),
+                agent_addr: v1.agent_addr.to_string(),
+                generic_trap: v1.generic_trap,
+                specific_trap: v1.specific_trap,
+                timestamp: v1.timestamp,
+            }),
+            v3: self.v3.as_ref().map(|v3| V3EventJson {
+                snmp_version: &v3.snmp_version,
+                username: &v3.username,
+                security_level: &v3.security_level,
+                context_engine_id: crate::util::encode_hex(&v3.context_engine_id),
+                context_name: crate::util::encode_hex(&v3.context_name),
+                authoritative_engine_id: crate::util::encode_hex(&v3.authoritative_engine_id),
+                authoritative_engine_boots: v3.authoritative_engine_boots,
+                authoritative_engine_time: v3.authoritative_engine_time,
+            }),
         }
-        if let Some(v3) = &self.v3 {
-            payload.insert(
-                "snmp_version".to_string(),
-                serde_json::json!(v3.snmp_version),
-            );
-            payload.insert("username".to_string(), serde_json::json!(v3.username));
-            payload.insert(
-                "security_level".to_string(),
-                serde_json::json!(v3.security_level),
-            );
-            payload.insert(
-                "context_engine_id".to_string(),
-                serde_json::json!(hex(&v3.context_engine_id)),
-            );
-            payload.insert(
-                "context_name".to_string(),
-                serde_json::json!(hex(&v3.context_name)),
-            );
-            payload.insert(
-                "authoritative_engine_id".to_string(),
-                serde_json::json!(hex(&v3.authoritative_engine_id)),
-            );
-            payload.insert(
-                "authoritative_engine_boots".to_string(),
-                serde_json::json!(v3.authoritative_engine_boots),
-            );
-            payload.insert(
-                "authoritative_engine_time".to_string(),
-                serde_json::json!(v3.authoritative_engine_time),
-            );
-        }
-        serde_json::Value::Object(payload)
     }
 }
 
@@ -480,23 +455,77 @@ fn extract_uptime(varbinds: &[VarBind]) -> Option<u32> {
 }
 
 #[cfg(feature = "mib")]
-fn community_to_string(community: &[u8]) -> String {
-    match std::str::from_utf8(community) {
-        Ok(text) => text.to_string(),
-        Err(_) => community.iter().map(|&byte| char::from(byte)).collect(),
-    }
+#[derive(serde::Serialize)]
+struct V1TrapJson {
+    enterprise: String,
+    agent_addr: String,
+    generic_trap: i32,
+    specific_trap: i32,
+    timestamp: u32,
 }
 
 #[cfg(feature = "mib")]
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+#[derive(serde::Serialize)]
+struct V3EventJson<'a> {
+    snmp_version: &'a str,
+    username: &'a str,
+    security_level: &'a str,
+    context_engine_id: String,
+    context_name: String,
+    authoritative_engine_id: String,
+    authoritative_engine_boots: u32,
+    authoritative_engine_time: u32,
 }
 
 #[cfg(feature = "mib")]
-fn opt_string(value: Option<String>) -> serde_json::Value {
-    value
-        .map(serde_json::Value::String)
-        .unwrap_or(serde_json::Value::Null)
+#[derive(serde::Serialize)]
+struct NotificationCommonJson<'a, V, M> {
+    request_id: i32,
+    community: Option<String>,
+    pdu_type: &'a str,
+    varbinds: Vec<V>,
+    member_bindings: Vec<M>,
+    #[serde(flatten)]
+    v1: Option<V1TrapJson>,
+    #[serde(flatten)]
+    v3: Option<V3EventJson<'a>>,
+}
+
+#[cfg(feature = "mib")]
+#[derive(serde::Serialize)]
+struct NotificationDictJson<'a, V, M> {
+    #[serde(flatten)]
+    common: NotificationCommonJson<'a, V, M>,
+    source_host: Option<String>,
+    source_port: Option<u16>,
+    notification_oid: Option<String>,
+    notification_name: Option<&'a str>,
+    notification_description: Option<&'a str>,
+    uptime: Option<u32>,
+}
+
+#[cfg(feature = "cli")]
+#[derive(serde::Serialize)]
+struct SourceAddressJson {
+    host: String,
+    port: u16,
+}
+
+#[cfg(feature = "cli")]
+#[derive(serde::Serialize)]
+struct NotificationCliJson<'a, V, M> {
+    #[serde(flatten)]
+    common: NotificationCommonJson<'a, V, M>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_address: Option<SourceAddressJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notification_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notification_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notification_description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uptime: Option<u32>,
 }
 
 #[cfg(feature = "mib")]

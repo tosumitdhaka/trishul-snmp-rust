@@ -101,7 +101,10 @@ pub fn render_notification_event(
         format!("request_id={}", event.request_id),
     ];
     if let Some(community) = &event.community {
-        header.push(format!("community={}", community_to_string(community)));
+        header.push(format!(
+            "community={}",
+            crate::util::community_to_string(community)
+        ));
     } else if let Some(v3) = &event.v3 {
         header.push(format!("user={}", v3.username));
         header.push(format!("level={}", v3.security_level));
@@ -185,91 +188,13 @@ fn varbind_payload(varbind: &VarBind) -> Value {
 
 /// The notification event JSON payload (output.py:_notification_payload).
 fn notification_payload(event: &NotificationEvent) -> Value {
-    let mut payload: Map<String, Value> = Map::new();
-    payload.insert("request_id".to_string(), json!(event.request_id));
-    payload.insert(
-        "community".to_string(),
-        event
-            .community
-            .as_deref()
-            .map(community_to_string)
-            .map_or(Value::Null, Value::String),
-    );
-    payload.insert("pdu_type".to_string(), json!(event.pdu_type));
-    payload.insert(
-        "varbinds".to_string(),
-        json!(
-            event
-                .varbinds
-                .iter()
-                .map(varbind_payload)
-                .collect::<Vec<_>>()
-        ),
-    );
-    payload.insert(
-        "member_bindings".to_string(),
-        json!(
-            event
-                .member_bindings
-                .iter()
-                .map(member_binding_payload)
-                .collect::<Vec<_>>()
-        ),
-    );
-    if let Some(source_address) = event.source_address {
-        payload.insert(
-            "source_address".to_string(),
-            json!({ "host": source_address.ip().to_string(), "port": source_address.port() }),
-        );
-    }
-    if let Some(notification_oid) = &event.notification_oid {
-        payload.insert(
-            "notification_oid".to_string(),
-            json!(notification_oid.display()),
-        );
-    }
-    if let Some(notification_name) = &event.notification_name {
-        payload.insert("notification_name".to_string(), json!(notification_name));
-    }
-    if let Some(notification_description) = &event.notification_description {
-        payload.insert(
-            "notification_description".to_string(),
-            json!(notification_description),
-        );
-    }
-    if let Some(uptime) = event.uptime {
-        payload.insert("uptime".to_string(), json!(uptime));
-    }
-    if let Some(v3) = &event.v3 {
-        payload.insert("snmp_version".to_string(), json!(v3.snmp_version));
-        payload.insert("username".to_string(), json!(v3.username));
-        payload.insert("security_level".to_string(), json!(v3.security_level));
-        payload.insert(
-            "context_engine_id".to_string(),
-            json!(hex(&v3.context_engine_id)),
-        );
-        payload.insert("context_name".to_string(), json!(hex(&v3.context_name)));
-        payload.insert(
-            "authoritative_engine_id".to_string(),
-            json!(hex(&v3.authoritative_engine_id)),
-        );
-        payload.insert(
-            "authoritative_engine_boots".to_string(),
-            json!(v3.authoritative_engine_boots),
-        );
-        payload.insert(
-            "authoritative_engine_time".to_string(),
-            json!(v3.authoritative_engine_time),
-        );
-    }
-    if let Some(v1) = &event.v1 {
-        payload.insert("enterprise".to_string(), json!(v1.enterprise.display()));
-        payload.insert("agent_addr".to_string(), json!(v1.agent_addr.to_string()));
-        payload.insert("generic_trap".to_string(), json!(v1.generic_trap));
-        payload.insert("specific_trap".to_string(), json!(v1.specific_trap));
-        payload.insert("timestamp".to_string(), json!(v1.timestamp));
-    }
-    Value::Object(payload)
+    let varbinds: Vec<_> = event.varbinds.iter().map(varbind_payload).collect();
+    let member_bindings: Vec<_> = event
+        .member_bindings
+        .iter()
+        .map(member_binding_payload)
+        .collect();
+    event.to_cli_json(varbinds, member_bindings)
 }
 
 /// One member-binding JSON payload (output.py:_member_binding_payload).
@@ -325,20 +250,6 @@ fn notification_label(event: &NotificationEvent, numeric: bool) -> Option<String
         .notification_oid
         .as_ref()
         .map(crate::types::oid::Oid::display)
-}
-
-/// Lowercase hex, matching the reference's `.hex()` byte-field encoding.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The reference's community decoding (message.py:95–97): UTF-8 first, then
-/// latin-1 (each byte becomes the codepoint with that value).
-fn community_to_string(community: &[u8]) -> String {
-    match std::str::from_utf8(community) {
-        Ok(text) => text.to_string(),
-        Err(_) => community.iter().map(|&byte| char::from(byte)).collect(),
-    }
 }
 
 #[cfg(test)]

@@ -91,15 +91,15 @@ fn handle_translate(args: TranslateArgs) -> Result<i32, String> {
 }
 
 async fn handle_get(args: TargetsArgs) -> Result<i32, String> {
-    run_response_command(&args.live, &args.targets, |manager, targets| {
-        Box::pin(async move { manager.get(targets).await })
+    run_response_command(&args.live, &args.targets, async |manager, targets| {
+        manager.get(targets).await
     })
     .await
 }
 
 async fn handle_get_next(args: TargetsArgs) -> Result<i32, String> {
-    run_response_command(&args.live, &args.targets, |manager, targets| {
-        Box::pin(async move { manager.get_next(targets).await })
+    run_response_command(&args.live, &args.targets, async |manager, targets| {
+        manager.get_next(targets).await
     })
     .await
 }
@@ -107,77 +107,47 @@ async fn handle_get_next(args: TargetsArgs) -> Result<i32, String> {
 async fn handle_get_bulk(args: BulkArgs) -> Result<i32, String> {
     let non_repeaters = args.non_repeaters;
     let max_repetitions = args.max_repetitions;
-    run_response_command(&args.live, &args.targets, |manager, targets| {
-        Box::pin(async move {
-            manager
-                .get_bulk(targets, non_repeaters, max_repetitions)
-                .await
-        })
+    run_response_command(&args.live, &args.targets, async |manager, targets| {
+        manager
+            .get_bulk(targets, non_repeaters, max_repetitions)
+            .await
     })
     .await
 }
 
 async fn handle_walk(args: WalkArgs) -> Result<i32, String> {
-    let bundle = load_optional_bundle(args.live.bundle.as_ref())?;
-    let security = parse_cli_security(
-        &args.live.security,
-        &args.live.context_name,
+    run_walk(
+        &args.live,
+        &args.root,
+        args.max_repetitions,
+        !args.no_bulk,
         false,
-        false,
-        &LocalEngineArgs::default(),
-    )?;
-    let manager = connect_manager(
-        &security,
-        &args.live.host,
-        args.live.port,
-        args.live.timeout,
-        args.live.retries,
-        bundle,
     )
-    .await?;
-    let opts = WalkOptions::default()
-        .with_bulk(!args.no_bulk)
-        .with_max_repetitions(args.max_repetitions);
-    let varbinds = manager
-        .walk(args.root.as_str(), opts)
-        .await
-        .map_err(cli_error)?;
-    println!(
-        "{}",
-        render_walk(&varbinds, args.live.json, args.live.numeric)
-    );
-    Ok(0)
+    .await
 }
 
 async fn handle_bulk_walk(args: BulkWalkArgs) -> Result<i32, String> {
-    let bundle = load_optional_bundle(args.live.bundle.as_ref())?;
-    let security = parse_cli_security(
-        &args.live.security,
-        &args.live.context_name,
-        false,
-        false,
-        &LocalEngineArgs::default(),
-    )?;
-    let manager = connect_manager(
-        &security,
-        &args.live.host,
-        args.live.port,
-        args.live.timeout,
-        args.live.retries,
-        bundle,
-    )
-    .await?;
+    run_walk(&args.live, &args.root, args.max_repetitions, true, true).await
+}
+
+async fn run_walk(
+    live: &LiveArgs,
+    root: &str,
+    max_repetitions: u32,
+    bulk: bool,
+    use_bulkwalk: bool,
+) -> Result<i32, String> {
+    let manager = connect_live_manager(live).await?;
     let opts = WalkOptions::default()
-        .with_bulk(true)
-        .with_max_repetitions(args.max_repetitions);
-    let varbinds = manager
-        .bulkwalk(args.root.as_str(), opts)
-        .await
-        .map_err(cli_error)?;
-    println!(
-        "{}",
-        render_walk(&varbinds, args.live.json, args.live.numeric)
-    );
+        .with_bulk(bulk)
+        .with_max_repetitions(max_repetitions);
+    let varbinds = if use_bulkwalk {
+        manager.bulkwalk(root, opts).await
+    } else {
+        manager.walk(root, opts).await
+    }
+    .map_err(cli_error)?;
+    println!("{}", render_walk(&varbinds, live.json, live.numeric));
     Ok(0)
 }
 
@@ -410,25 +380,12 @@ async fn run_response_command<F>(
     operation: F,
 ) -> Result<i32, String>
 where
-    F: for<'a> FnOnce(&'a Manager, Vec<crate::target::Target>) -> BoxResponse<'a>,
+    F: AsyncFnOnce(
+        &Manager,
+        Vec<crate::target::Target>,
+    ) -> Result<crate::types::varbind::Response, Error>,
 {
-    let bundle = load_optional_bundle(live.bundle.as_ref())?;
-    let security = parse_cli_security(
-        &live.security,
-        &live.context_name,
-        false,
-        false,
-        &LocalEngineArgs::default(),
-    )?;
-    let manager = connect_manager(
-        &security,
-        &live.host,
-        live.port,
-        live.timeout,
-        live.retries,
-        bundle,
-    )
-    .await?;
+    let manager = connect_live_manager(live).await?;
     let target_refs: Vec<crate::target::Target> = targets
         .iter()
         .map(|target| {
@@ -444,11 +401,25 @@ where
     })
 }
 
-/// A pinned response future borrowing the manager (used by
-/// [`run_response_command`]).
-type BoxResponse<'a> = std::pin::Pin<
-    Box<dyn Future<Output = Result<crate::types::varbind::Response, Error>> + Send + 'a>,
->;
+async fn connect_live_manager(live: &LiveArgs) -> Result<Manager, String> {
+    let bundle = load_optional_bundle(live.bundle.as_ref())?;
+    let security = parse_cli_security(
+        &live.security,
+        &live.context_name,
+        false,
+        false,
+        &LocalEngineArgs::default(),
+    )?;
+    connect_manager(
+        &security,
+        &live.host,
+        live.port,
+        live.timeout,
+        live.retries,
+        bundle,
+    )
+    .await
+}
 
 /// Loads the optional bundle (main.py:load_bundle_from_args).
 fn load_optional_bundle(path: Option<&PathBuf>) -> Result<Option<MibBundle>, String> {
@@ -469,6 +440,26 @@ fn parse_timeout(timeout: f64) -> Result<Duration, String> {
         .map_err(|_| format!("--timeout is out of range: {timeout}"))
 }
 
+fn build_v3_config(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    retries: u32,
+    user: &crate::security::usm::UsmUser,
+    context_name: &[u8],
+    local_engine: &Option<crate::security::usm::UsmLocalEngine>,
+) -> V3Config {
+    let mut config = V3Config::new(host, user.clone())
+        .with_port(port)
+        .with_context_name(context_name.to_vec())
+        .with_timeout(timeout)
+        .with_retries(retries);
+    if let Some(engine) = local_engine {
+        config = config.with_local_engine(engine.clone());
+    }
+    config
+}
+
 async fn connect_manager(
     security: &CliSecurity,
     host: &str,
@@ -485,9 +476,9 @@ async fn connect_manager(
                 .with_timeout(timeout)
                 .with_retries(retries);
             if version == "1" {
-                Manager::connect_v1(config).await.map_err(cli_error)?
+                Manager::connect_v1(config).await
             } else {
-                Manager::connect_v2c(config).await.map_err(cli_error)?
+                Manager::connect_v2c(config).await
             }
         }
         CliSecurity::V3 {
@@ -495,17 +486,19 @@ async fn connect_manager(
             context_name,
             local_engine,
         } => {
-            let mut config = V3Config::new(host, user.clone())
-                .with_port(port)
-                .with_context_name(context_name.clone())
-                .with_timeout(timeout)
-                .with_retries(retries);
-            if let Some(engine) = local_engine {
-                config = config.with_local_engine(engine.clone());
-            }
-            Manager::connect_v3(config).await.map_err(cli_error)?
+            let config = build_v3_config(
+                host,
+                port,
+                timeout,
+                retries,
+                user,
+                context_name,
+                local_engine,
+            );
+            Manager::connect_v3(config).await
         }
-    };
+    }
+    .map_err(cli_error)?;
     Ok(match bundle {
         Some(b) => manager.with_bundle(b),
         None => manager,
@@ -529,9 +522,9 @@ async fn connect_notifier(
                 .with_timeout(timeout)
                 .with_retries(retries);
             if version == "1" {
-                Notifier::connect_v1(config).await.map_err(cli_error)?
+                Notifier::connect_v1(config).await
             } else {
-                Notifier::connect_v2c(config).await.map_err(cli_error)?
+                Notifier::connect_v2c(config).await
             }
         }
         CliSecurity::V3 {
@@ -539,17 +532,19 @@ async fn connect_notifier(
             context_name,
             local_engine,
         } => {
-            let mut config = V3Config::new(host, user.clone())
-                .with_port(port)
-                .with_context_name(context_name.clone())
-                .with_timeout(timeout)
-                .with_retries(retries);
-            if let Some(engine) = local_engine {
-                config = config.with_local_engine(engine.clone());
-            }
-            Notifier::connect_v3(config).await.map_err(cli_error)?
+            let config = build_v3_config(
+                host,
+                port,
+                timeout,
+                retries,
+                user,
+                context_name,
+                local_engine,
+            );
+            Notifier::connect_v3(config).await
         }
-    };
+    }
+    .map_err(cli_error)?;
     Ok(match bundle {
         Some(b) => notifier.with_bundle(b),
         None => notifier,

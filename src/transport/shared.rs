@@ -4,6 +4,7 @@
 //! over a single bound [`UdpSocket`], avoiding per-target FD and ephemeral port
 //! exhaustion.
 
+use crate::util::MutexExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -64,8 +65,7 @@ impl SharedUdpTransport {
                             Err(_) => break,
                         };
                         let sender = task_targets
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .lock_unpoisoned()
                             .get(&peer)
                             .cloned();
                         if let Some(tx) = sender {
@@ -107,11 +107,7 @@ impl SharedUdpTransport {
     /// Gracefully stops the receive pump task.
     pub async fn close(&self) {
         let _ = self.shutdown.send(true);
-        let handle = self
-            .task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let handle = self.task.lock_unpoisoned().take();
         if let Some(handle) = handle {
             let _ = handle.await;
         }
@@ -121,12 +117,7 @@ impl SharedUdpTransport {
 impl Drop for SharedUdpTransport {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
-        if let Some(handle) = self
-            .task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
+        if let Some(handle) = self.task.lock_unpoisoned().take() {
             handle.abort();
         }
     }
@@ -155,11 +146,7 @@ impl UdpTransport for SharedTargetTransport {
                 return Ok(());
             }
             let (tx, rx) = mpsc::channel(DEFAULT_TARGET_CHANNEL_CAPACITY);
-            self.shared
-                .targets
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(self.peer, tx);
+            self.shared.targets.lock_unpoisoned().insert(self.peer, tx);
             *rx_guard = Some(rx);
             Ok(())
         })
@@ -169,11 +156,7 @@ impl UdpTransport for SharedTargetTransport {
         Box::pin(async move {
             let mut rx_guard = self.rx.lock().await;
             *rx_guard = None;
-            self.shared
-                .targets
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.peer);
+            self.shared.targets.lock_unpoisoned().remove(&self.peer);
             Ok(())
         })
     }

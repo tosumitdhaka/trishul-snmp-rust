@@ -9,9 +9,10 @@ use crate::codec::pdu::{Pdu, PduKind, V1TrapFields};
 use crate::error::{Error, ProtocolError};
 #[cfg(feature = "mib")]
 use crate::mib::MibBundle;
+#[cfg(feature = "v3")]
 use crate::security::SecurityModel;
-use crate::security::community::{CommunityConfig, CommunityModel, CommunityVersion};
-use crate::session::{SessionConfig, SnmpSession};
+use crate::security::community::{CommunityConfig, CommunityVersion};
+use crate::session::SnmpSession;
 use crate::target::{IntoTarget, Target};
 use crate::time::{Rng, SystemRng};
 use crate::transport::dispatcher::IdGuard;
@@ -20,9 +21,9 @@ use crate::types::value::SnmpValue;
 use crate::types::varbind::{Response, VarBind};
 
 /// The sysUpTime.0 instance OID.
-pub const SYS_UPTIME_OID: [u32; 9] = [1, 3, 6, 1, 2, 1, 1, 3, 0];
+pub const SYS_UPTIME_OID: [u32; 9] = crate::types::oid::well_known::SYS_UPTIME_OID;
 /// The snmpTrapOID.0 instance OID.
-pub const SNMP_TRAP_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0];
+pub const SNMP_TRAP_OID: [u32; 11] = crate::types::oid::well_known::SNMP_TRAP_OID;
 
 /// Community-security notifier configuration (defaults to trap port `162`).
 #[derive(Clone)]
@@ -145,7 +146,9 @@ pub struct V1TrapSpec {
 impl Default for V1TrapSpec {
     fn default() -> Self {
         Self {
-            enterprise: Target::Numeric(Oid::from_arcs(&[1, 3, 6, 1, 4, 1]).expect("fixed OID")),
+            enterprise: Target::Numeric(
+                Oid::from_arcs(&crate::types::oid::well_known::ENTERPRISES_OID).expect("fixed OID"),
+            ),
             agent_addr: Ipv4Addr::UNSPECIFIED,
             generic_trap: 6,
             specific_trap: 0,
@@ -166,21 +169,15 @@ impl Notifier {
         config: NotifierConfig,
         version: CommunityVersion,
     ) -> Result<Self, Error> {
-        let security = Arc::new(SecurityModel::Community(CommunityModel::new(
-            config.community.clone().into_bytes(),
-            version.into(),
-        )?));
-        let session = SnmpSession::connect(SessionConfig {
-            host: config.host,
-            port: config.port,
-            security,
-            #[cfg(feature = "mib")]
-            bundle: None,
-            timeout: config.timeout,
-            retries: config.retries,
-            rng: config.rng,
-            skip_prepare: false,
-        })
+        let session = SnmpSession::connect_community(
+            config.host,
+            config.port,
+            config.community,
+            config.timeout,
+            config.retries,
+            config.rng,
+            version,
+        )
         .await?;
         Ok(Self {
             session,
@@ -202,26 +199,8 @@ impl Notifier {
     /// `local_engine` is present; `send_inform` discovers lazily either way.
     #[cfg(feature = "v3")]
     pub async fn connect_v3(config: crate::security::usm::V3Config) -> Result<Self, Error> {
-        let model = crate::security::usm::UsmModel::new(
-            config.user,
-            config.context_name,
-            config.local_engine.clone(),
-            Arc::clone(&config.clock),
-            config.rng.clone(),
-        );
-        let security = Arc::new(SecurityModel::Usm(Box::new(model)));
-        let session = SnmpSession::connect(SessionConfig {
-            host: config.host,
-            port: config.port,
-            security,
-            #[cfg(feature = "mib")]
-            bundle: None,
-            timeout: config.timeout,
-            retries: config.retries,
-            rng: config.rng,
-            skip_prepare: config.local_engine.is_some(),
-        })
-        .await?;
+        let skip_prepare = config.local_engine.is_some();
+        let session = SnmpSession::connect_v3(config, skip_prepare).await?;
         Ok(Self {
             session,
             version: SnmpVersion::V3,

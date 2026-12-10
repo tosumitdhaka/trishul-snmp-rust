@@ -68,35 +68,41 @@ pub fn encode_v3_message(
     msg_data_bytes: &[u8],
 ) -> Result<Vec<u8>, ProtocolError> {
     let (buf, _) = encode_v3_message_with_auth_offset_inner(
-        msg_id,
-        msg_max_size,
-        flags,
-        &usm_params.engine_id,
-        usm_params.engine_boots,
-        usm_params.engine_time,
-        &usm_params.username,
+        &V3EncodeInput {
+            msg_id,
+            msg_max_size,
+            flags,
+            engine_id: &usm_params.engine_id,
+            engine_boots: usm_params.engine_boots,
+            engine_time: usm_params.engine_time,
+            username: &usm_params.username,
+            priv_params: &usm_params.priv_params,
+            msg_data_bytes,
+        },
         &usm_params.auth_params,
-        &usm_params.priv_params,
-        msg_data_bytes,
     )?;
     Ok(buf)
+}
+
+/// Borrowed inputs for [`encode_v3_message_with_auth_offset`].
+pub(crate) struct V3EncodeInput<'a> {
+    pub msg_id: i64,
+    pub msg_max_size: i64,
+    pub flags: u8,
+    pub engine_id: &'a [u8],
+    pub engine_boots: i64,
+    pub engine_time: i64,
+    pub username: &'a [u8],
+    pub priv_params: &'a [u8],
+    pub msg_data_bytes: &'a [u8],
 }
 
 /// Encodes a full SNMPv3 message into a single `BerWriter` buffer with an
 /// `auth_len`-byte zero placeholder for `msgAuthenticationParameters`,
 /// returning `(wire_bytes, auth_params_content_offset)`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_v3_message_with_auth_offset(
-    msg_id: i64,
-    msg_max_size: i64,
-    flags: u8,
-    engine_id: &[u8],
-    engine_boots: i64,
-    engine_time: i64,
-    username: &[u8],
+    input: &V3EncodeInput<'_>,
     auth_len: usize,
-    priv_params: &[u8],
-    msg_data_bytes: &[u8],
 ) -> Result<(Vec<u8>, usize), ProtocolError> {
     const ZERO_AUTH: [u8; 64] = [0u8; 64];
     let auth_slice = if auth_len <= ZERO_AUTH.len() {
@@ -106,7 +112,14 @@ pub(crate) fn encode_v3_message_with_auth_offset(
             "Unsupported USM auth parameter length {auth_len}"
         )));
     };
-    encode_v3_message_with_auth_offset_inner(
+    encode_v3_message_with_auth_offset_inner(input, auth_slice)
+}
+
+fn encode_v3_message_with_auth_offset_inner(
+    input: &V3EncodeInput<'_>,
+    auth_params: &[u8],
+) -> Result<(Vec<u8>, usize), ProtocolError> {
+    let V3EncodeInput {
         msg_id,
         msg_max_size,
         flags,
@@ -114,25 +127,9 @@ pub(crate) fn encode_v3_message_with_auth_offset(
         engine_boots,
         engine_time,
         username,
-        auth_slice,
         priv_params,
         msg_data_bytes,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_v3_message_with_auth_offset_inner(
-    msg_id: i64,
-    msg_max_size: i64,
-    flags: u8,
-    engine_id: &[u8],
-    engine_boots: i64,
-    engine_time: i64,
-    username: &[u8],
-    auth_params: &[u8],
-    priv_params: &[u8],
-    msg_data_bytes: &[u8],
-) -> Result<(Vec<u8>, usize), ProtocolError> {
+    } = *input;
     let cap = 80
         + engine_id.len()
         + username.len()
@@ -497,16 +494,18 @@ mod tests {
         let usm = sample_usm(&[0u8; 12], &[]);
         let scoped = encode_scoped_pdu(&usm.engine_id, b"ctx", &get_pdu(1)).unwrap();
         let (raw, offset) = encode_v3_message_with_auth_offset(
-            1,
-            65507,
-            MSG_FLAG_AUTH | MSG_FLAG_REPORTABLE,
-            &usm.engine_id,
-            usm.engine_boots,
-            usm.engine_time,
-            &usm.username,
+            &V3EncodeInput {
+                msg_id: 1,
+                msg_max_size: 65507,
+                flags: MSG_FLAG_AUTH | MSG_FLAG_REPORTABLE,
+                engine_id: &usm.engine_id,
+                engine_boots: usm.engine_boots,
+                engine_time: usm.engine_time,
+                username: &usm.username,
+                priv_params: &usm.priv_params,
+                msg_data_bytes: &scoped,
+            },
             12,
-            &usm.priv_params,
-            &scoped,
         )
         .unwrap();
         assert_eq!(offset, locate_auth_params(&raw).unwrap());

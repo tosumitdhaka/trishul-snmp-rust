@@ -1,5 +1,6 @@
 //! UdpClient, UdpServer (bounded queue, drop counters) (← udp.py)
 
+use crate::util::MutexExt;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -125,17 +126,13 @@ impl UdpClient {
     #[must_use]
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.socket
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock_unpoisoned()
             .as_ref()
             .and_then(|socket| socket.local_addr().ok())
     }
 
     fn with_socket<T>(&self, f: impl FnOnce(&Arc<UdpSocket>) -> T) -> Result<T, TransportError> {
-        let guard = self
-            .socket
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.socket.lock_unpoisoned();
         match guard.as_ref() {
             Some(socket) => Ok(f(socket)),
             None => Err(TransportError::io(std::io::Error::new(
@@ -176,20 +173,14 @@ impl UdpTransport for UdpClient {
     fn open(&self) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
         Box::pin(async move {
             {
-                let guard = self
-                    .socket
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let guard = self.socket.lock_unpoisoned();
                 if guard.is_some() {
                     return Ok(());
                 }
             }
             let _open_guard = self.open_lock.lock().await;
             {
-                let guard = self
-                    .socket
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let guard = self.socket.lock_unpoisoned();
                 if guard.is_some() {
                     return Ok(());
                 }
@@ -259,10 +250,7 @@ impl UdpTransport for UdpClient {
                 })
             })?;
 
-            *self
-                .socket
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(socket));
+            *self.socket.lock_unpoisoned() = Some(Arc::new(socket));
             Ok(())
         })
     }
@@ -270,10 +258,7 @@ impl UdpTransport for UdpClient {
     fn close(&self) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
         Box::pin(async move {
             let _open_guard = self.open_lock.lock().await;
-            *self
-                .socket
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            *self.socket.lock_unpoisoned() = None;
             Ok(())
         })
     }
