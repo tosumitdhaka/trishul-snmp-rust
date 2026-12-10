@@ -15,6 +15,7 @@ mod common;
 mod output;
 
 use std::future::Future;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -330,42 +331,109 @@ async fn handle_listen(args: ListenArgs) -> Result<i32, String> {
             })
             .await
             .map_err(cli_error)?;
-            while remaining == 0 || received < remaining {
-                let Some(event) = listener.recv().await else {
-                    break;
-                };
-                let event = event.map_err(cli_error)?;
-                if received > 0 && !args.json {
-                    println!();
-                }
-                println!(
-                    "{}",
-                    render_notification_event(&event, args.json, args.numeric, args.json)
-                );
-                received += 1;
+            if args.port == 0 {
+                eprintln!("listening on {}", listener.local_addr());
+                let _ = std::io::stderr().flush();
             }
+            listen_loop(
+                || listener.recv(),
+                remaining,
+                &mut received,
+                args.json,
+                args.numeric,
+            )
+            .await?;
         }
         ListenerCliSecurity::V3 { user, local_engine } => {
             let listener = V3NotificationListener::bind(base_config, user, local_engine)
                 .await
                 .map_err(cli_error)?;
-            while remaining == 0 || received < remaining {
-                let Some(event) = listener.recv().await else {
-                    break;
-                };
-                let event = event.map_err(cli_error)?;
-                if received > 0 && !args.json {
-                    println!();
-                }
-                println!(
-                    "{}",
-                    render_notification_event(&event, args.json, args.numeric, args.json)
-                );
-                received += 1;
+            if args.port == 0 {
+                eprintln!("listening on {}", listener.local_addr());
+                let _ = std::io::stderr().flush();
             }
+            listen_loop(
+                || listener.recv(),
+                remaining,
+                &mut received,
+                args.json,
+                args.numeric,
+            )
+            .await?;
         }
     }
     Ok(0)
+}
+
+async fn listen_loop<F, Fut>(
+    mut next_event: F,
+    remaining: usize,
+    received: &mut usize,
+    json: bool,
+    numeric: bool,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<Result<crate::notify::event::NotificationEvent, Error>>>,
+{
+    let ctrl_c = ctrl_c_signal();
+    tokio::pin!(ctrl_c);
+    while remaining == 0 || *received < remaining {
+        let maybe_event = tokio::select! {
+            _ = &mut ctrl_c => break,
+            ev = next_event() => ev,
+        };
+        let Some(event) = maybe_event else {
+            break;
+        };
+        let event = event.map_err(cli_error)?;
+        if *received > 0 && !json {
+            println!();
+        }
+        println!("{}", render_notification_event(&event, json, numeric, json));
+        let _ = std::io::stdout().flush();
+        *received += 1;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn ctrl_c_signal() {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static SIGINT_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn handle_sigint(_sig: libc::c_int) {
+        let fd = SIGINT_WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte = 1u8;
+            unsafe {
+                let _ = libc::write(fd, std::ptr::from_ref(&byte).cast(), 1);
+            }
+        }
+    }
+
+    let Ok((rx, tx)) = tokio::net::UnixDatagram::pair() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    SIGINT_WRITE_FD.store(tx.as_raw_fd(), Ordering::Relaxed);
+    unsafe {
+        let _ = libc::signal(
+            libc::SIGINT,
+            handle_sigint as *const () as libc::sighandler_t,
+        );
+    }
+    let mut buf = [0u8; 1];
+    let _ = rx.recv(&mut buf).await;
+    SIGINT_WRITE_FD.store(-1, Ordering::Relaxed);
+    drop(tx);
+}
+
+#[cfg(not(unix))]
+async fn ctrl_c_signal() {
+    std::future::pending::<()>().await;
 }
 
 fn handle_decode_notification(args: DecodeArgs) -> Result<i32, String> {

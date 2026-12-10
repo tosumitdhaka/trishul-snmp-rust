@@ -714,3 +714,36 @@ fn response_error_status_rejects_unknown_values() {
 fn hex_helper_is_available() {
     assert_eq!(hex("020105"), vec![0x02, 0x01, 0x05]);
 }
+
+#[tokio::test]
+async fn v2c_get_ipv6_loopback_roundtrip() {
+    let objects = vec![(oid(&SYS_UPTIME), SnmpValue::TimeTicks(54321))];
+    let Ok((agent, port)) = FakeAgent::spawn_configured(
+        common::agent::multi_object_logic(objects, false),
+        common::agent::FakeAgentConfig {
+            host: "::1".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    else {
+        return; // IPv6 loopback disabled in kernel
+    };
+    let manager = trishul_snmp::manager::Manager::connect_v2c(
+        trishul_snmp::security::community::CommunityConfig {
+            host: "::1".to_string(),
+            port,
+            community: "public".to_string(),
+            bundle: None,
+            timeout: Duration::from_secs(1),
+            retries: 0,
+            rng: Arc::new(trishul_snmp::time::SystemRng),
+        },
+    )
+    .await
+    .unwrap();
+    let response = manager.get(vec!["1.3.6.1.2.1.1.3.0"]).await.unwrap();
+    assert_eq!(response.error_status, ErrorStatus::NoError);
+    assert_eq!(response.varbinds[0].value, SnmpValue::TimeTicks(54321));
+    agent.stop();
+}

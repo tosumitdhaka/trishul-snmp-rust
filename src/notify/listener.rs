@@ -510,18 +510,46 @@ enum Dispatch {
 /// Sends one reply datagram, surfacing a transport failure as an `Err` event
 /// on the channel (the reference raises `TransportError` out of `receive()`;
 /// listener.py:249, 397). `Err` responses are never silently ignored.
+async fn send_or_cancel(
+    tx: &mpsc::Sender<Result<NotificationEvent, Error>>,
+    item: Result<NotificationEvent, Error>,
+    cancel: &mut watch::Receiver<bool>,
+) -> bool {
+    if *cancel.borrow() {
+        return false;
+    }
+    tokio::select! {
+        changed = cancel.changed() => {
+            let _ = changed;
+            false
+        }
+        res = tx.send(item) => res.is_ok(),
+    }
+}
+
 async fn dispatch_reply<F, Fut>(
     send: F,
     tx: &mpsc::Sender<Result<NotificationEvent, Error>>,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Dispatch
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(), TransportError>>,
 {
-    match send().await {
+    if *cancel.borrow() {
+        return Dispatch::ChannelClosed;
+    }
+    let send_res = tokio::select! {
+        changed = cancel.changed() => {
+            let _ = changed;
+            return Dispatch::ChannelClosed;
+        }
+        res = send() => res,
+    };
+    match send_res {
         Ok(()) => Dispatch::Continue,
         Err(error) => {
-            if tx.send(Err(Error::Transport(error))).await.is_ok() {
+            if send_or_cancel(tx, Err(Error::Transport(error)), cancel).await {
                 Dispatch::ErrSent
             } else {
                 Dispatch::ChannelClosed
@@ -543,6 +571,9 @@ async fn v2c_receive_loop(
     mut cancel: watch::Receiver<bool>,
 ) {
     loop {
+        if *cancel.borrow() {
+            break;
+        }
         tokio::select! {
             changed = cancel.changed() => {
                 if changed.is_err() || *cancel.borrow() {
@@ -560,6 +591,7 @@ async fn v2c_receive_loop(
                             match dispatch_reply(
                                 || server.sendto(&reply, datagram.source_address),
                                 &tx,
+                                &mut cancel,
                             ).await
                             {
                                 Dispatch::Continue => {}
@@ -567,13 +599,13 @@ async fn v2c_receive_loop(
                                 Dispatch::ChannelClosed => break,
                             }
                         }
-                        if tx.send(Ok(*event)).await.is_err() {
+                        if !send_or_cancel(&tx, Ok(*event), &mut cancel).await {
                             break;
                         }
                     }
                     Ok(V2cOutcome::Dropped) => {}
                     Err(error) => {
-                        if tx.send(Err(error)).await.is_err() {
+                        if !send_or_cancel(&tx, Err(error), &mut cancel).await {
                             break;
                         }
                     }
@@ -680,6 +712,9 @@ async fn v3_receive_loop(
     mut cancel: watch::Receiver<bool>,
 ) {
     loop {
+        if *cancel.borrow() {
+            break;
+        }
         tokio::select! {
             changed = cancel.changed() => {
                 if changed.is_err() || *cancel.borrow() {
@@ -703,6 +738,7 @@ async fn v3_receive_loop(
                             match dispatch_reply(
                                 || server.sendto(&reply, datagram.source_address),
                                 &tx,
+                                &mut cancel,
                             ).await
                             {
                                 Dispatch::Continue => {}
@@ -710,7 +746,7 @@ async fn v3_receive_loop(
                                 Dispatch::ChannelClosed => break,
                             }
                         }
-                        if tx.send(Ok(*event)).await.is_err() {
+                        if !send_or_cancel(&tx, Ok(*event), &mut cancel).await {
                             break;
                         }
                     }
@@ -718,6 +754,7 @@ async fn v3_receive_loop(
                         match dispatch_reply(
                             || server.sendto(&reply, datagram.source_address),
                             &tx,
+                            &mut cancel,
                         ).await
                         {
                             Dispatch::ChannelClosed => break,
@@ -726,7 +763,7 @@ async fn v3_receive_loop(
                     }
                     Ok(V3Outcome::Dropped) => {}
                     Err(error) => {
-                        if tx.send(Err(error)).await.is_err() {
+                        if !send_or_cancel(&tx, Err(error), &mut cancel).await {
                             break;
                         }
                     }
@@ -1219,9 +1256,11 @@ mod tests {
     #[tokio::test]
     async fn dispatch_reply_send_failure_surfaces_err_event() {
         let (tx, mut rx) = mpsc::channel(4);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
         let dispatch = dispatch_reply(
             || async { Err(TransportError::Io("boom".to_string())) },
             &tx,
+            &mut cancel_rx,
         )
         .await;
         assert_eq!(
@@ -1239,7 +1278,8 @@ mod tests {
     #[tokio::test]
     async fn dispatch_reply_send_success_is_silent() {
         let (tx, mut rx) = mpsc::channel(4);
-        let dispatch = dispatch_reply(|| async { Ok(()) }, &tx).await;
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let dispatch = dispatch_reply(|| async { Ok(()) }, &tx, &mut cancel_rx).await;
         assert_eq!(dispatch, Dispatch::Continue);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())

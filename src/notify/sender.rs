@@ -1,4 +1,4 @@
-//! Notifier (v1/v2c trap/inform) (← notify/client.py)
+//! Notifier (v1/v2c/v3 trap/inform) (← notify/client.py)
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use crate::security::SecurityModel;
 use crate::security::community::{CommunityConfig, CommunityModel};
 use crate::session::{SessionConfig, SnmpSession};
 use crate::target::{Target, normalize_target};
+use crate::transport::dispatcher::IdGuard;
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::{Response, VarBind};
@@ -58,11 +59,7 @@ impl Default for V1TrapSpec {
     }
 }
 
-/// SNMP notification sender for v1/v2c (v3 constructors land in Phase 3).
-///
-/// `send_trap`/`send_inform` are single-flight under the session's
-/// `request_lock` (the trap path releases the reserved request id on every
-/// exit, dispatcher.py discipline).
+/// SNMP notification sender for v1/v2c/v3.
 pub struct Notifier {
     /// The underlying session.
     pub session: SnmpSession,
@@ -134,8 +131,11 @@ impl Notifier {
         })
     }
 
-    /// Sends a v2c SNMPv2-TRAP and returns the request id
+    /// Sends a v2c/v3 SNMPv2-TRAP and returns the request id
     /// (← notify/client.py:Notifier.send_trap).
+    ///
+    /// Protected by an RAII [`IdGuard`] so cancelling the future at the
+    /// `send_only` await point never leaks the reserved `request_id`.
     pub async fn send_trap(
         &self,
         notification: impl Into<Target>,
@@ -156,15 +156,13 @@ impl Notifier {
             self.session.bundle.as_deref(),
         )?;
 
-        let _guard = self.session.request_lock.lock().await;
         let request = self
             .session
             .dispatcher
             .prepare_request(PduKind::SnmpV2Trap, built, 0, 0)?;
         let request_id = request.request_id;
-        let result = self.session.dispatcher.send_only(&request).await;
-        self.session.dispatcher.release_request(request_id);
-        result?;
+        let _id_guard = IdGuard::new(&self.session.dispatcher, request_id);
+        self.session.dispatcher.send_only(&request).await?;
         Ok(request_id)
     }
 
@@ -198,16 +196,17 @@ impl Notifier {
         };
         let encoded = self.session.security.wrap_pdu(&pdu)?;
 
-        let _guard = self.session.request_lock.lock().await;
         let request = crate::transport::dispatcher::PreparedRequest {
             request_id: effective_timestamp,
             encoded_message: encoded,
+            msg_id: None,
+            pdu: None,
         };
         self.session.dispatcher.send_only(&request).await?;
         Ok(effective_timestamp)
     }
 
-    /// Sends an INFORM and waits for the response (v2c only;
+    /// Sends an INFORM and waits for the response (v2c/v3;
     /// ← notify/client.py:Notifier.send_inform).
     pub async fn send_inform(
         &self,
@@ -229,38 +228,20 @@ impl Notifier {
             self.session.bundle.as_deref(),
         )?;
 
-        let _guard = self.session.request_lock.lock().await;
         // v3: discover peer engine state lazily on first use
-        // (notify/client.py:300–303).
+        // (notify/client.py:300–303), serialized once across concurrent callers.
         if let SecurityModel::Usm(model) = &*self.session.security
             && !model.peer_engine_discovered()
         {
-            model.prepare(&self.session.dispatcher).await?;
-        }
-        let request =
-            self.session
-                .dispatcher
-                .prepare_request(PduKind::InformRequest, built.clone(), 0, 0)?;
-        let pdu = match self.session.dispatcher.send_prepared_request(request).await {
-            Ok(pdu) => pdu,
-            Err(Error::EngineRecovery(_)) => {
-                // The model adopted the peer's authoritative state from the
-                // REPORT; re-issue the inform once (notify/client.py:307–322).
-                let request =
-                    self.session
-                        .dispatcher
-                        .prepare_request(PduKind::InformRequest, built, 0, 0)?;
-                match self.session.dispatcher.send_prepared_request(request).await {
-                    Ok(pdu) => pdu,
-                    Err(Error::EngineRecovery(report)) => {
-                        let _ = self.session.security.take_recovery();
-                        return Err(Error::EngineRecovery(report));
-                    }
-                    Err(other) => return Err(other),
-                }
+            let _discover_guard = self.session.request_lock.lock().await;
+            if !model.peer_engine_discovered() {
+                model.prepare(&self.session.dispatcher).await?;
             }
-            Err(other) => return Err(other),
-        };
+        }
+        let pdu = self
+            .session
+            .exchange_with_recovery(PduKind::InformRequest, built, 0, 0)
+            .await?;
         response_from_pdu(pdu, self.session.bundle.as_deref())
     }
 }

@@ -256,3 +256,40 @@ async fn v1_trap_spec_is_unaffected_by_v3() {
     let _: Option<PduKind> = None;
     let _ = SnmpValue::Null;
 }
+
+#[tokio::test]
+async fn v3_manager_ipv6_loopback_roundtrip() {
+    let u = user("v6user", AuthProtocol::Sha256);
+    let objects = vec![(
+        common::oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]),
+        SnmpValue::OctetString(b"v3 ipv6 agent".to_vec()),
+    )];
+    let model = usm_agent_model(u.clone(), ENGINE_ID.to_vec(), 1, 1000);
+    let Ok((agent, port)) = FakeAgent::spawn_configured(
+        common::agent::multi_object_logic(objects, false),
+        common::agent::FakeAgentConfig {
+            host: "::1".to_string(),
+            usm: Some(AgentUsm {
+                model: Arc::new(model),
+                engine_id: ENGINE_ID.to_vec(),
+                engine_boots: 1,
+                engine_time: 1000,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    else {
+        return; // IPv6 loopback disabled in kernel
+    };
+    let mut cfg = v3_config(port, u);
+    cfg.host = "::1".to_string();
+    let manager = Manager::connect_v3(cfg).await.unwrap();
+    let response = manager.get(vec!["1.3.6.1.2.1.1.1.0"]).await.unwrap();
+    assert_eq!(response.error_status, ErrorStatus::NoError);
+    assert_eq!(
+        response.varbinds[0].value,
+        SnmpValue::OctetString(b"v3 ipv6 agent".to_vec())
+    );
+    agent.stop();
+}

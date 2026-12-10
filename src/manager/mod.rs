@@ -1,4 +1,4 @@
-//! Manager (v1/v2c constructors), get/… (← client.py)
+//! Manager (v1/v2c/v3 constructors), get/… (← client.py)
 
 pub mod v1_bulk;
 pub mod walk;
@@ -6,7 +6,7 @@ pub mod walk;
 use std::sync::Arc;
 
 use crate::codec::message::SnmpVersion;
-use crate::codec::pdu::{Pdu, PduKind, response_error_status};
+use crate::codec::pdu::{PduKind, response_error_status};
 use crate::error::Error;
 use crate::manager::walk::WalkOptions;
 use crate::security::SecurityModel;
@@ -25,13 +25,10 @@ pub type V1Config = CommunityConfig;
 /// [`CommunityConfig`] keeping the architecture §5.5 name public.
 pub type V2cConfig = CommunityConfig;
 
-/// SNMP manager for v1/v2c (connect_v3 is Phase 3).
+/// SNMP manager for v1/v2c/v3.
 ///
-/// # Lock discipline
-///
-/// `get`/`get_next`/`get_bulk` acquire the session's `request_lock` once for a
-/// single exchange; `walk`/`bulkwalk` and the V1 GETBULK downgrade acquire it
-/// per request (walk.py:19–27; §5.5).
+/// Concurrent callers share the underlying [`SnmpSession`] and its
+/// demultiplexing `RequestDispatcher` without single-flight locking.
 pub struct Manager {
     /// The underlying session.
     pub session: SnmpSession,
@@ -161,7 +158,6 @@ impl Manager {
         max_repetitions: Option<u32>,
     ) -> Result<Response, Error> {
         let varbinds = vec![VarBind::new(oid.clone(), SnmpValue::Null)];
-        let _guard = self.session.request_lock.lock().await;
         let (kind, error_index) = match max_repetitions {
             Some(count) => {
                 let count = i32::try_from(count).map_err(|_| {
@@ -171,80 +167,15 @@ impl Manager {
             }
             None => (PduKind::GetNextRequest, 0),
         };
-        // Same recovery-retry semantics as request(): a mid-walk
-        // notInTimeWindows REPORT retries once and the walk continues
-        // (client.py:118–169 — walk → get_next/get_bulk → _request).
         let pdu = self
+            .session
             .exchange_with_recovery(kind, varbinds, 0, error_index)
             .await?;
         response_from_pdu(pdu, self.session.bundle.as_deref())
     }
 
-    /// Exchanges a single request, retrying exactly once on adopted engine
-    /// recovery (client.py:150–169; §5.4). Shared by the single-exchange path
-    /// (`request`) and the walk primitives (`get_oid`) so a mid-walk
-    /// notInTimeWindows REPORT retries and the walk continues.
-    async fn exchange_with_recovery(
-        &self,
-        kind: PduKind,
-        varbinds: Vec<VarBind>,
-        error_status: i32,
-        error_index: i32,
-    ) -> Result<Pdu, Error> {
-        match self
-            .session
-            .dispatcher
-            .send_pdu(kind, varbinds.clone(), error_status, error_index)
-            .await
-        {
-            Ok(pdu) => Ok(pdu),
-            Err(Error::EngineRecovery(_)) => {
-                // The dispatcher already consumed the recovery report (it is
-                // carried in the error); the model adopted the peer's state,
-                // so retry exactly once. A second REPORT on the retry
-                // propagates — one retry, no loop.
-                match self
-                    .session
-                    .dispatcher
-                    .send_pdu(kind, varbinds, error_status, error_index)
-                    .await
-                {
-                    Ok(pdu) => Ok(pdu),
-                    Err(Error::EngineRecovery(report)) => {
-                        // Clear any residual flag so a later stray datagram
-                        // cannot trigger a spurious recovery (client.py:165–169).
-                        let _ = self.session.security.take_recovery();
-                        Err(Error::EngineRecovery(report))
-                    }
-                    Err(other) => Err(other),
-                }
-            }
-            Err(timeout @ Error::Timeout { .. }) => {
-                // Risk #14: the reference catches RequestTimeoutError too and
-                // consults the recovery flag before deciding whether to retry.
-                // In the typed flow the dispatcher consumes recoveries
-                // immediately, so this check is normally empty — but a REPORT
-                // adopted just before the deadline expired must still retry
-                // once rather than mis-report a timeout.
-                if self.session.security.take_recovery().is_none() {
-                    return Err(timeout);
-                }
-                match self
-                    .session
-                    .dispatcher
-                    .send_pdu(kind, varbinds, error_status, error_index)
-                    .await
-                {
-                    Ok(pdu) => Ok(pdu),
-                    Err(other) => Err(other),
-                }
-            }
-            Err(other) => Err(other),
-        }
-    }
-
     /// The shared single-exchange path: normalize targets, build null
-    /// varbinds, exchange under one lock, retrying once on adopted engine
+    /// varbinds, exchange concurrently, retrying once on adopted engine
     /// recovery (← client.py:_request; §5.4).
     async fn request(
         &self,
@@ -259,8 +190,8 @@ impl Manager {
             .iter()
             .map(|oid| VarBind::new(oid.clone(), SnmpValue::Null))
             .collect();
-        let _guard = self.session.request_lock.lock().await;
         let pdu = self
+            .session
             .exchange_with_recovery(kind, varbinds, error_status, error_index)
             .await?;
         response_from_pdu(pdu, self.session.bundle.as_deref())

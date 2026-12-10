@@ -162,6 +162,7 @@ pub struct SnmpResponder {
     max_response_bytes: usize,
     v3: Option<V3Responder>,
     cancel: watch::Sender<bool>,
+    _cancel_rx: watch::Receiver<bool>,
     local_addr: SocketAddr,
     /// Handler panics caught and isolated by the serve loop (§8 responder
     /// panic counter; the `responder: …` stderr branch).
@@ -222,7 +223,7 @@ impl SnmpResponder {
                 clock: Arc::clone(&config.clock),
             }
         });
-        let (cancel, _) = watch::channel(false);
+        let (cancel, cancel_rx) = watch::channel(false);
         Ok(Self {
             server,
             source,
@@ -235,6 +236,7 @@ impl SnmpResponder {
             max_response_bytes: config.max_response_bytes,
             v3,
             cancel,
+            _cancel_rx: cancel_rx,
             local_addr,
             panic_count: AtomicU64::new(0),
             recent_panics: Mutex::new(VecDeque::with_capacity(RECENT_PANICS_CAP)),
@@ -335,6 +337,9 @@ impl SnmpResponder {
         let mut handled = 0usize;
         let mut cancel_rx = self.cancel.subscribe();
         while count == 0 || handled < count {
+            if *cancel_rx.borrow() {
+                break;
+            }
             tokio::select! {
                 changed = cancel_rx.changed() => {
                     if changed.is_err() || *cancel_rx.borrow() {

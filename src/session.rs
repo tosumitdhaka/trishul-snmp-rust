@@ -3,12 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::codec::pdu::{Pdu, PduKind};
 use crate::error::Error;
 use crate::mib::MibBundle;
 use crate::security::SecurityModel;
 use crate::time::Rng;
 use crate::transport::dispatcher::RequestDispatcher;
 use crate::transport::udp::{UdpClient, UdpTransport};
+use crate::types::varbind::VarBind;
 
 /// Wire configuration shared by the session constructors.
 #[derive(Clone)]
@@ -37,15 +39,9 @@ pub struct SessionConfig {
 /// An open SNMP session: security model + transport + dispatcher
 /// (← session.py:SnmpSession; §5.5).
 ///
-/// # Lock discipline
-///
-/// `request_lock` serializes request/response exchanges through the session so
-/// concurrent callers cannot interleave responses (the reference's
-/// `_request_lock`; session.py:70–74). Lock discipline: `get`/`get_next`/
-/// `get_bulk` acquire it once around a single exchange; `walk`/`bulkwalk` and
-/// the V1 GETBULK downgrade acquire it **per request** so one long walk cannot
-/// starve other callers. The lock guard must never be held across a wait that
-/// could deadlock a concurrent close; use `Drop` teardown for cancellation.
+/// Concurrent callers share the `RequestDispatcher` via its dual-key
+/// (`request_id` + `msg_id`) leader-follower demultiplexer; `request_lock` is
+/// retained only for one-time lazy USM discovery serialization.
 pub struct SnmpSession {
     /// The optional MIB bundle for symbolic translation and enrichment
     /// (← session.py:SnmpSession.bundle; §5.5).
@@ -56,7 +52,7 @@ pub struct SnmpSession {
     pub client: Arc<dyn UdpTransport>,
     /// The request dispatcher.
     pub dispatcher: RequestDispatcher,
-    /// Serializes request/response exchanges.
+    /// Serializes one-time lazy USM discovery probes.
     pub request_lock: tokio::sync::Mutex<()>,
 }
 
@@ -99,6 +95,56 @@ impl SnmpSession {
             client,
             dispatcher,
             request_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Exchanges a single request, retrying exactly once on adopted engine
+    /// recovery (client.py:150–169, notify/client.py:307–322; §5.4). Shared by
+    /// `Manager` and `Notifier::send_inform`.
+    pub async fn exchange_with_recovery(
+        &self,
+        kind: PduKind,
+        varbinds: Vec<VarBind>,
+        error_status: i32,
+        error_index: i32,
+    ) -> Result<Pdu, Error> {
+        match self
+            .dispatcher
+            .send_pdu(kind, varbinds.clone(), error_status, error_index)
+            .await
+        {
+            Ok(pdu) => Ok(pdu),
+            Err(Error::EngineRecovery(_)) => {
+                // The dispatcher already consumed the recovery report (it is
+                // carried in the error); the model adopted the peer's state,
+                // so retry exactly once. A second REPORT on the retry
+                // propagates — one retry, no loop.
+                match self
+                    .dispatcher
+                    .send_pdu(kind, varbinds, error_status, error_index)
+                    .await
+                {
+                    Ok(pdu) => Ok(pdu),
+                    Err(Error::EngineRecovery(report)) => {
+                        // Clear any residual flag so a later stray datagram
+                        // cannot trigger a spurious recovery (client.py:165–169).
+                        let _ = self.security.take_recovery();
+                        Err(Error::EngineRecovery(report))
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            Err(timeout @ Error::Timeout { .. }) => {
+                // Risk #14: a REPORT adopted just before the deadline expired
+                // must still retry once rather than mis-report a timeout.
+                if self.security.take_recovery().is_none() {
+                    return Err(timeout);
+                }
+                self.dispatcher
+                    .send_pdu(kind, varbinds, error_status, error_index)
+                    .await
+            }
+            Err(other) => Err(other),
         }
     }
 }
