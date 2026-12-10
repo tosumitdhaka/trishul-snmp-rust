@@ -191,12 +191,50 @@ async fn manager_recovery_report_without_adoption_is_swallowed() {
     assert!(matches!(err, Error::Timeout { .. }), "got {err:?}");
 }
 
+fn build_recovery_report_for(
+    request: &[u8],
+    engine_id: &[u8],
+    engine_boots: u32,
+    engine_time: u32,
+    username: &[u8],
+) -> Vec<u8> {
+    let view = trishul_snmp::codec::v3::decode_v3_message(request).unwrap();
+    let report = Pdu {
+        kind: PduKind::Report,
+        request_id: 1,
+        error_status: 0,
+        error_index: 0,
+        varbinds: vec![VarBind::new(
+            Oid::from_arcs(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0]).unwrap(),
+            SnmpValue::Counter32(1),
+        )],
+        v1_trap: None,
+    };
+    let scoped = trishul_snmp::codec::v3::encode_scoped_pdu(engine_id, b"", &report).unwrap();
+    let usm = trishul_snmp::codec::v3::UsmSecurityParameters {
+        engine_id: engine_id.to_vec(),
+        engine_boots: i64::from(engine_boots),
+        engine_time: i64::from(engine_time),
+        username: username.to_vec(),
+        auth_params: Vec::new(),
+        priv_params: Vec::new(),
+    };
+    trishul_snmp::codec::v3::encode_v3_message(view.msg_id, 65507, 0, &usm, &scoped).unwrap()
+}
+
 #[tokio::test]
 async fn manager_second_report_on_retry_propagates() {
     // Both attempts draw a recovery REPORT: the first is retried once, the
     // second propagates (no loop, no leftover flag).
-    let report = build_recovery_report(&ENGINE_ID, REPORT_BOOTS, REPORT_TIME, b"simulator");
-    let transport = FakeTransport::new(move |_request| vec![report.clone()]);
+    let transport = FakeTransport::new(move |request| {
+        vec![build_recovery_report_for(
+            request,
+            &ENGINE_ID,
+            REPORT_BOOTS,
+            REPORT_TIME,
+            b"simulator",
+        )]
+    });
     let manager = manager_over(Arc::clone(&transport));
 
     let err = manager.get(vec!["1.3.6.1.2.1.1.1.0"]).await.unwrap_err();
@@ -444,14 +482,18 @@ async fn v3notifier_send_inform_unrelated_errors_propagate_without_retry() {
 async fn v3notifier_send_inform_second_report_clears_flag_and_propagates() {
     // Both exchanges draw a REPORT: the first is retried once, the second
     // propagates and the residual recovery flag is cleared (no loop).
-    let report = build_recovery_report(&ENGINE_ID, 2, 100, b"simulator");
     let sends = Arc::new(AtomicUsize::new(0));
     let transport = FakeTransport::new({
-        let report = report.clone();
         let sends = Arc::clone(&sends);
-        move |_| {
+        move |request| {
             sends.fetch_add(1, Ordering::SeqCst);
-            vec![report.clone()]
+            vec![build_recovery_report_for(
+                request,
+                &ENGINE_ID,
+                2,
+                100,
+                b"simulator",
+            )]
         }
     });
     let notifier = notifier_over(transport);

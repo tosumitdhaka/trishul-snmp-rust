@@ -63,8 +63,23 @@ fn is_transient_udp_error(err: &std::io::Error) -> bool {
     ) {
         return true;
     }
-    #[cfg(unix)]
-    if err.raw_os_error() == Some(libc::ENOBUFS) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if err.raw_os_error() == Some(105) {
+        return true;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    if err.raw_os_error() == Some(55) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(10055) {
         return true;
     }
     false

@@ -376,7 +376,9 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<Result<crate::notify::event::NotificationEvent, Error>>>,
 {
-    let ctrl_c = ctrl_c_signal();
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
     tokio::pin!(ctrl_c);
     while remaining == 0 || *received < remaining {
         let maybe_event = tokio::select! {
@@ -395,45 +397,6 @@ where
         *received += 1;
     }
     Ok(())
-}
-
-#[cfg(unix)]
-async fn ctrl_c_signal() {
-    use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicI32, Ordering};
-
-    static SIGINT_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-    extern "C" fn handle_sigint(_sig: libc::c_int) {
-        let fd = SIGINT_WRITE_FD.load(Ordering::Relaxed);
-        if fd >= 0 {
-            let byte = 1u8;
-            unsafe {
-                let _ = libc::write(fd, std::ptr::from_ref(&byte).cast(), 1);
-            }
-        }
-    }
-
-    let Ok((rx, tx)) = tokio::net::UnixDatagram::pair() else {
-        std::future::pending::<()>().await;
-        return;
-    };
-    SIGINT_WRITE_FD.store(tx.as_raw_fd(), Ordering::Relaxed);
-    unsafe {
-        let _ = libc::signal(
-            libc::SIGINT,
-            handle_sigint as *const () as libc::sighandler_t,
-        );
-    }
-    let mut buf = [0u8; 1];
-    let _ = rx.recv(&mut buf).await;
-    SIGINT_WRITE_FD.store(-1, Ordering::Relaxed);
-    drop(tx);
-}
-
-#[cfg(not(unix))]
-async fn ctrl_c_signal() {
-    std::future::pending::<()>().await;
 }
 
 fn handle_decode_notification(args: DecodeArgs) -> Result<i32, String> {

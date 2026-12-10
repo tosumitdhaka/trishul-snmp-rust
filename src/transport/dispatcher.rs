@@ -396,7 +396,7 @@ impl RequestDispatcher {
                         }
                         Err(other) => return Err(Error::Transport(other)),
                         Ok(data) => {
-                            self.route_inbound(&data, Some(&slot));
+                            self.route_inbound(&data);
                         }
                     }
                 }
@@ -432,7 +432,7 @@ impl RequestDispatcher {
         }
     }
 
-    fn route_inbound(&self, data: &[u8], fallback_slot: Option<&WaiterSlot>) {
+    fn route_inbound(&self, data: &[u8]) {
         let inbound_msg_id = extract_v3_msg_id(data);
         if let Some(mid) = inbound_msg_id {
             let raw_slot = {
@@ -463,60 +463,42 @@ impl RequestDispatcher {
             }
             UnwrapOutcome::NotForUs | UnwrapOutcome::Malformed(_) => {}
             UnwrapOutcome::AuthFailed => {
-                let slot = self.claim_error_waiter(inbound_msg_id, None, fallback_slot);
-                if let Some(slot) = slot {
+                if let Some(slot) = self.claim_error_waiter(inbound_msg_id) {
                     deliver_waiter(&slot, Err(Error::Authentication));
                 }
             }
             UnwrapOutcome::EngineRecoveryPending => {
-                if let Some(report) = self.security.take_recovery() {
-                    let slot = self.claim_error_waiter(inbound_msg_id, None, fallback_slot);
-                    if let Some(slot) = slot {
-                        deliver_waiter(&slot, Err(Error::EngineRecovery(report)));
-                    }
+                if let Some(report) = self.security.take_recovery()
+                    && let Some(slot) = self.claim_error_waiter(inbound_msg_id)
+                {
+                    deliver_waiter(&slot, Err(Error::EngineRecovery(report)));
                 }
             }
         }
     }
 
-    fn claim_error_waiter(
-        &self,
-        msg_id: Option<u32>,
-        request_id: Option<u32>,
-        fallback_slot: Option<&WaiterSlot>,
-    ) -> Option<WaiterSlot> {
+    fn claim_error_waiter(&self, msg_id: Option<u32>) -> Option<WaiterSlot> {
+        let mid = msg_id?;
         let mut demux = self
             .demux
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(mid) = msg_id
-            && let Some(slot) = demux.msg_id_waiters.remove(&mid)
-        {
-            return Some(slot);
-        }
-        if let Some(rid) = request_id
-            && let Some(slot) = demux.request_waiters.remove(&rid)
-        {
-            return Some(slot);
-        }
-        if let Some(fallback) = fallback_slot {
-            return Some(Arc::clone(fallback));
-        }
-        if demux.request_waiters.len() == 1 {
-            return demux.request_waiters.values().next().cloned();
-        }
-        None
+        demux.msg_id_waiters.remove(&mid)
     }
 
     /// Sends a raw datagram and returns the first decoded response (or the
     /// raw bytes for USM discovery), retrying on timeout
     /// (dispatcher.py:send_raw_and_receive).
     pub async fn send_raw_and_receive(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        let mid = extract_v3_msg_id(data).ok_or_else(|| {
+            Error::Protocol(ProtocolError::new(
+                "send_raw_and_receive requires an SNMPv3 msgID",
+            ))
+        })?;
         let attempts = self.retries.saturating_add(1);
-        let msg_id = extract_v3_msg_id(data);
         for _ in 0..attempts {
             self.client.send(data).await.map_err(Error::Transport)?;
-            match self.wait_for_raw(msg_id).await {
+            match self.wait_for_raw(mid).await {
                 Err(Error::Timeout { .. }) => {}
                 other => return other,
             }
@@ -526,15 +508,7 @@ impl RequestDispatcher {
         })
     }
 
-    async fn wait_for_raw(&self, msg_id: Option<u32>) -> Result<Vec<u8>, Error> {
-        let Some(mid) = msg_id else {
-            return match self.client.receive(self.timeout).await {
-                Err(TransportError::Timeout) => Err(Error::Timeout { attempts: 1 }),
-                Err(other) => Err(Error::Transport(other)),
-                Ok(reply) => Ok(reply),
-            };
-        };
-
+    async fn wait_for_raw(&self, mid: u32) -> Result<Vec<u8>, Error> {
         let (tx, mut rx) = oneshot::channel();
         let slot: RawSlot = Arc::new(Mutex::new(Some(tx)));
         {
@@ -592,7 +566,7 @@ impl RequestDispatcher {
                             if extract_v3_msg_id(&data) == Some(mid) {
                                 return Ok(data);
                             }
-                            self.route_inbound(&data, None);
+                            self.route_inbound(&data);
                         }
                     }
                 }
