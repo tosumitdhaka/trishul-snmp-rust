@@ -1454,6 +1454,7 @@ async fn v3_manager_roundtrip() {
         retries: 0,
         clock: Arc::new(SystemClock),
         rng: Arc::new(SystemRng),
+        key_cache: None,
     })
     .await
     .expect("connect v3 manager");
@@ -1521,6 +1522,7 @@ async fn v3_auth_priv_roundtrip() {
         retries: 0,
         clock: Arc::new(SystemClock),
         rng: Arc::new(SystemRng),
+        key_cache: None,
     })
     .await
     .expect("connect v3 manager");
@@ -1725,6 +1727,7 @@ async fn v3_not_in_time_windows_recovery_roundtrip() {
         retries: 0,
         clock: Arc::new(SystemClock),
         rng: Arc::new(SystemRng),
+        key_cache: None,
     })
     .await
     .expect("connect v3 manager");

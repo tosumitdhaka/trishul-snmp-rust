@@ -44,8 +44,7 @@ impl AuthProtocol {
     }
 }
 
-/// USM privacy protocols. DES-CBC is locked out (architecture §1); the AES
-/// and 3DES variants gate in Phase 4 (priv.rs).
+/// USM privacy protocols. DES-CBC is locked out (architecture §1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PrivProtocol {
     /// No privacy.
@@ -62,6 +61,7 @@ pub enum PrivProtocol {
 
 /// Required length of an already-localized auth key per protocol: the hash
 /// digest length (RFC 3414 / RFC 7860).
+#[inline]
 #[must_use]
 pub fn auth_localized_key_length(protocol: AuthProtocol) -> usize {
     match protocol {
@@ -76,6 +76,7 @@ pub fn auth_localized_key_length(protocol: AuthProtocol) -> usize {
 }
 
 /// Truncated HMAC tag length per protocol (RFC 3414 §3.3.2 / RFC 7860 §3.1).
+#[inline]
 #[must_use]
 pub fn auth_tag_length(protocol: AuthProtocol) -> usize {
     match protocol {
@@ -90,6 +91,7 @@ pub fn auth_tag_length(protocol: AuthProtocol) -> usize {
 }
 
 /// Whether the protocol authenticates.
+#[inline]
 #[must_use]
 pub fn auth_enabled(protocol: AuthProtocol) -> bool {
     protocol != AuthProtocol::None
@@ -154,56 +156,84 @@ pub fn localize_key(
 }
 
 /// RFC 3414 §2.6 step 2: `Kul = H(Ku || engine_id || Ku)` (plain digest, not
-/// HMAC). Shared by the auth KDF and the 3DES chain's second block.
+/// HMAC), streamed directly into the hasher without intermediate concatenation.
 pub fn localize_ku(ku: &[u8], engine_id: &[u8], protocol: AuthProtocol) -> Zeroizing<Vec<u8>> {
-    let mut input = Zeroizing::new(Vec::with_capacity(ku.len() * 2 + engine_id.len()));
-    input.extend_from_slice(ku);
-    input.extend_from_slice(engine_id);
-    input.extend_from_slice(ku);
-    Zeroizing::new(plain_digest(&input, protocol))
+    let digest = match protocol {
+        AuthProtocol::Md5 => digest_slices::<Md5>(&[ku, engine_id, ku]),
+        AuthProtocol::Sha1 => digest_slices::<Sha1>(&[ku, engine_id, ku]),
+        AuthProtocol::Sha224 => digest_slices::<Sha224>(&[ku, engine_id, ku]),
+        AuthProtocol::Sha256 => digest_slices::<Sha256>(&[ku, engine_id, ku]),
+        AuthProtocol::Sha384 => digest_slices::<Sha384>(&[ku, engine_id, ku]),
+        AuthProtocol::Sha512 => digest_slices::<Sha512>(&[ku, engine_id, ku]),
+        AuthProtocol::None => Vec::new(),
+    };
+    Zeroizing::new(digest)
 }
 
 /// Plain hash digest (the RFC 3414 KDF steps use `H`, not HMAC).
 pub fn plain_digest(data: &[u8], protocol: AuthProtocol) -> Vec<u8> {
     match protocol {
-        AuthProtocol::Md5 => digest_of::<md5::Md5>(data),
-        AuthProtocol::Sha1 => digest_of::<sha1::Sha1>(data),
-        AuthProtocol::Sha224 => digest_of::<sha2::Sha224>(data),
-        AuthProtocol::Sha256 => digest_of::<sha2::Sha256>(data),
-        AuthProtocol::Sha384 => digest_of::<sha2::Sha384>(data),
-        AuthProtocol::Sha512 => digest_of::<sha2::Sha512>(data),
+        AuthProtocol::Md5 => digest_slices::<Md5>(&[data]),
+        AuthProtocol::Sha1 => digest_slices::<Sha1>(&[data]),
+        AuthProtocol::Sha224 => digest_slices::<Sha224>(&[data]),
+        AuthProtocol::Sha256 => digest_slices::<Sha256>(&[data]),
+        AuthProtocol::Sha384 => digest_slices::<Sha384>(&[data]),
+        AuthProtocol::Sha512 => digest_slices::<Sha512>(&[data]),
         AuthProtocol::None => Vec::new(),
     }
 }
 
 /// The full HMAC digest over `msg` with the localized `key` (usm.py:_compute_auth_tag).
 pub fn hmac_digest(key: &[u8], msg: &[u8], protocol: AuthProtocol) -> Vec<u8> {
+    let mut out = [0u8; 64];
+    let len = hmac_digest_slices_into(key, &[msg], protocol, &mut out);
+    out[..len].to_vec()
+}
+
+/// Computes the full HMAC digest over `slices` into a 64-byte stack buffer,
+/// returning the digest length (0 heap allocations).
+#[inline]
+pub(crate) fn hmac_digest_slices_into(
+    key: &[u8],
+    slices: &[&[u8]],
+    protocol: AuthProtocol,
+    out: &mut [u8; 64],
+) -> usize {
     match protocol {
-        AuthProtocol::None => Vec::new(),
-        AuthProtocol::Md5 => hmac_of::<Md5>(key, msg),
-        AuthProtocol::Sha1 => hmac_of::<Sha1>(key, msg),
-        AuthProtocol::Sha224 => hmac_of::<Sha224>(key, msg),
-        AuthProtocol::Sha256 => hmac_of::<Sha256>(key, msg),
-        AuthProtocol::Sha384 => hmac_of::<Sha384>(key, msg),
-        AuthProtocol::Sha512 => hmac_of::<Sha512>(key, msg),
+        AuthProtocol::None => 0,
+        AuthProtocol::Md5 => hmac_slices_of::<Md5>(key, slices, out),
+        AuthProtocol::Sha1 => hmac_slices_of::<Sha1>(key, slices, out),
+        AuthProtocol::Sha224 => hmac_slices_of::<Sha224>(key, slices, out),
+        AuthProtocol::Sha256 => hmac_slices_of::<Sha256>(key, slices, out),
+        AuthProtocol::Sha384 => hmac_slices_of::<Sha384>(key, slices, out),
+        AuthProtocol::Sha512 => hmac_slices_of::<Sha512>(key, slices, out),
     }
 }
 
-fn hmac_of<D>(key: &[u8], msg: &[u8]) -> Vec<u8>
+#[inline]
+fn hmac_slices_of<D>(key: &[u8], slices: &[&[u8]], out: &mut [u8; 64]) -> usize
 where
     D: hmac::digest::Digest + hmac::digest::core_api::BlockSizeUser,
 {
     let mut mac = <SimpleHmac<D> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(msg);
-    mac.finalize().into_bytes().to_vec()
+    for slice in slices {
+        mac.update(slice);
+    }
+    let bytes = mac.finalize().into_bytes();
+    let len = bytes.len();
+    out[..len].copy_from_slice(&bytes);
+    len
 }
 
-fn digest_of<D>(data: &[u8]) -> Vec<u8>
+#[inline]
+fn digest_slices<D>(slices: &[&[u8]]) -> Vec<u8>
 where
     D: hmac::digest::Digest,
 {
     let mut hasher = D::new();
-    hasher.update(data);
+    for slice in slices {
+        hasher.update(slice);
+    }
     hasher.finalize().to_vec()
 }
 

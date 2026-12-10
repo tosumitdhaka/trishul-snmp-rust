@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use subtle::ConstantTimeEq;
 
-use crate::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
+use crate::codec::message::{SnmpVersion, decode_message, encode_message_parts};
 use crate::codec::pdu::Pdu;
 use crate::error::Error;
 use crate::security::UnwrapOutcome;
@@ -173,12 +173,7 @@ impl CommunityModel {
 
     /// Wraps a PDU into a v1/v2c message datagram.
     pub fn wrap_pdu(&self, pdu: &Pdu) -> Result<Vec<u8>, Error> {
-        let message = SnmpMessage {
-            version: self.version,
-            community: self.community.clone(),
-            pdu: pdu.clone(),
-        };
-        encode_message(&message).map_err(Error::Protocol)
+        encode_message_parts(self.version, &self.community, pdu).map_err(Error::Protocol)
     }
 
     /// Validates an inbound datagram against this community and version.

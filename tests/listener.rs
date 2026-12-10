@@ -501,6 +501,7 @@ fn v3_config(
         retries: 0,
         clock,
         rng: common::notify::fixture_rng(),
+        key_cache: None,
     }
 }
 

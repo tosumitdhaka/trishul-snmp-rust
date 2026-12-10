@@ -1,7 +1,9 @@
 //! Oid newtype (types.py:9, registry.py:77-106)
 
 use std::borrow::Borrow;
-use std::fmt;
+use std::cmp::Ordering;
+use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 /// Maximum value of a single OID arc (SNMP sub-identifier width, u32).
@@ -10,12 +12,23 @@ pub(crate) const OID_ARC_MAX: u32 = u32::MAX;
 /// Maximum number of arcs in an SNMP OBJECT IDENTIFIER (RFC 2578 §3.5).
 pub const MAX_OID_ARCS: usize = 128;
 
+/// Number of `u32` arcs stored inline without heap allocation.
+const INLINE_ARCS: usize = 12;
+
+#[derive(Clone)]
+enum OidStorage {
+    Inline { len: u8, arcs: [u32; INLINE_ARCS] },
+    Heap(Box<[u32]>),
+}
+
 /// An OBJECT IDENTIFIER: a non-empty sequence of u32 arcs.
 ///
-/// `Ord` is lexicographic.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Oid(Vec<u32>);
+/// Stores up to 12 arcs inline without heap allocation; longer OIDs spill to a
+/// boxed slice. `Ord` is lexicographic.
+#[derive(Clone)]
+pub struct Oid(OidStorage);
+
+const _: () = assert!(std::mem::size_of::<Oid>() <= 56);
 
 /// An OID that cannot be represented: malformed, too few arcs, too many arcs,
 /// or violating the arc rules.
@@ -34,26 +47,10 @@ impl Oid {
     /// Builds an OID from arcs, enforcing the ASN.1/SNMP shape rules:
     /// at least two arcs, at most 128 arcs, first arc 0-2, and second arc < 40
     /// when the first arc is 0 or 1.
+    #[inline]
     pub fn from_arcs(arcs: &[u32]) -> Result<Self, InvalidOid> {
-        if arcs.len() < 2 {
-            return Err(InvalidOid::new(
-                "OBJECT IDENTIFIER requires at least two arcs",
-            ));
-        }
-        if arcs.len() > MAX_OID_ARCS {
-            return Err(InvalidOid::new(format!(
-                "OBJECT IDENTIFIER exceeds maximum of {MAX_OID_ARCS} arcs"
-            )));
-        }
-        if arcs[0] > 2 {
-            return Err(InvalidOid::new("First OID arc must be 0, 1, or 2"));
-        }
-        if arcs[0] < 2 && arcs[1] >= 40 {
-            return Err(InvalidOid::new(
-                "Second OID arc must be < 40 when the first arc is 0 or 1",
-            ));
-        }
-        Ok(Self(arcs.to_vec()))
+        validate_arcs(arcs)?;
+        Ok(Self::from_arcs_unchecked(arcs))
     }
 
     /// Parses a dotted-decimal OID string. Leading dots and surrounding
@@ -64,7 +61,10 @@ impl Oid {
         if text.is_empty() {
             return Err(InvalidOid::new("OID cannot be empty"));
         }
-        let mut arcs = Vec::new();
+        let mut inline = [0u32; INLINE_ARCS];
+        let mut len = 0usize;
+        let mut heap: Option<Vec<u32>> = None;
+
         for part in text.split('.') {
             if part.starts_with('-') {
                 return Err(InvalidOid::new(format!("OID contains a negative arc: {s}")));
@@ -80,38 +80,138 @@ impl Oid {
             let arc: u32 = u32::try_from(arc).map_err(|_| {
                 InvalidOid::new(format!("OID arc {arc} exceeds maximum {OID_ARC_MAX}"))
             })?;
-            arcs.push(arc);
+            if let Some(vec) = heap.as_mut() {
+                if vec.len() >= MAX_OID_ARCS {
+                    return Err(InvalidOid::new(format!(
+                        "OBJECT IDENTIFIER exceeds maximum of {MAX_OID_ARCS} arcs"
+                    )));
+                }
+                vec.push(arc);
+            } else if len < INLINE_ARCS {
+                inline[len] = arc;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(INLINE_ARCS + 4);
+                vec.extend_from_slice(&inline);
+                vec.push(arc);
+                heap = Some(vec);
+            }
         }
-        Self::from_arcs(&arcs)
+
+        match heap {
+            Some(vec) => {
+                validate_arcs(&vec)?;
+                Ok(Self(OidStorage::Heap(vec.into_boxed_slice())))
+            }
+            None => {
+                validate_arcs(&inline[..len])?;
+                Ok(Self(OidStorage::Inline {
+                    len: len as u8,
+                    arcs: inline,
+                }))
+            }
+        }
     }
 
     /// The arcs of this OID.
+    #[inline]
     #[must_use]
     pub fn arcs(&self) -> &[u32] {
-        &self.0
+        match &self.0 {
+            OidStorage::Inline { len, arcs } => &arcs[..usize::from(*len)],
+            OidStorage::Heap(slice) => slice,
+        }
     }
 
     /// True when `prefix`'s arcs are a prefix of this OID's arcs.
+    #[inline]
     #[must_use]
     pub fn starts_with(&self, prefix: &Oid) -> bool {
-        self.0.starts_with(&prefix.0)
+        self.arcs().starts_with(prefix.arcs())
     }
 
     /// Dotted-decimal string form.
     #[must_use]
     pub fn display(&self) -> String {
-        self.0
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(".")
+        let arcs = self.arcs();
+        let mut out = String::with_capacity(arcs.len() * 3);
+        let _ = write!(out, "{self}");
+        out
     }
 
     /// Builds an OID without arc-shape validation. Internal-only for MIB
-    /// registry prefix/root markers.
-    #[cfg_attr(not(feature = "mib"), allow(dead_code))]
-    pub(crate) fn from_arcs_unchecked(arcs: Vec<u32>) -> Self {
-        Self(arcs)
+    /// registry prefix/root markers and pre-validated slice construction.
+    #[inline]
+    pub(crate) fn from_arcs_unchecked(arcs: &[u32]) -> Self {
+        if arcs.len() <= INLINE_ARCS {
+            let mut buf = [0u32; INLINE_ARCS];
+            buf[..arcs.len()].copy_from_slice(arcs);
+            Self(OidStorage::Inline {
+                len: arcs.len() as u8,
+                arcs: buf,
+            })
+        } else {
+            Self(OidStorage::Heap(arcs.into()))
+        }
+    }
+}
+
+#[inline]
+fn validate_arcs(arcs: &[u32]) -> Result<(), InvalidOid> {
+    if arcs.len() < 2 {
+        return Err(InvalidOid::new(
+            "OBJECT IDENTIFIER requires at least two arcs",
+        ));
+    }
+    if arcs.len() > MAX_OID_ARCS {
+        return Err(InvalidOid::new(format!(
+            "OBJECT IDENTIFIER exceeds maximum of {MAX_OID_ARCS} arcs"
+        )));
+    }
+    if arcs[0] > 2 {
+        return Err(InvalidOid::new("First OID arc must be 0, 1, or 2"));
+    }
+    if arcs[0] < 2 && arcs[1] >= 40 {
+        return Err(InvalidOid::new(
+            "Second OID arc must be < 40 when the first arc is 0 or 1",
+        ));
+    }
+    Ok(())
+}
+
+impl PartialEq for Oid {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.arcs() == other.arcs()
+    }
+}
+
+impl Eq for Oid {}
+
+impl PartialOrd for Oid {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Oid {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.arcs().cmp(other.arcs())
+    }
+}
+
+impl Hash for Oid {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.arcs().hash(state);
+    }
+}
+
+impl fmt::Debug for Oid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Oid").field(&self.arcs()).finish()
     }
 }
 
@@ -124,28 +224,32 @@ impl FromStr for Oid {
 }
 
 impl AsRef<[u32]> for Oid {
+    #[inline]
     fn as_ref(&self) -> &[u32] {
-        &self.0
+        self.arcs()
     }
 }
 
 impl Borrow<[u32]> for Oid {
+    #[inline]
     fn borrow(&self) -> &[u32] {
-        &self.0
+        self.arcs()
     }
 }
 
 impl TryFrom<&[u32]> for Oid {
     type Error = InvalidOid;
 
+    #[inline]
     fn try_from(arcs: &[u32]) -> Result<Self, Self::Error> {
         Self::from_arcs(arcs)
     }
 }
 
 impl fmt::Display for Oid {
+    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, arc) in self.0.iter().enumerate() {
+        for (i, arc) in self.arcs().iter().enumerate() {
             if i > 0 {
                 f.write_str(".")?;
             }
@@ -155,12 +259,70 @@ impl fmt::Display for Oid {
     }
 }
 
+#[cfg(feature = "serde")]
+impl serde::Serialize for Oid {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.arcs().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Oid {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OidVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OidVisitor {
+            type Value = Oid;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a sequence of u32 OID arcs")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut inline = [0u32; INLINE_ARCS];
+                let mut len = 0usize;
+                let mut heap: Option<Vec<u32>> = None;
+                while let Some(arc) = seq.next_element::<u32>()? {
+                    if let Some(vec) = heap.as_mut() {
+                        vec.push(arc);
+                    } else if len < INLINE_ARCS {
+                        inline[len] = arc;
+                        len += 1;
+                    } else {
+                        let mut vec = Vec::with_capacity(INLINE_ARCS + 4);
+                        vec.extend_from_slice(&inline);
+                        vec.push(arc);
+                        heap = Some(vec);
+                    }
+                }
+                Ok(match heap {
+                    Some(vec) => Oid(OidStorage::Heap(vec.into_boxed_slice())),
+                    None => Oid(OidStorage::Inline {
+                        len: len as u8,
+                        arcs: inline,
+                    }),
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(OidVisitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn arcs(oid: &Oid) -> Vec<u32> {
         oid.arcs().to_vec()
+    }
+
+    #[test]
+    fn size_of_oid_is_at_most_56() {
+        assert!(std::mem::size_of::<Oid>() <= 56);
     }
 
     #[test]
@@ -192,6 +354,14 @@ mod tests {
         assert_eq!(
             arcs(&Oid::from_arcs(&[2, u32::MAX]).unwrap()),
             [2, u32::MAX]
+        );
+        // >12 arcs spills cleanly to Heap
+        let long: Vec<u32> = [1, 3, 6, 1, 4, 1, 9999, 1, 2, 3, 4, 5, 6, 7].to_vec();
+        let parsed = Oid::from_arcs(&long).unwrap();
+        assert_eq!(parsed.arcs(), long.as_slice());
+        assert_eq!(
+            Oid::parse("1.3.6.1.4.1.9999.1.2.3.4.5.6.7").unwrap(),
+            parsed
         );
     }
 

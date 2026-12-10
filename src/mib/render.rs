@@ -35,11 +35,11 @@ pub fn enrich_varbinds(bundle: Option<&MibBundle>, varbinds: Vec<VarBind>) -> Ve
     let bundle = bundle.expect("checked above");
 
     let mut enriched = Vec::with_capacity(varbinds.len());
-    for varbind in varbinds {
+    for mut varbind in varbinds {
         let match_ = bundle.lookup(&varbind.oid).ok();
-        let metadata = match_
+        let node = match_
             .as_ref()
-            .and_then(|_| bundle.lookup_metadata(&varbind.oid));
+            .and_then(|m| bundle.resolve_node(&m.module, &m.symbol));
         let enum_label = match (&varbind.value, &match_) {
             (SnmpValue::Integer(value), Some(match_)) => {
                 resolve_enum_label(bundle, match_, i64::from(*value))
@@ -50,13 +50,12 @@ pub fn enrich_varbinds(bundle: Option<&MibBundle>, varbinds: Vec<VarBind>) -> Ve
             .as_ref()
             .map(|m| bundle.display_symbolic_from_match(m));
         let display_value = render_value(bundle, &varbind, match_.as_ref(), enum_label.as_deref());
-        let mut varbind = varbind;
         varbind.enrichment = Some(Box::new(VarBindEnrichment {
             matched: match_,
             display_name,
             display_value: Some(display_value),
             enum_label,
-            units: metadata.and_then(|m| m.units.clone()),
+            units: node.and_then(|n| n.units.clone()),
         }));
         enriched.push(varbind);
     }
@@ -72,7 +71,7 @@ fn render_value(
 ) -> String {
     match &varbind.value {
         SnmpValue::ObjectIdentifier(oid) => bundle
-            .translate(&oid.display())
+            .display_symbolic(oid)
             .unwrap_or_else(|_| varbind.value.to_string()),
         SnmpValue::Integer(value) if enum_label.is_some() => {
             format!("{}({value})", enum_label.expect("checked above"))

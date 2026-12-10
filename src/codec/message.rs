@@ -1,10 +1,14 @@
 //! v1/v2c SnmpMessage (← message.py)
 
-use rasn::prelude::*;
-use rasn::types::OctetString;
-
-use crate::codec::pdu::{Pdu, RawPdu};
+use crate::codec::pdu::{Pdu, PduKind, decode_pdu_at, write_pdu};
+use crate::codec::types_codec::{decode_signed_content, write_signed_tlv};
+use crate::codec::{BerWriter, expect_end, expect_tlv, expect_tlv_exact};
 use crate::error::ProtocolError;
+use crate::types::value::SnmpValue;
+
+const TAG_INTEGER: u8 = 0x02;
+const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_SEQUENCE: u8 = 0x30;
 
 /// SNMP message version (wire integers 0 | 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +24,7 @@ pub enum SnmpVersion {
 
 impl SnmpVersion {
     /// The wire version integer.
+    #[inline]
     #[must_use]
     pub fn to_wire(self) -> i64 {
         match self {
@@ -46,46 +51,41 @@ pub struct SnmpMessage {
     pub pdu: Pdu,
 }
 
-/// rasn wire model of the message: INTEGER version, OCTET STRING community,
-/// PDU choice.
-#[derive(AsnType, Decode, Encode)]
-struct RawMessage {
-    version: i64,
-    community: OctetString,
-    pdu: RawPdu,
-}
-
-/// Encodes a v1/v2c message to BER bytes (← message.py:encode_message).
-pub fn encode_message(message: &SnmpMessage) -> Result<Vec<u8>, ProtocolError> {
-    if message.version == SnmpVersion::V3 {
+/// Encodes a v1/v2c message by borrowing `community` and `pdu` into a single
+/// `BerWriter` buffer with zero intermediate clones.
+pub fn encode_message_parts(
+    version: SnmpVersion,
+    community: &[u8],
+    pdu: &Pdu,
+) -> Result<Vec<u8>, ProtocolError> {
+    if version == SnmpVersion::V3 {
         // v3 messages use the codec::v3 envelope; SnmpMessage is v1/v2c only.
         return Err(ProtocolError::new(
             "SNMPv3 messages use the codec::v3 envelope, not SnmpMessage",
         ));
     }
-    let raw = RawMessage {
-        version: message.version.to_wire(),
-        community: OctetString::from(message.community.clone()),
-        pdu: message.pdu.to_raw()?,
-    };
-    rasn::ber::encode(&raw).map_err(|e| ProtocolError::new(e.to_string()))
+    let mut writer = BerWriter::with_capacity(64 + community.len() + pdu.varbinds().len() * 32);
+    writer.write_tlv_with(TAG_SEQUENCE, |w| {
+        write_signed_tlv(w, TAG_INTEGER, version.to_wire())?;
+        w.write_tlv(TAG_OCTET_STRING, community)?;
+        write_pdu(w, pdu)
+    })?;
+    Ok(writer.into_vec())
 }
 
-/// Decodes a BER-encoded v1/v2c message under DER options (indefinite-length
-/// and constructed-OCTET-STRING rejection) with a trailing-content shim
-/// (← message.py:decode_message, §5.3a).
+/// Encodes a v1/v2c message to BER bytes (← message.py:encode_message).
+pub fn encode_message(message: &SnmpMessage) -> Result<Vec<u8>, ProtocolError> {
+    encode_message_parts(message.version, &message.community, &message.pdu)
+}
+
+/// Decodes a BER-encoded v1/v2c message using a single-pass zero-copy slice
+/// decoder with trailing-content rejection (← message.py:decode_message, §5.3a).
 pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
-    if data.is_empty() {
-        return Err(ProtocolError::new("BER tag is truncated"));
-    }
-    let tag = data[0];
-    if tag != 0x30 {
-        return Err(ProtocolError::new(format!(
-            "Expected SNMP message SEQUENCE, found 0x{tag:02x}"
-        )));
-    }
-    let raw = crate::codec::decode_der::<RawMessage>(data)?;
-    let version = match raw.version {
+    let content = expect_tlv_exact(data, TAG_SEQUENCE, "SNMP message SEQUENCE")?;
+
+    let (ver_bytes, offset) = expect_tlv(content, 0, TAG_INTEGER, "INTEGER")?;
+    let raw_version = decode_signed_content(ver_bytes)?;
+    let version = match raw_version {
         0 => SnmpVersion::V1,
         1 => SnmpVersion::V2c,
         other => {
@@ -94,15 +94,19 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
             )));
         }
     };
-    let pdu = raw.pdu.into_pdu()?;
+
+    let (community_bytes, offset) = expect_tlv(content, offset, TAG_OCTET_STRING, "OCTET STRING")?;
+    let (pdu, offset) = decode_pdu_at(content, offset)?;
+    expect_end(content, offset)?;
+
     match version {
         SnmpVersion::V1 => {
             if matches!(
                 pdu.kind(),
-                crate::codec::pdu::PduKind::GetBulkRequest
-                    | crate::codec::pdu::PduKind::InformRequest
-                    | crate::codec::pdu::PduKind::SnmpV2Trap
-                    | crate::codec::pdu::PduKind::Report
+                PduKind::GetBulkRequest
+                    | PduKind::InformRequest
+                    | PduKind::SnmpV2Trap
+                    | PduKind::Report
             ) {
                 return Err(ProtocolError::new(format!(
                     "PDU {:?} is not valid in SNMPv1",
@@ -112,10 +116,10 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
             for vb in pdu.varbinds() {
                 if matches!(
                     vb.value,
-                    crate::types::value::SnmpValue::Counter64(_)
-                        | crate::types::value::SnmpValue::NoSuchObject
-                        | crate::types::value::SnmpValue::NoSuchInstance
-                        | crate::types::value::SnmpValue::EndOfMibView
+                    SnmpValue::Counter64(_)
+                        | SnmpValue::NoSuchObject
+                        | SnmpValue::NoSuchInstance
+                        | SnmpValue::EndOfMibView
                 ) {
                     return Err(ProtocolError::new(format!(
                         "Value {} is not valid in SNMPv1",
@@ -125,7 +129,7 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
             }
         }
         SnmpVersion::V2c => {
-            if pdu.kind() == crate::codec::pdu::PduKind::Trap {
+            if pdu.kind() == PduKind::Trap {
                 return Err(ProtocolError::new(
                     "SNMPv1 Trap-PDU (0xA4) is not valid in SNMPv2c",
                 ));
@@ -133,9 +137,10 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
         }
         SnmpVersion::V3 => {}
     }
+
     Ok(SnmpMessage {
         version,
-        community: raw.community.as_ref().to_vec(),
+        community: community_bytes.to_vec(),
         pdu,
     })
 }

@@ -1,11 +1,14 @@
-//! Peer/local engine state, recovery flag (← usm.py engine state region)
+//! Peer/local engine state, compiled keys, and shared Ku cache (← usm.py engine state region)
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use zeroize::Zeroizing;
 
-use crate::security::usm::kdf::AuthProtocol;
+use crate::security::usm::auth::CompiledAuthKey;
+use crate::security::usm::kdf::{AuthProtocol, password_to_ku};
+use crate::security::usm::privacy::CompiledPrivCipher;
 
 /// Clamp an advanced engineTime to the signed BER INTEGER maximum
 /// (usm.py:_clamp_engine_time): RFC 3414 defines engineTime as a 32-bit
@@ -37,7 +40,8 @@ pub(crate) struct KeyMaterial(Zeroizing<Vec<u8>>);
 impl KeyMaterial {
     /// Builds the key from length-prefixed parts (`[len][part]…`).
     pub(crate) fn new(parts: &[&[u8]]) -> Self {
-        let mut key = Vec::new();
+        let cap: usize = parts.iter().map(|p| 4 + p.len()).sum();
+        let mut key = Vec::with_capacity(cap);
         for part in parts {
             key.extend_from_slice(&(part.len() as u32).to_be_bytes());
             key.extend_from_slice(part);
@@ -62,6 +66,66 @@ impl std::fmt::Debug for KeyMaterial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("KeyMaterial(<redacted>)")
     }
+}
+
+/// Shared fleet-wide cache of engine-independent user keys (`Ku`), avoiding
+/// repeated 1 MiB RFC 3414 KDF computations across sessions sharing passphrases.
+type KuCacheMap = HashMap<(AuthProtocol, KeyMaterial), Zeroizing<Vec<u8>>>;
+
+#[derive(Clone, Default)]
+pub struct UsmKeyCache {
+    inner: Arc<RwLock<KuCacheMap>>,
+}
+
+impl std::fmt::Debug for UsmKeyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UsmKeyCache(<redacted>)")
+    }
+}
+
+impl UsmKeyCache {
+    /// Creates an empty shared Ku cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `(ku, derived_now)` for `(protocol, passphrase)`.
+    pub(crate) fn get_or_derive(
+        &self,
+        protocol: AuthProtocol,
+        passphrase: &[u8],
+    ) -> (Zeroizing<Vec<u8>>, bool) {
+        let ku_key = KeyMaterial::new(&[passphrase]);
+        {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ku) = guard.get(&(protocol, ku_key.clone())) {
+                return (ku.clone(), false);
+            }
+        }
+        let ku = password_to_ku(passphrase, protocol);
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .entry((protocol, ku_key))
+            .or_insert_with(|| ku.clone());
+        (entry.clone(), true)
+    }
+}
+
+/// Pre-compiled HMAC + cipher templates for an active `engine_id`, wrapped in
+/// `Arc` so `wrap_pdu` and `unwrap_message` can snapshot them under the lock
+/// and run all BER + crypto outside the mutex.
+#[derive(Clone)]
+pub(crate) struct CompiledUsmKeys {
+    pub(crate) engine_id: Vec<u8>,
+    pub(crate) auth: CompiledAuthKey,
+    pub(crate) priv_cipher: Option<CompiledPrivCipher>,
 }
 
 /// Bounded LRU of derived keys keyed by [`KeyMaterial`] (usm.py:_LocalizedKeyCache).
@@ -142,13 +206,15 @@ pub(crate) struct UsmEngineState {
     pub(crate) local_engine_anchor: Option<Duration>,
     /// The stashed recovery report awaiting `take_recovery`.
     pub(crate) recovery_report: Option<crate::error::EngineReport>,
-    /// Per-(protocol, password) engine-independent Ku cache.
-    pub(crate) ku_cache: HashMap<(AuthProtocol, KeyMaterial), Zeroizing<Vec<u8>>>,
+    /// Per-(protocol, password) engine-independent Ku cache (or fleet-shared).
+    pub(crate) ku_cache: UsmKeyCache,
     /// Bounded LRU of localized auth keys keyed by `engine_id || password`.
     pub(crate) localized_cache: KeyCache,
     /// Bounded LRU of localized privacy keys keyed by `protocol || engine_id || password`
     /// (usm.py:_localized_priv_cache).
     pub(crate) priv_key_cache: KeyCache,
+    /// Pre-compiled HMAC + cipher templates for the current active engine.
+    pub(crate) active_keys: Option<Arc<CompiledUsmKeys>>,
     /// First octet of the last CBC (3DES) salt, for the first-octet change
     /// rule (usm.py:_fresh_cbc_salt).
     pub(crate) last_cbc_salt_first_octet: Option<u8>,
@@ -184,6 +250,7 @@ impl UsmEngineState {
         if engine_id != self.peer_engine_id || engine_boots != self.peer_engine_boots {
             self.localized_cache.clear();
             self.priv_key_cache.clear();
+            self.active_keys = None;
         }
         self.peer_engine_id = engine_id;
         self.peer_engine_boots = engine_boots;
@@ -193,6 +260,7 @@ impl UsmEngineState {
 
     /// Peer engine time now: discovery value plus elapsed monotonic time
     /// (usm.py:_current_engine_time).
+    #[inline]
     pub(crate) fn current_engine_time(&self, now: Duration) -> u32 {
         let base = u64::from(self.peer_engine_time);
         let elapsed = match self.monotonic_ref {

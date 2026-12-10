@@ -45,13 +45,13 @@ pub trait UdpTransport: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>>;
 }
 
-fn configure_socket_buffers(socket: &UdpSocket) {
+pub(crate) fn configure_socket_buffers(socket: &UdpSocket) {
     let sock_ref = socket2::SockRef::from(socket);
     let _ = sock_ref.set_recv_buffer_size(SOCKET_BUFFER_BYTES);
     let _ = sock_ref.set_send_buffer_size(SOCKET_BUFFER_BYTES);
 }
 
-fn is_transient_udp_error(err: &std::io::Error) -> bool {
+pub(crate) fn is_transient_udp_error(err: &std::io::Error) -> bool {
     if matches!(
         err.kind(),
         ErrorKind::Interrupted
@@ -97,6 +97,7 @@ pub struct UdpClient {
     local_addr: Option<SocketAddr>,
     socket: Mutex<Option<Arc<UdpSocket>>>,
     open_lock: tokio::sync::Mutex<()>,
+    recv_buf: tokio::sync::Mutex<Vec<u8>>,
 }
 
 impl UdpClient {
@@ -109,6 +110,7 @@ impl UdpClient {
             local_addr: None,
             socket: Mutex::new(None),
             open_lock: tokio::sync::Mutex::new(()),
+            recv_buf: tokio::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -141,6 +143,32 @@ impl UdpClient {
                 "UDP client is not open",
             ))),
         }
+    }
+
+    /// Sends `data` directly without boxing or cloning.
+    pub(crate) async fn send_slice(&self, data: &[u8]) -> Result<(), TransportError> {
+        let socket = self.with_socket(Arc::clone)?;
+        socket.send(data).await.map_err(TransportError::io)?;
+        Ok(())
+    }
+
+    /// Receives a datagram into the reusable scratch buffer (avoiding a
+    /// 64 KiB zero-fill per packet) and returns an exact-sized `Vec<u8>`.
+    pub(crate) async fn receive_datagram(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
+        let socket = self.with_socket(Arc::clone)?;
+        let mut buf = self.recv_buf.lock().await;
+        if buf.len() < MAX_DATAGRAM_SIZE {
+            buf.resize(MAX_DATAGRAM_SIZE, 0);
+        }
+        let n = match tokio::time::timeout(timeout, socket.recv(&mut buf)).await {
+            Err(_elapsed) => return Err(TransportError::Timeout),
+            Ok(Err(e)) => return Err(TransportError::io(e)),
+            Ok(Ok(n)) => n,
+        };
+        Ok(buf[..n].to_vec())
     }
 }
 
@@ -255,30 +283,14 @@ impl UdpTransport for UdpClient {
         data: &[u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
         let data = data.to_vec();
-        Box::pin(async move {
-            let socket = self.with_socket(Arc::clone)?;
-            socket.send(&data).await.map_err(TransportError::io)?;
-            Ok(())
-        })
+        Box::pin(async move { self.send_slice(&data).await })
     }
 
     fn receive(
         &self,
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>> {
-        Box::pin(async move {
-            let socket = self.with_socket(Arc::clone)?;
-            let mut buf = vec![0u8; MAX_DATAGRAM_SIZE];
-            let (n, _peer) = match tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await {
-                Err(_elapsed) => return Err(TransportError::Timeout),
-                Ok(Err(e)) => {
-                    return Err(TransportError::io(e));
-                }
-                Ok(Ok(result)) => result,
-            };
-            buf.truncate(n);
-            Ok(buf)
-        })
+        Box::pin(async move { self.receive_datagram(timeout).await })
     }
 }
 

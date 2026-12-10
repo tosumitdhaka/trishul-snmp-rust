@@ -30,8 +30,8 @@ pub(crate) async fn v1_get_bulk(
         last_request_id = response.request_id;
         match response.error_status {
             ErrorStatus::NoError => {
-                if let Some(varbind) = response.varbinds.first() {
-                    collected.push(varbind.clone());
+                if let Some(varbind) = response.varbinds.into_iter().next() {
+                    collected.push(varbind);
                 }
             }
             ErrorStatus::NoSuchName => {
@@ -60,13 +60,13 @@ pub(crate) async fn v1_get_bulk(
             last_request_id = response.request_id;
             match response.error_status {
                 ErrorStatus::NoError => {
-                    if let Some(varbind) = response.varbinds.first() {
+                    if let Some(varbind) = response.varbinds.into_iter().next() {
                         if varbind.value == SnmpValue::EndOfMibView {
                             *column = None;
                         } else {
                             *column = Some(varbind.oid.clone());
                         }
-                        collected.push(varbind.clone());
+                        collected.push(varbind);
                     } else {
                         *column = None;
                     }

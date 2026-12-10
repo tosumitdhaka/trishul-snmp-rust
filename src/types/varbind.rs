@@ -114,18 +114,15 @@ impl OidMatch {
     /// `MODULE::symbol[.suffix]` form.
     #[must_use]
     pub fn symbolic(&self) -> String {
-        let base = format!("{}::{}", self.module, self.symbol);
-        if self.suffix.is_empty() {
-            base
-        } else {
-            let suffix = self
-                .suffix
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(".");
-            format!("{base}.{suffix}")
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(
+            self.module.len() + 2 + self.symbol.len() + self.suffix.len() * 3,
+        );
+        let _ = write!(out, "{}::{}", self.module, self.symbol);
+        for arc in &self.suffix {
+            let _ = write!(out, ".{arc}");
         }
+        out
     }
 }
 
@@ -154,6 +151,8 @@ pub struct VarBind {
     /// Boxed MIB enrichment metadata (`None` when unenriched).
     pub enrichment: Option<Box<VarBindEnrichment>>,
 }
+
+const _: () = assert!(std::mem::size_of::<VarBind>() <= 104);
 
 impl VarBind {
     /// Creates a varbind with no enrichment.

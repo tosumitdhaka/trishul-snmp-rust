@@ -169,14 +169,14 @@ impl fmt::Display for SnmpValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Integer(v) => write!(f, "{v}"),
-            Self::OctetString(bytes) => f.write_str(&octet_string_display(bytes)),
+            Self::OctetString(bytes) => fmt_octet_string(f, bytes),
             Self::Null => f.write_str("null"),
             Self::ObjectIdentifier(oid) => write!(f, "{oid}"),
             Self::IpAddress(addr) => write!(f, "{addr}"),
             Self::Counter32(v) => write!(f, "{v}"),
             Self::Gauge32(v) => write!(f, "{v}"),
             Self::TimeTicks(v) => write!(f, "{v}"),
-            Self::Opaque(bytes) => f.write_str(&hex(bytes)),
+            Self::Opaque(bytes) => fmt_hex(f, bytes),
             Self::Counter64(v) => write!(f, "{v}"),
             Self::NoSuchObject => f.write_str("noSuchObject"),
             Self::NoSuchInstance => f.write_str("noSuchInstance"),
@@ -185,17 +185,24 @@ impl fmt::Display for SnmpValue {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+
+fn fmt_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+    use std::fmt::Write as _;
+    for &b in bytes {
+        f.write_char(HEX_LUT[(b >> 4) as usize] as char)?;
+        f.write_char(HEX_LUT[(b & 0x0f) as usize] as char)?;
+    }
+    Ok(())
 }
 
-fn octet_string_display(bytes: &[u8]) -> String {
+fn fmt_octet_string(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     if bytes.is_empty() {
-        return String::new();
+        return Ok(());
     }
     match std::str::from_utf8(bytes) {
-        Ok(text) if text.chars().all(|c| !c.is_control()) => text.to_string(),
-        _ => hex(bytes),
+        Ok(text) if text.chars().all(|c| !c.is_control()) => f.write_str(text),
+        _ => fmt_hex(f, bytes),
     }
 }
 

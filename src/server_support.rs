@@ -87,12 +87,12 @@ pub(crate) mod v3 {
 
     #[cfg(test)]
     use crate::codec::pdu::PduKind;
-    use crate::codec::pdu::{Pdu, StandardPduKind, decode_pdu};
+    use crate::codec::pdu::{Pdu, StandardPduKind};
     use crate::codec::v3::{
         MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, V3Message,
         decode_v3_message, encode_scoped_pdu, encode_v3_message,
     };
-    use crate::codec::{decode_tlv, encode_length, expect_end};
+    use crate::codec::{decode_tlv, expect_end, expect_tlv, expect_tlv_exact};
     use crate::error::{Error, ProtocolError};
     use crate::security::usm::kdf::{PrivProtocol, auth_enabled, auth_tag_length};
     use crate::security::usm::{UsmLocalEngine, UsmModel, UsmUser};
@@ -109,7 +109,7 @@ pub(crate) mod v3 {
     pub(crate) const UNKNOWN_ENGINE_IDS_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0];
 
     /// `(context_engine_id, context_name, pdu_tag, pdu_content)` from a ScopedPDU walk.
-    pub(crate) type ScopedFields = (Vec<u8>, Vec<u8>, u8, Vec<u8>);
+    pub(crate) type ScopedFields<'a> = (&'a [u8], &'a [u8], u8, &'a [u8]);
 
     /// Per-engine USM statistics counters (RFC 3414 §5.2.3).
     #[derive(Debug, Default)]
@@ -173,10 +173,10 @@ pub(crate) mod v3 {
         else {
             return false;
         };
-        let Ok(probe) = decode_pdu_bytes(pdu_tag, &pdu_content) else {
+        let Ok(probe) = decode_pdu_bytes(pdu_tag, pdu_content) else {
             return false;
         };
-        has_probe_payload(&context_engine_id, &context_name, pdu_tag, &probe)
+        has_probe_payload(context_engine_id, context_name, pdu_tag, &probe)
     }
 
     /// The v3 security core shared by the notification and responder consume paths.
@@ -470,57 +470,39 @@ pub(crate) mod v3 {
         let (context_engine_id, context_name, pdu_tag, pdu_content) =
             decode_scoped_fields(&decoded.view.msg_data_bytes)
                 .map_err(|error| ProtocolError::new(format!("Invalid discovery probe: {error}")))?;
-        let probe = decode_pdu_bytes(pdu_tag, &pdu_content)
+        let probe = decode_pdu_bytes(pdu_tag, pdu_content)
             .map_err(|error| ProtocolError::new(format!("Invalid discovery probe: {error}")))?;
-        if !has_probe_payload(&context_engine_id, &context_name, pdu_tag, &probe) {
+        if !has_probe_payload(context_engine_id, context_name, pdu_tag, &probe) {
             return Err(ProtocolError::new("Invalid discovery probe"));
         }
-        Ok((decoded.view.clone(), context_engine_id, context_name, probe))
-    }
-
-    pub(crate) fn decode_scoped_fields(data: &[u8]) -> Result<ScopedFields, ProtocolError> {
-        let (tag, content, end) = decode_tlv(data, 0)?;
-        if tag != SEQUENCE_TAG {
-            return Err(ProtocolError::new(format!(
-                "Expected ScopedPDU SEQUENCE, found 0x{tag:02x}"
-            )));
-        }
-        expect_end(data, end)?;
-
-        let mut offset = 0usize;
-        let (context_engine_id, next) = decode_octets(content, offset, "contextEngineID")?;
-        offset = next;
-        let (context_name, next) = decode_octets(content, offset, "contextName")?;
-        offset = next;
-        let (pdu_tag, pdu_content, next) = decode_tlv(content, offset)?;
-        expect_end(content, next)?;
         Ok((
-            context_engine_id,
-            context_name,
-            pdu_tag,
-            pdu_content.to_vec(),
+            decoded.view.clone(),
+            context_engine_id.to_vec(),
+            context_name.to_vec(),
+            probe,
         ))
     }
 
-    fn decode_octets(
-        data: &[u8],
-        offset: usize,
-        label: &str,
-    ) -> Result<(Vec<u8>, usize), ProtocolError> {
-        let (tag, content, end) = decode_tlv(data, offset)?;
-        if tag != OCTET_STRING_TAG {
-            return Err(ProtocolError::new(format!(
-                "Expected {label} OCTET STRING, found 0x{tag:02x}"
-            )));
-        }
-        Ok((content.to_vec(), end))
+    pub(crate) fn decode_scoped_fields<'a>(
+        data: &'a [u8],
+    ) -> Result<ScopedFields<'a>, ProtocolError> {
+        let content = expect_tlv_exact(data, SEQUENCE_TAG, "ScopedPDU SEQUENCE")?;
+
+        let (context_engine_id, offset) =
+            expect_tlv(content, 0, OCTET_STRING_TAG, "contextEngineID OCTET STRING")?;
+        let (context_name, offset) = expect_tlv(
+            content,
+            offset,
+            OCTET_STRING_TAG,
+            "contextName OCTET STRING",
+        )?;
+        let (pdu_tag, pdu_content, next) = decode_tlv(content, offset)?;
+        expect_end(content, next)?;
+        Ok((context_engine_id, context_name, pdu_tag, pdu_content))
     }
 
     pub(crate) fn decode_pdu_bytes(tag: u8, content: &[u8]) -> Result<Pdu, ProtocolError> {
-        let mut tlv = vec![tag];
-        tlv.extend(encode_length(content.len())?);
-        tlv.extend_from_slice(content);
-        decode_pdu(&tlv)
+        crate::codec::pdu::decode_pdu_content(tag, content)
     }
 
     #[cfg(test)]

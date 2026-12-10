@@ -1,13 +1,11 @@
-//! BER/DER encoding and decoding for `Oid` and `SnmpValue`.
+//! Zero-copy BER/DER encoding and decoding for `Oid` and `SnmpValue`.
 //!
 //! Kept in `codec` rather than `types` so `types` remains a pure leaf module
 //! with zero dependencies on `codec` or `error`.
 
 use std::net::Ipv4Addr;
 
-use rasn::prelude::*;
-use rasn::types::{Any, Constraints, Identifier, Tag, TagTree};
-
+use crate::codec::{BerWriter, decode_tlv, expect_end};
 use crate::error::ProtocolError;
 use crate::types::oid::{MAX_OID_ARCS, OID_ARC_MAX, Oid};
 use crate::types::value::SnmpValue;
@@ -26,80 +24,34 @@ const TAG_NO_SUCH_OBJECT: u8 = 0x80;
 const TAG_NO_SUCH_INSTANCE: u8 = 0x81;
 const TAG_END_OF_MIB_VIEW: u8 = 0x82;
 
-impl AsnType for Oid {
-    const TAG: Tag = Tag::OBJECT_IDENTIFIER;
-    const IDENTIFIER: Identifier = Identifier::OBJECT_IDENTIFIER;
-    const TAG_TREE: TagTree = TagTree::Leaf(Tag::OBJECT_IDENTIFIER);
-}
-
-impl Decode for Oid {
-    fn decode_with_tag_and_constraints<D: Decoder>(
-        decoder: &mut D,
-        _tag: Tag,
-        constraints: Constraints,
-    ) -> Result<Self, D::Error> {
-        use rasn::de::Error as _;
-        let codec = decoder.codec();
-        let any = Any::decode_with_tag_and_constraints(decoder, Tag::EOC, constraints)?;
-        let tlv = any.as_bytes();
-        let (tag, content, end) =
-            crate::codec::decode_tlv(tlv, 0).map_err(|e| D::Error::custom(e.message, codec))?;
-        if tag != 0x06 {
-            return Err(D::Error::custom(
-                format!("Expected OBJECT IDENTIFIER, found 0x{tag:02x}"),
-                codec,
-            ));
-        }
-        if end != tlv.len() {
-            return Err(D::Error::custom("Unexpected trailing BER content", codec));
-        }
-        decode_oid_content(content).map_err(|e| D::Error::custom(e.message, codec))
+/// Base-128 (sub-identifier) encoding into a 10-byte stack buffer.
+#[inline]
+pub(crate) fn encode_base128_stack(mut value: u64) -> ([u8; 10], usize) {
+    let mut buf = [0u8; 10];
+    if value == 0 {
+        return (buf, 1);
     }
-}
-
-impl Encode for Oid {
-    fn encode_with_tag_and_constraints<'b, EN: Encoder<'b>>(
-        &self,
-        encoder: &mut EN,
-        _tag: Tag,
-        _constraints: Constraints,
-        identifier: Identifier,
-    ) -> Result<(), EN::Error> {
-        use rasn::enc::Error as _;
-        let codec = encoder.codec();
-        let content =
-            encode_oid_content(self.arcs()).map_err(|e| EN::Error::custom(e.message, codec))?;
-        let mut tlv = vec![0x06];
-        tlv.extend(
-            crate::codec::encode_length(content.len())
-                .map_err(|e| EN::Error::custom(e.message, codec))?,
-        );
-        tlv.extend(content);
-        encoder
-            .encode_any(Tag::EOC, &Any::new(tlv), identifier)
-            .map(drop)
+    let mut idx = 10usize;
+    while value != 0 {
+        idx -= 1;
+        let low = (value & 0x7F) as u8;
+        buf[idx] = if idx == 9 { low } else { low | 0x80 };
+        value >>= 7;
     }
+    let len = 10 - idx;
+    buf.copy_within(idx..10, 0);
+    (buf, len)
 }
 
 /// Base-128 (sub-identifier) encoding.
-pub(crate) fn encode_base128(mut value: u64) -> Vec<u8> {
-    if value == 0 {
-        return vec![0];
-    }
-    let mut chunks = Vec::new();
-    while value != 0 {
-        chunks.push((value & 0x7F) as u8);
-        value >>= 7;
-    }
-    chunks.reverse();
-    let last = chunks.len() - 1;
-    for chunk in &mut chunks[..last] {
-        *chunk |= 0x80;
-    }
-    chunks
+#[cfg(test)]
+pub(crate) fn encode_base128(value: u64) -> Vec<u8> {
+    let (buf, len) = encode_base128_stack(value);
+    buf[..len].to_vec()
 }
 
 /// Base-128 (sub-identifier) decoding. Returns `(value, next_offset)`.
+#[inline]
 pub(crate) fn decode_base128(content: &[u8], offset: usize) -> Result<(u64, usize), ProtocolError> {
     if offset >= content.len() {
         return Err(ProtocolError::new("Truncated base-128 value"));
@@ -127,8 +79,9 @@ pub(crate) fn decode_base128(content: &[u8], offset: usize) -> Result<(u64, usiz
     }
 }
 
-/// Encodes an OID's arcs to OBJECT IDENTIFIER *content* bytes.
-pub(crate) fn encode_oid_content(arcs: &[u32]) -> Result<Vec<u8>, ProtocolError> {
+/// Writes OBJECT IDENTIFIER *content* bytes directly into `writer`.
+#[inline]
+pub(crate) fn write_oid_content(writer: &mut BerWriter, arcs: &[u32]) -> Result<(), ProtocolError> {
     if arcs.len() < 2 {
         return Err(ProtocolError::new(
             "OBJECT IDENTIFIER requires at least two arcs",
@@ -152,14 +105,32 @@ pub(crate) fn encode_oid_content(arcs: &[u32]) -> Result<Vec<u8>, ProtocolError>
     } else {
         80 + u64::from(arcs[1])
     };
-    let mut content = encode_base128(combined);
+    let (buf, len) = encode_base128_stack(combined);
+    writer.write_bytes(&buf[..len]);
     for &arc in &arcs[2..] {
-        content.extend(encode_base128(u64::from(arc)));
+        let (buf, len) = encode_base128_stack(u64::from(arc));
+        writer.write_bytes(&buf[..len]);
     }
-    Ok(content)
+    Ok(())
 }
 
-/// Decodes OBJECT IDENTIFIER *content* bytes into an `Oid`.
+/// Writes a full OBJECT IDENTIFIER TLV directly into `writer`.
+#[inline]
+pub(crate) fn write_oid_tlv(writer: &mut BerWriter, oid: &Oid) -> Result<(), ProtocolError> {
+    writer.write_tlv_with(TAG_OBJECT_IDENTIFIER, |w| write_oid_content(w, oid.arcs()))
+}
+
+/// Encodes an OID's arcs to OBJECT IDENTIFIER *content* bytes.
+#[cfg(test)]
+pub(crate) fn encode_oid_content(arcs: &[u32]) -> Result<Vec<u8>, ProtocolError> {
+    let mut w = BerWriter::with_capacity(arcs.len() * 2);
+    write_oid_content(&mut w, arcs)?;
+    Ok(w.into_vec())
+}
+
+/// Decodes OBJECT IDENTIFIER *content* bytes into an `Oid` with zero heap
+/// allocations for typical `<= 12`-arc OIDs.
+#[inline]
 pub(crate) fn decode_oid_content(content: &[u8]) -> Result<Oid, ProtocolError> {
     if content.is_empty() {
         return Err(ProtocolError::new(
@@ -168,20 +139,28 @@ pub(crate) fn decode_oid_content(content: &[u8]) -> Result<Oid, ProtocolError> {
     }
     let (first, mut offset) = decode_base128(content, 0)?;
     let (first_arc, second_arc) = if first < 40 {
-        (0, first)
+        (0u32, first)
     } else if first < 80 {
-        (1, first - 40)
+        (1u32, first - 40)
     } else {
-        (2, first - 80)
+        (2u32, first - 80)
     };
     if second_arc > u64::from(OID_ARC_MAX) {
         return Err(ProtocolError::new(format!(
             "OID subidentifier {second_arc} exceeds maximum {OID_ARC_MAX}"
         )));
     }
-    let mut arcs = vec![first_arc, second_arc as u32];
+
+    const INLINE_ARCS: usize = 12;
+    let mut inline = [0u32; INLINE_ARCS];
+    inline[0] = first_arc;
+    inline[1] = second_arc as u32;
+    let mut len = 2usize;
+    let mut heap: Option<Vec<u32>> = None;
+
     while offset < content.len() {
-        if arcs.len() >= MAX_OID_ARCS {
+        let current_len = heap.as_ref().map_or(len, Vec::len);
+        if current_len >= MAX_OID_ARCS {
             return Err(ProtocolError::new(format!(
                 "OBJECT IDENTIFIER exceeds maximum of {MAX_OID_ARCS} arcs"
             )));
@@ -192,78 +171,85 @@ pub(crate) fn decode_oid_content(content: &[u8]) -> Result<Oid, ProtocolError> {
                 "OID subidentifier {arc} exceeds maximum {OID_ARC_MAX}"
             )));
         }
-        arcs.push(arc as u32);
+        let arc32 = arc as u32;
+        if let Some(vec) = heap.as_mut() {
+            vec.push(arc32);
+        } else if len < INLINE_ARCS {
+            inline[len] = arc32;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(INLINE_ARCS + content.len() - offset);
+            vec.extend_from_slice(&inline);
+            vec.push(arc32);
+            heap = Some(vec);
+        }
         offset = next;
     }
-    Oid::from_arcs(&arcs).map_err(|e| ProtocolError::new(e.0))
+
+    let oid = match heap {
+        Some(vec) => Oid::from_arcs(&vec),
+        None => Oid::from_arcs(&inline[..len]),
+    };
+    oid.map_err(|e| ProtocolError::new(e.0))
+}
+
+/// Writes an `SnmpValue` TLV directly into `writer`.
+#[inline]
+pub(crate) fn write_value_tlv(
+    writer: &mut BerWriter,
+    value: &SnmpValue,
+) -> Result<(), ProtocolError> {
+    match value {
+        SnmpValue::Integer(v) => write_signed_tlv(writer, TAG_INTEGER, i64::from(*v)),
+        SnmpValue::OctetString(bytes) => writer.write_tlv(TAG_OCTET_STRING, bytes),
+        SnmpValue::Null => {
+            writer.write_byte(TAG_NULL);
+            writer.write_byte(0x00);
+            Ok(())
+        }
+        SnmpValue::ObjectIdentifier(oid) => write_oid_tlv(writer, oid),
+        SnmpValue::IpAddress(addr) => {
+            writer.write_byte(TAG_IP_ADDRESS);
+            writer.write_byte(0x04);
+            writer.write_bytes(&addr.octets());
+            Ok(())
+        }
+        SnmpValue::Counter32(v) => write_unsigned_tlv(writer, TAG_COUNTER32, u64::from(*v)),
+        SnmpValue::Gauge32(v) => write_unsigned_tlv(writer, TAG_GAUGE32, u64::from(*v)),
+        SnmpValue::TimeTicks(v) => write_unsigned_tlv(writer, TAG_TIMETICKS, u64::from(*v)),
+        SnmpValue::Opaque(bytes) => writer.write_tlv(TAG_OPAQUE, bytes),
+        SnmpValue::Counter64(v) => write_unsigned_tlv(writer, TAG_COUNTER64, *v),
+        SnmpValue::NoSuchObject => {
+            writer.write_byte(TAG_NO_SUCH_OBJECT);
+            writer.write_byte(0x00);
+            Ok(())
+        }
+        SnmpValue::NoSuchInstance => {
+            writer.write_byte(TAG_NO_SUCH_INSTANCE);
+            writer.write_byte(0x00);
+            Ok(())
+        }
+        SnmpValue::EndOfMibView => {
+            writer.write_byte(TAG_END_OF_MIB_VIEW);
+            writer.write_byte(0x00);
+            Ok(())
+        }
+    }
 }
 
 pub(crate) fn encode_value_tlv(value: &SnmpValue) -> Result<Vec<u8>, ProtocolError> {
-    let (tag, content): (u8, Vec<u8>) = match value {
-        SnmpValue::Integer(v) => (TAG_INTEGER, encode_signed(i64::from(*v))),
-        SnmpValue::OctetString(bytes) => (TAG_OCTET_STRING, bytes.clone()),
-        SnmpValue::Null => (TAG_NULL, Vec::new()),
-        SnmpValue::ObjectIdentifier(oid) => {
-            (TAG_OBJECT_IDENTIFIER, encode_oid_content(oid.arcs())?)
-        }
-        SnmpValue::IpAddress(addr) => (TAG_IP_ADDRESS, addr.octets().to_vec()),
-        SnmpValue::Counter32(v) => (TAG_COUNTER32, encode_unsigned(u64::from(*v))?),
-        SnmpValue::Gauge32(v) => (TAG_GAUGE32, encode_unsigned(u64::from(*v))?),
-        SnmpValue::TimeTicks(v) => (TAG_TIMETICKS, encode_unsigned(u64::from(*v))?),
-        SnmpValue::Opaque(bytes) => (TAG_OPAQUE, bytes.clone()),
-        SnmpValue::Counter64(v) => (TAG_COUNTER64, encode_unsigned(*v)?),
-        SnmpValue::NoSuchObject => (TAG_NO_SUCH_OBJECT, Vec::new()),
-        SnmpValue::NoSuchInstance => (TAG_NO_SUCH_INSTANCE, Vec::new()),
-        SnmpValue::EndOfMibView => (TAG_END_OF_MIB_VIEW, Vec::new()),
-    };
-    let mut tlv = vec![tag];
-    tlv.extend(crate::codec::encode_length(content.len())?);
-    tlv.extend(content);
-    Ok(tlv)
+    let mut w = BerWriter::with_capacity(32);
+    write_value_tlv(&mut w, value)?;
+    Ok(w.into_vec())
 }
 
-impl AsnType for SnmpValue {
-    const TAG: Tag = Tag::EOC;
-    const IDENTIFIER: Identifier = Identifier::EMPTY;
-    const TAG_TREE: TagTree = TagTree::Choice(&[
-        TagTree::Leaf(Tag::INTEGER),
-        TagTree::Leaf(Tag::OCTET_STRING),
-        TagTree::Leaf(Tag::NULL),
-        TagTree::Leaf(Tag::OBJECT_IDENTIFIER),
-        TagTree::Leaf(Tag::new(Class::Application, 0)), // IpAddress
-        TagTree::Leaf(Tag::new(Class::Application, 1)), // Counter32
-        TagTree::Leaf(Tag::new(Class::Application, 2)), // Gauge32
-        TagTree::Leaf(Tag::new(Class::Application, 3)), // TimeTicks
-        TagTree::Leaf(Tag::new(Class::Application, 4)), // Opaque
-        TagTree::Leaf(Tag::new(Class::Application, 6)), // Counter64
-        TagTree::Leaf(Tag::new(Class::Context, 0)),     // noSuchObject
-        TagTree::Leaf(Tag::new(Class::Context, 1)),     // noSuchInstance
-        TagTree::Leaf(Tag::new(Class::Context, 2)),     // endOfMibView
-    ]);
-}
-
-impl Decode for SnmpValue {
-    fn decode_with_tag_and_constraints<D: Decoder>(
-        decoder: &mut D,
-        _tag: Tag,
-        constraints: Constraints,
-    ) -> Result<Self, D::Error> {
-        use rasn::de::Error as _;
-        let codec = decoder.codec();
-        let any = Any::decode_with_tag_and_constraints(decoder, Tag::EOC, constraints)?;
-        decode_value_tlv(any.as_bytes()).map_err(|e| D::Error::custom(e.message, codec))
-    }
-}
-
-/// Decodes a full value TLV (tag + length + content) into an `SnmpValue`.
-pub(crate) fn decode_value_tlv(tlv: &[u8]) -> Result<SnmpValue, ProtocolError> {
-    if tlv.is_empty() {
-        return Err(ProtocolError::new("BER tag is truncated"));
-    }
-    let (tag, content, end) = crate::codec::decode_tlv(tlv, 0)?;
-    if end != tlv.len() {
-        return Err(ProtocolError::new("Unexpected trailing BER content"));
-    }
+/// Decodes an `SnmpValue` TLV at `offset`, returning `(value, next_offset)`.
+#[inline]
+pub(crate) fn decode_value_at(
+    data: &[u8],
+    offset: usize,
+) -> Result<(SnmpValue, usize), ProtocolError> {
+    let (tag, content, end) = decode_tlv(data, offset)?;
     let value = match tag {
         TAG_INTEGER => {
             let v = decode_signed_content(content)?;
@@ -310,44 +296,56 @@ pub(crate) fn decode_value_tlv(tlv: &[u8]) -> Result<SnmpValue, ProtocolError> {
             )));
         }
     };
+    Ok((value, end))
+}
+
+/// Decodes a full value TLV (tag + length + content) into an `SnmpValue`.
+pub(crate) fn decode_value_tlv(tlv: &[u8]) -> Result<SnmpValue, ProtocolError> {
+    let (value, end) = decode_value_at(tlv, 0)?;
+    expect_end(tlv, end)?;
     Ok(value)
 }
 
-impl Encode for SnmpValue {
-    fn encode_with_tag_and_constraints<'b, EN: Encoder<'b>>(
-        &self,
-        encoder: &mut EN,
-        _tag: Tag,
-        _constraints: Constraints,
-        identifier: Identifier,
-    ) -> Result<(), EN::Error> {
-        use rasn::enc::Error as _;
-        let codec = encoder.codec();
-        let tlv = encode_value_tlv(self).map_err(|e| EN::Error::custom(e.message, codec))?;
-        encoder
-            .encode_any(Tag::EOC, &Any::new(tlv), identifier)
-            .map(drop)
+/// Signed INTEGER *content* encoding onto an 8-byte stack buffer.
+#[inline]
+pub(crate) fn encode_signed_stack(value: i64) -> ([u8; 8], usize) {
+    let be = value.to_be_bytes();
+    let mut start = 0usize;
+    while start < 7
+        && ((be[start] == 0x00 && (be[start + 1] & 0x80) == 0)
+            || (be[start] == 0xFF && (be[start + 1] & 0x80) == 0x80))
+    {
+        start += 1;
     }
+    let len = 8 - start;
+    let mut out = [0u8; 8];
+    out[..len].copy_from_slice(&be[start..]);
+    (out, len)
 }
 
-/// Signed INTEGER *content* encoding (minimal length, leading `00`/`FF` trimmed).
+/// Signed INTEGER *content* encoding.
+#[cfg(test)]
 pub(crate) fn encode_signed(value: i64) -> Vec<u8> {
-    if value == 0 {
-        return vec![0];
-    }
-    let bit_len = (64 - value.unsigned_abs().leading_zeros()) as usize;
-    let len = ((bit_len + 8) / 8).clamp(1, 8);
-    let mut encoded = value.to_be_bytes()[8 - len..].to_vec();
-    while encoded.len() > 1
-        && ((encoded[0] == 0x00 && encoded[1] & 0x80 == 0)
-            || (encoded[0] == 0xFF && encoded[1] & 0x80 == 0x80))
-    {
-        encoded.remove(0);
-    }
-    encoded
+    let (buf, len) = encode_signed_stack(value);
+    buf[..len].to_vec()
+}
+
+/// Writes a signed INTEGER TLV into `writer`.
+#[inline]
+pub(crate) fn write_signed_tlv(
+    writer: &mut BerWriter,
+    tag: u8,
+    value: i64,
+) -> Result<(), ProtocolError> {
+    let (buf, len) = encode_signed_stack(value);
+    writer.write_byte(tag);
+    writer.write_byte(len as u8);
+    writer.write_bytes(&buf[..len]);
+    Ok(())
 }
 
 /// Signed INTEGER *content* decoding.
+#[inline]
 pub(crate) fn decode_signed_content(content: &[u8]) -> Result<i64, ProtocolError> {
     if content.is_empty() {
         return Err(ProtocolError::new("INTEGER content cannot be empty"));
@@ -368,20 +366,49 @@ pub(crate) fn decode_signed_content(content: &[u8]) -> Result<i64, ProtocolError
     Ok(i64::from_be_bytes(buf))
 }
 
-/// Unsigned INTEGER *content* encoding.
-pub(crate) fn encode_unsigned(value: u64) -> Result<Vec<u8>, ProtocolError> {
+/// Unsigned INTEGER *content* encoding onto a 9-byte stack buffer.
+#[inline]
+pub(crate) fn encode_unsigned_stack(value: u64) -> ([u8; 9], usize) {
+    let mut out = [0u8; 9];
     if value == 0 {
-        return Ok(vec![0]);
+        return (out, 1);
     }
-    let len = ((64 - value.leading_zeros()) + 7) as usize / 8;
-    let mut bytes = value.to_be_bytes()[8 - len..].to_vec();
-    if bytes[0] & 0x80 != 0 {
-        bytes.insert(0, 0);
+    let be = value.to_be_bytes();
+    let len = (64 - value.leading_zeros() as usize).div_ceil(8);
+    let slice = &be[8 - len..];
+    if slice[0] & 0x80 != 0 {
+        out[0] = 0;
+        out[1..1 + len].copy_from_slice(slice);
+        (out, 1 + len)
+    } else {
+        out[..len].copy_from_slice(slice);
+        (out, len)
     }
-    Ok(bytes)
 }
 
-/// Unsigned INTEGER *content* decoding.
+/// Unsigned INTEGER *content* encoding.
+#[cfg(test)]
+pub(crate) fn encode_unsigned(value: u64) -> Result<Vec<u8>, ProtocolError> {
+    let (buf, len) = encode_unsigned_stack(value);
+    Ok(buf[..len].to_vec())
+}
+
+/// Writes an unsigned INTEGER TLV into `writer`.
+#[inline]
+pub(crate) fn write_unsigned_tlv(
+    writer: &mut BerWriter,
+    tag: u8,
+    value: u64,
+) -> Result<(), ProtocolError> {
+    let (buf, len) = encode_unsigned_stack(value);
+    writer.write_byte(tag);
+    writer.write_byte(len as u8);
+    writer.write_bytes(&buf[..len]);
+    Ok(())
+}
+
+/// Unsigned INTEGER *content* decoding using bit-inspection minimality checks.
+#[inline]
 pub(crate) fn decode_unsigned(content: &[u8], max: u64, field: &str) -> Result<u64, ProtocolError> {
     if content.is_empty() {
         return Err(ProtocolError::new(
@@ -402,12 +429,17 @@ pub(crate) fn decode_unsigned(content: &[u8], max: u64, field: &str) -> Result<u
             "{field} value {value} exceeds maximum {max}"
         )));
     }
-    let value = value as u64;
-    if content != encode_unsigned(value)? {
+    // Minimality check:
+    // - MSB of an unsigned BER integer must be 0 (prepended 0x00 if needed)
+    // - A leading 0x00 is only valid if content.len() == 1 (value 0) or content[1] has bit 7 set
+    if (content[0] & 0x80 != 0)
+        || (content.len() > 1 && content[0] == 0x00 && (content[1] & 0x80) == 0)
+    {
         return Err(ProtocolError::new(format!(
             "{field} content is not minimally encoded"
         )));
     }
+    let value = value as u64;
     if value > max {
         return Err(ProtocolError::new(format!(
             "{field} value {value} exceeds maximum {max}"
@@ -416,7 +448,8 @@ pub(crate) fn decode_unsigned(content: &[u8], max: u64, field: &str) -> Result<u
     Ok(value)
 }
 
-fn decode_ip_address(content: &[u8]) -> Result<Ipv4Addr, ProtocolError> {
+#[inline]
+pub(crate) fn decode_ip_address(content: &[u8]) -> Result<Ipv4Addr, ProtocolError> {
     if content.len() != 4 {
         return Err(ProtocolError::new(
             "IpAddress values must contain exactly four octets",
@@ -427,6 +460,7 @@ fn decode_ip_address(content: &[u8]) -> Result<Ipv4Addr, ProtocolError> {
     ))
 }
 
+#[inline]
 fn require_empty(content: &[u8], tag: u8) -> Result<(), ProtocolError> {
     if content.is_empty() {
         Ok(())
@@ -539,6 +573,7 @@ mod tests {
             &[0x00, 0x00],
             &[0x00, 0x00, 0x80],
             &[0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
+            &[0x80],
         ] {
             assert_eq!(
                 decode_unsigned(content, u64::MAX, "Unsigned integer")

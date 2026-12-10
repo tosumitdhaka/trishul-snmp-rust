@@ -347,6 +347,9 @@ fn lexical_resolve(path: &Path) -> PathBuf {
 /// non-unix the documented `~`/`~/`-only limitation stays.
 #[cfg(unix)]
 fn expanduser(path: &Path) -> PathBuf {
+    if !path.to_string_lossy().starts_with('~') {
+        return path.to_path_buf();
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     expanduser_with(path, home.as_deref(), &passwd)

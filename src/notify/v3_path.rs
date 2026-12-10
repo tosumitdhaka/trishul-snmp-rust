@@ -122,8 +122,12 @@ fn decode_notification_scoped_pdu(
     if !NOTIFICATION_PDU_TAGS.contains(&pdu_tag) {
         return Ok(None);
     }
-    let pdu = decode_pdu_bytes(pdu_tag, &pdu_content)?;
-    Ok(Some((context_engine_id, context_name, pdu)))
+    let pdu = decode_pdu_bytes(pdu_tag, pdu_content)?;
+    Ok(Some((
+        context_engine_id.to_vec(),
+        context_name.to_vec(),
+        pdu,
+    )))
 }
 
 #[cfg(test)]

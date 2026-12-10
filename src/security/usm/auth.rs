@@ -1,10 +1,155 @@
 //! Truncated HMAC stamp/verify, zero-fill semantics (← usm.py:622–645)
 
+use hmac::{Mac, SimpleHmac};
+use md5::Md5;
+use sha1::Sha1;
+use sha2::{Sha224, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
 
 use crate::codec::v3::locate_auth_params_span;
 use crate::error::{Error, ProtocolError};
-use crate::security::usm::kdf::{AuthProtocol, auth_enabled, auth_tag_length, hmac_digest};
+use crate::security::usm::kdf::{
+    AuthProtocol, auth_enabled, auth_tag_length, hmac_digest_slices_into,
+};
+
+const ZERO_AUTH: [u8; 48] = [0u8; 48];
+
+/// Pre-keyed HMAC template cached per active engine on [`UsmEngineState`].
+/// Cloning a `SimpleHmac<D>` copies only stack block state (zero heap
+/// allocations per packet).
+#[derive(Clone)]
+pub(crate) enum CompiledAuthKey {
+    None,
+    Md5(Box<SimpleHmac<Md5>>),
+    Sha1(Box<SimpleHmac<Sha1>>),
+    Sha224(Box<SimpleHmac<Sha224>>),
+    Sha256(Box<SimpleHmac<Sha256>>),
+    Sha384(Box<SimpleHmac<Sha384>>),
+    Sha512(Box<SimpleHmac<Sha512>>),
+}
+
+impl CompiledAuthKey {
+    pub(crate) fn new(protocol: AuthProtocol, key: &[u8]) -> Self {
+        match protocol {
+            AuthProtocol::None => Self::None,
+            AuthProtocol::Md5 => Self::Md5(Box::new(
+                <SimpleHmac<Md5> as Mac>::new_from_slice(key).expect("HMAC accepts any key length"),
+            )),
+            AuthProtocol::Sha1 => Self::Sha1(Box::new(
+                <SimpleHmac<Sha1> as Mac>::new_from_slice(key)
+                    .expect("HMAC accepts any key length"),
+            )),
+            AuthProtocol::Sha224 => Self::Sha224(Box::new(
+                <SimpleHmac<Sha224> as Mac>::new_from_slice(key)
+                    .expect("HMAC accepts any key length"),
+            )),
+            AuthProtocol::Sha256 => Self::Sha256(Box::new(
+                <SimpleHmac<Sha256> as Mac>::new_from_slice(key)
+                    .expect("HMAC accepts any key length"),
+            )),
+            AuthProtocol::Sha384 => Self::Sha384(Box::new(
+                <SimpleHmac<Sha384> as Mac>::new_from_slice(key)
+                    .expect("HMAC accepts any key length"),
+            )),
+            AuthProtocol::Sha512 => Self::Sha512(Box::new(
+                <SimpleHmac<Sha512> as Mac>::new_from_slice(key)
+                    .expect("HMAC accepts any key length"),
+            )),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tag_len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Md5(_) | Self::Sha1(_) => 12,
+            Self::Sha224(_) => 16,
+            Self::Sha256(_) => 24,
+            Self::Sha384(_) => 32,
+            Self::Sha512(_) => 48,
+        }
+    }
+
+    /// Streams `slices` into a cloned pre-keyed HMAC, writing the truncated tag
+    /// into `out[..tag_len]` and returning `tag_len` (0 heap allocations).
+    #[inline]
+    pub(crate) fn compute_tag_slices(&self, slices: &[&[u8]], out: &mut [u8; 64]) -> usize {
+        let tag_len = self.tag_len();
+        match self {
+            Self::None => 0,
+            Self::Md5(mac) => finalize_mac((**mac).clone(), slices, tag_len, out),
+            Self::Sha1(mac) => finalize_mac((**mac).clone(), slices, tag_len, out),
+            Self::Sha224(mac) => finalize_mac((**mac).clone(), slices, tag_len, out),
+            Self::Sha256(mac) => finalize_mac((**mac).clone(), slices, tag_len, out),
+            Self::Sha384(mac) => finalize_mac((**mac).clone(), slices, tag_len, out),
+            Self::Sha512(mac) => finalize_mac((**mac).clone(), slices, tag_len, out),
+        }
+    }
+
+    /// Stamps the truncated HMAC directly into `raw[offset..offset + tag_len]`
+    /// with zero heap allocations.
+    pub(crate) fn stamp_in_place(&self, raw: &mut [u8], offset: usize) -> Result<(), Error> {
+        let tag_len = self.tag_len();
+        if tag_len == 0 {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(tag_len)
+            .filter(|&end| end <= raw.len())
+            .ok_or_else(|| {
+                Error::Protocol(ProtocolError::new("auth_params offset out of bounds"))
+            })?;
+        let mut tag = [0u8; 64];
+        self.compute_tag_slices(
+            &[&raw[..offset], &ZERO_AUTH[..tag_len], &raw[end..]],
+            &mut tag,
+        );
+        raw[offset..end].copy_from_slice(&tag[..tag_len]);
+        Ok(())
+    }
+
+    /// Verifies `received_tag` against `raw` with zero-fill at `offset` using
+    /// a 3-slice streaming HMAC (0 heap allocations).
+    pub(crate) fn verify(
+        &self,
+        raw: &[u8],
+        offset: usize,
+        received_tag: &[u8],
+    ) -> Result<(), Error> {
+        let tag_len = self.tag_len();
+        if tag_len == 0 {
+            return Ok(());
+        }
+        if received_tag.len() != tag_len {
+            return Err(Error::Authentication);
+        }
+        let mut expected = [0u8; 64];
+        if offset < raw.len() {
+            let zero_end = offset.saturating_add(tag_len).min(raw.len());
+            let zero_count = zero_end - offset;
+            self.compute_tag_slices(
+                &[&raw[..offset], &ZERO_AUTH[..zero_count], &raw[zero_end..]],
+                &mut expected,
+            );
+        } else {
+            self.compute_tag_slices(&[raw], &mut expected);
+        }
+        if expected[..tag_len].ct_eq(received_tag).unwrap_u8() != 1 {
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn finalize_mac<M: Mac>(mut mac: M, slices: &[&[u8]], tag_len: usize, out: &mut [u8; 64]) -> usize {
+    for slice in slices {
+        mac.update(slice);
+    }
+    let bytes = mac.finalize().into_bytes();
+    out[..tag_len].copy_from_slice(&bytes[..tag_len]);
+    tag_len
+}
 
 /// Zero-fill semantics are byte-exact (usm.py:640–644): verification zeroes
 /// **exactly `tag_len` bytes** at the located offset — not the received
@@ -19,8 +164,36 @@ use crate::security::usm::kdf::{AuthProtocol, auth_enabled, auth_tag_length, hma
 /// Callers must zero the auth_params placeholder at the located offset before
 /// calling: the MAC input is the full message as given.
 pub fn compute_auth_tag(raw: &[u8], key: &[u8], protocol: AuthProtocol) -> Vec<u8> {
-    let digest = hmac_digest(key, raw, protocol);
-    digest[..auth_tag_length(protocol)].to_vec()
+    let mut out = [0u8; 64];
+    hmac_digest_slices_into(key, &[raw], protocol, &mut out);
+    out[..auth_tag_length(protocol)].to_vec()
+}
+
+/// Stamps the truncated HMAC directly into `raw[offset..offset + tag_len]`
+/// with zero heap allocations.
+pub(crate) fn stamp_auth_in_place(
+    raw: &mut [u8],
+    offset: usize,
+    key: &[u8],
+    protocol: AuthProtocol,
+) -> Result<(), Error> {
+    let tag_len = auth_tag_length(protocol);
+    if tag_len == 0 {
+        return Ok(());
+    }
+    let end = offset
+        .checked_add(tag_len)
+        .filter(|&end| end <= raw.len())
+        .ok_or_else(|| Error::Protocol(ProtocolError::new("auth_params offset out of bounds")))?;
+    let mut tag = [0u8; 64];
+    hmac_digest_slices_into(
+        key,
+        &[&raw[..offset], &ZERO_AUTH[..tag_len], &raw[end..]],
+        protocol,
+        &mut tag,
+    );
+    raw[offset..end].copy_from_slice(&tag[..tag_len]);
+    Ok(())
 }
 
 /// Send side: the placeholder is exactly `tag_len` zero bytes before splicing
@@ -36,20 +209,14 @@ pub fn stamp_auth(raw: &[u8], key: &[u8], protocol: AuthProtocol) -> Result<Vec<
             "auth_params length {auth_len} does not match expected tag length {tag_len}"
         ))));
     }
-    let end = offset
-        .checked_add(tag_len)
-        .filter(|&end| end <= raw.len())
-        .ok_or_else(|| Error::Protocol(ProtocolError::new("auth_params offset out of bounds")))?;
-    let zeroed = zero_fill(raw, offset, tag_len);
-    let tag = compute_auth_tag(&zeroed, key, protocol);
-    let mut out = raw[..offset].to_vec();
-    out.extend_from_slice(&tag);
-    out.extend_from_slice(&raw[end..]);
+    let mut out = raw.to_vec();
+    stamp_auth_in_place(&mut out, offset, key, protocol)?;
     Ok(out)
 }
 
 /// Verification (usm.py:_verify_auth). Returns `Error::Authentication` on
 /// HMAC mismatch via a constant-time comparison of the first `tag_len` bytes.
+/// Uses 3-slice streaming HMAC with zero heap allocations.
 pub fn verify_auth(
     raw: &[u8],
     offset: usize,
@@ -64,26 +231,23 @@ pub fn verify_auth(
     if received_tag.len() != tag_len {
         return Err(Error::Authentication);
     }
-    let zeroed = zero_fill(raw, offset, tag_len);
-    let expected = compute_auth_tag(&zeroed, key, protocol);
-    let matches =
-        expected.len() == received_tag.len() && expected.ct_eq(received_tag).unwrap_u8() == 1;
-    if !matches {
+    let mut expected = [0u8; 64];
+    if offset < raw.len() {
+        let zero_end = offset.saturating_add(tag_len).min(raw.len());
+        let zero_count = zero_end - offset;
+        hmac_digest_slices_into(
+            key,
+            &[&raw[..offset], &ZERO_AUTH[..zero_count], &raw[zero_end..]],
+            protocol,
+            &mut expected,
+        );
+    } else {
+        hmac_digest_slices_into(key, &[raw], protocol, &mut expected);
+    }
+    if expected[..tag_len].ct_eq(received_tag).unwrap_u8() != 1 {
         return Err(Error::Authentication);
     }
     Ok(())
-}
-
-/// Zeroes exactly `tag_len` bytes at `offset`.
-fn zero_fill(raw: &[u8], offset: usize, tag_len: usize) -> Vec<u8> {
-    let mut out = raw.to_vec();
-    let end = offset.saturating_add(tag_len).min(out.len());
-    if offset < out.len() {
-        for slot in &mut out[offset..end] {
-            *slot = 0;
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "mib")]
 use std::net::Ipv4Addr;
 use std::ops::Bound;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use crate::error::Error;
 #[cfg(feature = "mib")]
@@ -49,13 +49,26 @@ pub trait ResponderSource: Send + Sync {
 
     /// Return the next lexicographic OID/value pair strictly after `oid`.
     fn lookup_next(&self, oid: &Oid) -> Option<(Oid, SnmpValue)>;
+
+    /// Append up to `max` consecutive lexicographic OID/value pairs strictly
+    /// after `oid` into `out` (default falls back to `lookup_next`).
+    fn lookup_next_many(&self, oid: &Oid, max: usize, out: &mut Vec<(Oid, SnmpValue)>) {
+        let mut cursor = oid.clone();
+        for _ in 0..max {
+            let Some((next_oid, value)) = self.lookup_next(&cursor) else {
+                break;
+            };
+            cursor = next_oid.clone();
+            out.push((next_oid, value));
+        }
+    }
 }
 
 /// Mutable in-memory object source for responder and simulator use.
 pub struct InMemoryObjectSource {
     #[cfg(feature = "mib")]
     bundle: Option<MibBundle>,
-    objects: Mutex<BTreeMap<Oid, ObjectValue>>,
+    objects: RwLock<BTreeMap<Oid, ObjectValue>>,
 }
 
 impl InMemoryObjectSource {
@@ -67,7 +80,7 @@ impl InMemoryObjectSource {
         let source = Self {
             #[cfg(feature = "mib")]
             bundle,
-            objects: Mutex::new(BTreeMap::new()),
+            objects: RwLock::new(BTreeMap::new()),
         };
         source.set_objects(objects)?;
         Ok(source)
@@ -94,7 +107,7 @@ impl InMemoryObjectSource {
         let target = target.try_into_target()?;
         let oid = self.resolve(&target)?;
         self.objects
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(oid.clone(), value);
         Ok(oid)
@@ -114,7 +127,7 @@ impl InMemoryObjectSource {
         let oid = self.resolve(&target)?;
         Ok(self
             .objects
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&oid)
             .is_some())
@@ -123,7 +136,7 @@ impl InMemoryObjectSource {
     /// Remove all stored objects.
     pub fn clear(&self) {
         self.objects
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
     }
@@ -132,7 +145,7 @@ impl InMemoryObjectSource {
     #[must_use]
     pub fn oids(&self) -> Vec<Oid> {
         self.objects
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .keys()
             .cloned()
@@ -159,7 +172,7 @@ impl InMemoryObjectSource {
         {
             let mut objects = source
                 .objects
-                .lock()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for node in bundle.iter_objects(None, None) {
                 if node.max_access.as_deref() == Some("not-accessible") {
@@ -202,7 +215,7 @@ impl ResponderSource for InMemoryObjectSource {
     fn lookup_exact(&self, oid: &Oid) -> Option<SnmpValue> {
         let objects = self
             .objects
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         objects.get(oid).map(ObjectValue::value)
     }
@@ -210,12 +223,28 @@ impl ResponderSource for InMemoryObjectSource {
     fn lookup_next(&self, oid: &Oid) -> Option<(Oid, SnmpValue)> {
         let objects = self
             .objects
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         objects
             .range::<Oid, _>((Bound::Excluded(oid), Bound::Unbounded))
             .next()
             .map(|(next_oid, value)| (next_oid.clone(), value.value()))
+    }
+
+    fn lookup_next_many(&self, oid: &Oid, max: usize, out: &mut Vec<(Oid, SnmpValue)>) {
+        if max == 0 {
+            return;
+        }
+        let objects = self
+            .objects
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (next_oid, value) in objects
+            .range::<Oid, _>((Bound::Excluded(oid), Bound::Unbounded))
+            .take(max)
+        {
+            out.push((next_oid.clone(), value.value()));
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use crate::types::varbind::{ErrorStatus, Response, VarBind};
 pub struct WalkOptions {
     /// Use GETBULK (v2c+). Ignored for v1, which always GETNEXTs.
     pub bulk: bool,
-    /// GETBULK repetition count (default 10).
+    /// GETBULK repetition count (default 25).
     pub max_repetitions: u32,
     /// Optional cap on total yielded varbinds (`None` = unlimited).
     pub max_varbinds: Option<usize>,
@@ -27,7 +27,7 @@ impl Default for WalkOptions {
     fn default() -> Self {
         Self {
             bulk: true,
-            max_repetitions: 10,
+            max_repetitions: 25,
             max_varbinds: None,
             max_requests: None,
         }
@@ -140,6 +140,13 @@ impl<'a> WalkStream<'a> {
             };
 
             if response.error_status != ErrorStatus::NoError {
+                if self.bulk
+                    && response.error_status == ErrorStatus::TooBig
+                    && self.max_repetitions > 1
+                {
+                    self.max_repetitions = (self.max_repetitions / 2).max(1);
+                    continue;
+                }
                 self.done = true;
                 if self.v1 && response.error_status == ErrorStatus::NoSuchName {
                     return None;
@@ -165,16 +172,23 @@ impl<'a> WalkStream<'a> {
                     stop = true;
                     break;
                 }
-                if varbind.oid < self.current {
+                let prev_oid = if progressed {
+                    &self.buffer.back().expect("progressed").oid
+                } else {
+                    &self.current
+                };
+                if varbind.oid < *prev_oid {
                     stop = true;
                     break;
                 }
-                if varbind.oid == self.current {
+                if varbind.oid == *prev_oid {
                     continue;
                 }
-                self.current = varbind.oid.clone();
                 self.buffer.push_back(varbind);
                 progressed = true;
+            }
+            if progressed && let Some(last) = self.buffer.back() {
+                self.current = last.oid.clone();
             }
 
             if stop || !progressed {
@@ -192,7 +206,7 @@ impl<'a> WalkStream<'a> {
 
     /// Collects all remaining varbinds from the stream.
     pub async fn collect_all(mut self) -> Result<Vec<VarBind>, Error> {
-        let mut results = Vec::new();
+        let mut results: Vec<VarBind> = Vec::new();
         while let Some(item) = self.next().await {
             results.push(item?);
         }
@@ -221,14 +235,19 @@ where
     F: Fn(&Oid, Option<u32>) -> Fut,
     Fut: Future<Output = Result<Response, Error>> + Send,
 {
-    let mut results = Vec::new();
+    let mut results: Vec<VarBind> = Vec::new();
     let mut current = root.clone();
+    let mut current_max_reps = max_repetitions;
 
     loop {
         let response =
-            request_fn(&current, if bulk { Some(max_repetitions) } else { None }).await?;
+            request_fn(&current, if bulk { Some(current_max_reps) } else { None }).await?;
 
         if response.error_status != ErrorStatus::NoError {
+            if bulk && response.error_status == ErrorStatus::TooBig && current_max_reps > 1 {
+                current_max_reps = (current_max_reps / 2).max(1);
+                continue;
+            }
             if v1 && response.error_status == ErrorStatus::NoSuchName {
                 break;
             }
@@ -243,7 +262,7 @@ where
 
         let mut stop = false;
         let mut progressed = false;
-        for varbind in &response.varbinds {
+        for varbind in response.varbinds {
             if varbind.value == SnmpValue::EndOfMibView {
                 stop = true;
                 break;
@@ -252,16 +271,23 @@ where
                 stop = true;
                 break;
             }
-            if varbind.oid < current {
+            let prev_oid = if progressed {
+                &results.last().expect("progressed").oid
+            } else {
+                &current
+            };
+            if varbind.oid < *prev_oid {
                 stop = true;
                 break;
             }
-            if varbind.oid == current {
+            if varbind.oid == *prev_oid {
                 continue;
             }
-            results.push(varbind.clone());
-            current = varbind.oid.clone();
+            results.push(varbind);
             progressed = true;
+        }
+        if progressed && let Some(last) = results.last() {
+            current = last.oid.clone();
         }
 
         if stop || !progressed {

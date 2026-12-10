@@ -49,9 +49,10 @@ impl SnmpSession {
     /// Connects: opens the transport, then lets the security model prepare
     /// (community: no-op; USM: RFC 3414 engine discovery).
     pub(crate) async fn connect(config: SessionConfig) -> Result<Self, Error> {
-        let client: Arc<dyn UdpTransport> = Arc::new(UdpClient::new(config.host, config.port));
-        let dispatcher = RequestDispatcher::new(
-            Arc::clone(&client),
+        let udp_client = Arc::new(UdpClient::new(config.host, config.port));
+        let client: Arc<dyn UdpTransport> = udp_client.clone();
+        let dispatcher = RequestDispatcher::new_udp(
+            udp_client,
             Arc::clone(&config.security),
             config.timeout,
             config.retries,
@@ -156,7 +157,11 @@ impl SnmpSession {
         let request_id = pdu.request_id();
         let varbinds = pdu.into_varbinds();
         #[cfg(feature = "mib")]
-        let varbinds = crate::mib::render::enrich_varbinds(self.bundle.as_ref(), varbinds);
+        let varbinds = if self.bundle.is_some() {
+            crate::mib::render::enrich_varbinds(self.bundle.as_ref(), varbinds)
+        } else {
+            varbinds
+        };
         Ok(Response {
             request_id,
             error_status,

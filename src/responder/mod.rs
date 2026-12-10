@@ -751,7 +751,7 @@ impl SnmpResponder {
             return SnmpValue::NoSuchInstance;
         }
         if oid.arcs().len() > 2 {
-            let parent = Oid::from_arcs_unchecked(oid.arcs()[..oid.arcs().len() - 1].to_vec());
+            let parent = Oid::from_arcs_unchecked(&oid.arcs()[..oid.arcs().len() - 1]);
             if let Some((next_oid, _)) = self.source.lookup_next(&parent)
                 && next_oid.starts_with(&parent)
             {
@@ -788,31 +788,34 @@ impl SnmpResponder {
             .map(|oid| self.lookup_next_varbind(oid))
             .collect();
         let repeaters = &request_oids[split..];
-        let mut exhausted = vec![false; repeaters.len()];
-        let mut current_oids = repeaters.to_vec();
-        for _ in 0..max_repetitions {
-            if exhausted.iter().all(|exhausted| *exhausted) {
-                // Every repeater column reached endOfMibView: no further
-                // repetition can add information.
-                break;
-            }
-            for index in 0..current_oids.len() {
-                if exhausted[index] {
-                    // RFC 3416 §4.2.3: emit positional endOfMibView for the
-                    // exhausted column while other columns remain active.
-                    response_varbinds.push(VarBind::new(
-                        current_oids[index].clone(),
-                        SnmpValue::EndOfMibView,
-                    ));
-                    continue;
-                }
-                let next_varbind = self.lookup_next_varbind(&current_oids[index]);
-                if next_varbind.value == SnmpValue::EndOfMibView {
-                    exhausted[index] = true;
+        let reps = max_repetitions as usize;
+        if repeaters.is_empty() || reps == 0 {
+            return response_varbinds;
+        }
+        // Fetch up to `reps` entries per repeater column in one source call
+        // (1 RwLock + 1 BTreeMap::range per column), then interleave in
+        // repetition-major order per RFC 3416 §4.2.3.
+        let mut columns: Vec<Vec<(Oid, SnmpValue)>> = Vec::with_capacity(repeaters.len());
+        let mut max_found = 0usize;
+        for oid in repeaters {
+            let mut col = Vec::with_capacity(reps);
+            self.source.lookup_next_many(oid, reps, &mut col);
+            max_found = max_found.max(col.len());
+            columns.push(col);
+        }
+        let rows = reps.min(max_found + 1);
+        response_varbinds.reserve(rows * repeaters.len());
+        for row in 0..rows {
+            for (col_idx, col) in columns.iter().enumerate() {
+                if let Some((oid, val)) = col.get(row) {
+                    response_varbinds.push(VarBind::new(oid.clone(), val.clone()));
                 } else {
-                    current_oids[index] = next_varbind.oid.clone();
+                    let end_oid = col
+                        .last()
+                        .map(|(oid, _)| oid.clone())
+                        .unwrap_or_else(|| repeaters[col_idx].clone());
+                    response_varbinds.push(VarBind::new(end_oid, SnmpValue::EndOfMibView));
                 }
-                response_varbinds.push(next_varbind);
             }
         }
         response_varbinds

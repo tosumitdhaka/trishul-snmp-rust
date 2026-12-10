@@ -13,7 +13,7 @@ use crate::codec::pdu::{Pdu, PduKind};
 use crate::error::{Error, ProtocolError, TransportError};
 use crate::security::{RawExchange, SecurityModel, UnwrapOutcome};
 use crate::time::Rng;
-use crate::transport::udp::UdpTransport;
+use crate::transport::udp::{UdpClient, UdpTransport};
 
 /// A prepared (wrapped) request datagram with a reserved request id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,8 +180,29 @@ fn check_response_pdu(result: WaiterResult) -> Result<Pdu, Error> {
 /// Dispatches request/response flows over a `UdpTransport`, owning the
 /// request-id pool, dual-key (`request_id` + `msg_id`) leader-follower
 /// demultiplexing, and the retry/timeout loop.
+enum Transport {
+    Udp(Arc<UdpClient>),
+    Custom(Arc<dyn UdpTransport>),
+}
+
+impl Transport {
+    async fn send(&self, data: &[u8]) -> Result<(), TransportError> {
+        match self {
+            Self::Udp(client) => client.send_slice(data).await,
+            Self::Custom(client) => client.send(data).await,
+        }
+    }
+
+    async fn receive(&self, timeout: Duration) -> Result<Vec<u8>, TransportError> {
+        match self {
+            Self::Udp(client) => client.receive_datagram(timeout).await,
+            Self::Custom(client) => client.receive(timeout).await,
+        }
+    }
+}
+
 pub struct RequestDispatcher {
-    client: Arc<dyn UdpTransport>,
+    client: Transport,
     security: Arc<SecurityModel>,
     timeout: Duration,
     retries: u32,
@@ -204,6 +225,28 @@ impl RequestDispatcher {
     /// Creates a dispatcher. `timeout` must be non-zero.
     pub fn new(
         client: Arc<dyn UdpTransport>,
+        security: Arc<SecurityModel>,
+        timeout: Duration,
+        retries: u32,
+        rng: Arc<dyn Rng>,
+    ) -> Result<Self, Error> {
+        Self::from_transport(Transport::Custom(client), security, timeout, retries, rng)
+    }
+
+    /// Creates a dispatcher backed directly by a [`UdpClient`], avoiding
+    /// per-packet `Box::pin` and send buffer cloning.
+    pub(crate) fn new_udp(
+        client: Arc<UdpClient>,
+        security: Arc<SecurityModel>,
+        timeout: Duration,
+        retries: u32,
+        rng: Arc<dyn Rng>,
+    ) -> Result<Self, Error> {
+        Self::from_transport(Transport::Udp(client), security, timeout, retries, rng)
+    }
+
+    fn from_transport(
+        client: Transport,
         security: Arc<SecurityModel>,
         timeout: Duration,
         retries: u32,

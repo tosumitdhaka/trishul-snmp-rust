@@ -135,6 +135,7 @@ async fn concurrent_32_tasks_share_single_v3_manager() {
             retries: 1,
             clock: Arc::new(SystemClock),
             rng: Arc::new(SystemRng),
+            key_cache: None,
         })
         .await
         .unwrap(),

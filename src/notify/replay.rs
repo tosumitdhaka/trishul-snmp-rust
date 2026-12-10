@@ -121,10 +121,27 @@ struct EngineBaseline {
 /// Mirrors the RFC 3414 §3.2.7 privacy salt cache. Entries are keyed by the
 /// full (boots, time, salt) tuple so a salt may be legitimately reused once
 /// either boots or time advances.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SaltKey {
+    Inline([u8; 8]),
+    Heap(Vec<u8>),
+}
+
+impl SaltKey {
+    #[inline]
+    fn from_slice(salt: &[u8]) -> Self {
+        if let Ok(arr) = <[u8; 8]>::try_from(salt) {
+            Self::Inline(arr)
+        } else {
+            Self::Heap(salt.to_vec())
+        }
+    }
+}
+
 #[derive(Default)]
 struct SaltCache {
-    entries: HashMap<(i64, i64, Vec<u8>), ()>,
-    order: VecDeque<(i64, i64, Vec<u8>)>,
+    entries: HashMap<(i64, i64, SaltKey), ()>,
+    order: VecDeque<(i64, i64, SaltKey)>,
     capacity: usize,
 }
 
@@ -138,13 +155,8 @@ impl SaltCache {
     }
 
     /// Records `salt` unless already seen for the same boots/time.
-    ///
-    /// Returns `true` when the salt is fresh, `false` when the exact
-    /// (engine_boots, engine_time, salt) tuple was seen before (replay). A
-    /// duplicate still refreshes recency (v3.py:174–175 `move_to_end`) so it
-    /// does not become the next eviction victim.
     fn check_and_record(&mut self, engine_boots: i64, engine_time: i64, salt: &[u8]) -> bool {
-        let key = (engine_boots, engine_time, salt.to_vec());
+        let key = (engine_boots, engine_time, SaltKey::from_slice(salt));
         if self.entries.contains_key(&key) {
             if let Some(position) = self.order.iter().position(|candidate| *candidate == key)
                 && let Some(recent) = self.order.remove(position)
@@ -177,18 +189,18 @@ impl SaltCache {
 /// skipped during eviction and swept by compaction.
 #[derive(Debug)]
 struct EngineOrderEntry {
-    engine_id: Vec<u8>,
+    engine_id: Arc<[u8]>,
     generation: u64,
 }
 
 /// Per-engine and per-(engine, username) guard state behind the interior mutex.
 #[derive(Default)]
 struct ReplayState {
-    baselines: HashMap<Vec<u8>, EngineBaseline>,
-    salt_caches: HashMap<(Vec<u8>, String), SaltCache>,
+    baselines: HashMap<Arc<[u8]>, EngineBaseline>,
+    salt_caches: HashMap<(Arc<[u8]>, String), SaltCache>,
     /// Live generation per engine — doubles as the live-engine set, which is
     /// always bounded by `engine_cap` (§8 bounded engine tracking).
-    engine_generations: HashMap<Vec<u8>, u64>,
+    engine_generations: HashMap<Arc<[u8]>, u64>,
     /// Least-recently-used engine order (back = most recent) with lazy
     /// tombstones: touching an engine pushes a fresh entry and leaves the old
     /// one dead instead of splicing the deque (amortized O(1) — the O(cap)
@@ -350,22 +362,23 @@ impl V3ReplayGuard {
     /// evicted while it keeps sending datagrams. O(1): the old recency entry
     /// is left as a dead tombstone (swept by [`Self::compact_engine_order`]).
     fn touch_engine(&self, state: &mut ReplayState, engine_id: &[u8]) {
-        if state.engine_generations.contains_key(engine_id) {
-            self.push_engine_order(state, engine_id);
+        if let Some((existing_key, _)) = state.engine_generations.get_key_value(engine_id) {
+            let key = Arc::clone(existing_key);
+            self.push_engine_order(state, key);
         }
         self.compact_engine_order(state);
     }
 
     /// Pushes a fresh recency entry for a live engine and records its new
     /// generation (the superseded entry becomes a tombstone).
-    fn push_engine_order(&self, state: &mut ReplayState, engine_id: &[u8]) {
+    fn push_engine_order(&self, state: &mut ReplayState, engine_id: Arc<[u8]>) {
         let generation = state.next_generation;
         state.next_generation += 1;
         state
             .engine_generations
-            .insert(engine_id.to_vec(), generation);
+            .insert(Arc::clone(&engine_id), generation);
         state.engine_order.push_back(EngineOrderEntry {
-            engine_id: engine_id.to_vec(),
+            engine_id,
             generation,
         });
     }
@@ -394,8 +407,9 @@ impl V3ReplayGuard {
     /// is removed from both maps, so its next datagram is adopted as
     /// first-seen (§8 bounded engine tracking).
     fn adopt_engine(&self, state: &mut ReplayState, engine_id: &[u8], baseline: EngineBaseline) {
-        state.baselines.insert(engine_id.to_vec(), baseline);
-        self.push_engine_order(state, engine_id);
+        let key: Arc<[u8]> = Arc::from(engine_id);
+        state.baselines.insert(Arc::clone(&key), baseline);
+        self.push_engine_order(state, key);
         // The live set is now at cap + 1: evict the front-most *live* entry,
         // skipping dead tombstones (the front-most live entry is the LRU
         // engine). Adopting at most one engine per datagram means exactly one
@@ -446,27 +460,35 @@ impl V3ReplayGuard {
             if (engine_time as u64).abs_diff(expected_time) > self.time_window_secs {
                 return V3ReceiveVerdict::OutsideTimeWindow;
             }
-            if latch_forward && (engine_time as u64) > expected_time {
-                state.baselines.insert(
-                    engine_id.to_vec(),
-                    EngineBaseline {
-                        engine_boots,
-                        engine_time,
-                        monotonic: now,
-                    },
-                );
+            if latch_forward
+                && (engine_time as u64) > expected_time
+                && let Some(slot) = state.baselines.get_mut(engine_id)
+            {
+                *slot = EngineBaseline {
+                    engine_boots,
+                    engine_time,
+                    monotonic: now,
+                };
             }
             return V3ReceiveVerdict::Accept;
         }
         // Engine rebooted: accept and rebase the baseline (and the salt cache).
-        state.baselines.insert(
-            engine_id.to_vec(),
-            EngineBaseline {
+        if let Some(slot) = state.baselines.get_mut(engine_id) {
+            *slot = EngineBaseline {
                 engine_boots,
                 engine_time,
                 monotonic: now,
-            },
-        );
+            };
+        } else {
+            state.baselines.insert(
+                Arc::from(engine_id),
+                EngineBaseline {
+                    engine_boots,
+                    engine_time,
+                    monotonic: now,
+                },
+            );
+        }
         self.reset_salt_caches(state, engine_id);
         V3ReceiveVerdict::Accept
     }
@@ -480,7 +502,12 @@ impl V3ReplayGuard {
         engine_time: i64,
         salt: &[u8],
     ) -> bool {
-        let key = (engine_id.to_vec(), username.to_string());
+        let engine_arc = state
+            .baselines
+            .get_key_value(engine_id)
+            .map(|(k, _)| Arc::clone(k))
+            .unwrap_or_else(|| Arc::from(engine_id));
+        let key = (engine_arc, username.to_string());
         let cache = state
             .salt_caches
             .entry(key)
@@ -490,7 +517,7 @@ impl V3ReplayGuard {
 
     fn reset_salt_caches(&self, state: &mut ReplayState, engine_id: &[u8]) {
         for (cached_engine_id, cache) in &mut state.salt_caches {
-            if cached_engine_id.0 == engine_id {
+            if cached_engine_id.0.as_ref() == engine_id {
                 cache.clear();
             }
         }

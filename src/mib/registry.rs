@@ -132,7 +132,7 @@ impl RegistryInner {
 
         let arcs = oid.arcs();
         for prefix_len in (1..arcs.len()).rev() {
-            let prefix = Oid::from_arcs_unchecked(arcs[..prefix_len].to_vec());
+            let prefix = Oid::from_arcs_unchecked(&arcs[..prefix_len]);
             if let Some(node) = self.lookup_exact(&prefix) {
                 let suffix = arcs[prefix_len..].to_vec();
                 return Ok(Self::match_for_node(oid, node, suffix));
@@ -151,9 +151,25 @@ impl RegistryInner {
         Ok(self.display_symbolic_from_match(&match_))
     }
 
-    /// Renders a resolved OID match (registry.py:234–236).
+    /// Renders a resolved OID match without cloning `OidMatch` in the common case.
     pub(crate) fn display_symbolic_from_match(&self, match_: &OidMatch) -> String {
-        self.display_match(match_).symbolic()
+        let arcs = match_.oid.arcs();
+        if match_.suffix.is_empty()
+            && match_.object_type.as_deref() == Some("OBJECT IDENTIFIER")
+            && arcs.last() == Some(&0)
+        {
+            let parent_oid = Oid::from_arcs_unchecked(&arcs[..arcs.len() - 1]);
+            if let Some(parent) = self
+                .node_oids
+                .get(&parent_oid)
+                .and_then(|(module, symbol)| self.resolve_node(module, symbol))
+                && parent.object_type == "OBJECT-TYPE"
+                && parent.nodetype.as_deref() == Some("scalar")
+            {
+                return format!("{}::{}.0", parent.module, parent.name);
+            }
+        }
+        match_.symbolic()
     }
 
     /// Resolves value-rendering metadata for the object owning `oid`
@@ -258,43 +274,6 @@ impl RegistryInner {
             class_name: Some(node.class_name.clone()),
             object_type: Some(node.object_type.clone()),
             nodetype: node.nodetype.clone(),
-        }
-    }
-
-    /// Applies the display policy: an exact `OBJECT IDENTIFIER` ending in `.0`
-    /// whose parent is a `scalar` `OBJECT-TYPE` renders as the parent with a
-    /// `.0` suffix (registry.py:280–302).
-    fn display_match(&self, match_: &OidMatch) -> OidMatch {
-        let arcs = match_.oid.arcs();
-        if !match_.suffix.is_empty()
-            || match_.object_type.as_deref() != Some("OBJECT IDENTIFIER")
-            || arcs.is_empty()
-            || arcs.last() != Some(&0)
-        {
-            return match_.clone();
-        }
-
-        let parent_oid = Oid::from_arcs_unchecked(arcs[..arcs.len() - 1].to_vec());
-        let Some(parent) = self
-            .node_oids
-            .get(&parent_oid)
-            .and_then(|(module, symbol)| self.resolve_node(module, symbol))
-        else {
-            return match_.clone();
-        };
-        if parent.object_type != "OBJECT-TYPE" || parent.nodetype.as_deref() != Some("scalar") {
-            return match_.clone();
-        }
-
-        OidMatch {
-            oid: match_.oid.clone(),
-            module: parent.module.clone(),
-            symbol: parent.name.clone(),
-            matched_oid: parent.oid.clone(),
-            suffix: vec![0],
-            class_name: Some(parent.class_name.clone()),
-            object_type: Some(parent.object_type.clone()),
-            nodetype: parent.nodetype.clone(),
         }
     }
 }
