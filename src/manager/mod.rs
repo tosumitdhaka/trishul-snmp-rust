@@ -101,11 +101,19 @@ impl Manager {
         if self.version == SnmpVersion::V1 {
             v1_bulk::v1_get_bulk(self, targets, non_repeaters, max_repetitions).await
         } else {
+            let non_repeaters = i32::try_from(non_repeaters).map_err(|_| {
+                Error::InvalidInput(format!("non_repeaters exceeds i32::MAX: {non_repeaters}"))
+            })?;
+            let max_repetitions = i32::try_from(max_repetitions).map_err(|_| {
+                Error::InvalidInput(format!(
+                    "max_repetitions exceeds i32::MAX: {max_repetitions}"
+                ))
+            })?;
             self.request(
                 PduKind::GetBulkRequest,
                 targets,
-                non_repeaters as i32,
-                max_repetitions as i32,
+                non_repeaters,
+                max_repetitions,
             )
             .await
         }
@@ -155,7 +163,12 @@ impl Manager {
         let varbinds = vec![VarBind::new(oid.clone(), SnmpValue::Null)];
         let _guard = self.session.request_lock.lock().await;
         let (kind, error_index) = match max_repetitions {
-            Some(count) => (PduKind::GetBulkRequest, count as i32),
+            Some(count) => {
+                let count = i32::try_from(count).map_err(|_| {
+                    Error::InvalidInput(format!("max_repetitions exceeds i32::MAX: {count}"))
+                })?;
+                (PduKind::GetBulkRequest, count)
+            }
             None => (PduKind::GetNextRequest, 0),
         };
         // Same recovery-retry semantics as request(): a mid-walk
@@ -289,10 +302,16 @@ pub fn response_from_pdu(
 ) -> Result<Response, Error> {
     let error_status = response_error_status(pdu.error_status)?;
     let varbinds = crate::mib::render::enrich_varbinds(bundle, pdu.varbinds);
+    let error_index = u32::try_from(pdu.error_index).map_err(|_| {
+        Error::Protocol(crate::error::ProtocolError::new(format!(
+            "negative error_index in response: {}",
+            pdu.error_index
+        )))
+    })?;
     Ok(Response {
         request_id: pdu.request_id,
         error_status,
-        error_index: pdu.error_index.max(0) as u32,
+        error_index,
         varbinds,
     })
 }

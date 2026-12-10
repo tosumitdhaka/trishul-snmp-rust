@@ -55,7 +55,7 @@ impl HasLocalEngine for HiddenLocalEngineArgs {
 }
 
 /// A validated v1/v2c or v3 security configuration (common.py:CliSecurity).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum CliSecurity {
     /// v1/v2c community security.
     Community {
@@ -77,7 +77,7 @@ pub enum CliSecurity {
 
 /// A validated listener security configuration
 /// (common.py:ListenerCliSecurity).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum ListenerCliSecurity {
     /// v1/v2c community listener; `None` allows every community.
     Community {
@@ -91,6 +91,49 @@ pub enum ListenerCliSecurity {
         /// The required sender-authoritative local engine.
         local_engine: UsmLocalEngine,
     },
+}
+
+impl std::fmt::Debug for CliSecurity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Community { version, .. } => f
+                .debug_struct("Community")
+                .field("community", &"<redacted>")
+                .field("version", version)
+                .finish(),
+            Self::V3 {
+                user,
+                context_name,
+                local_engine,
+            } => f
+                .debug_struct("V3")
+                .field("user", user)
+                .field("context_name", context_name)
+                .field("local_engine", local_engine)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ListenerCliSecurity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Community { communities } => f
+                .debug_struct("Community")
+                .field(
+                    "communities",
+                    &communities
+                        .as_ref()
+                        .map(|list| vec!["<redacted>"; list.len()]),
+                )
+                .finish(),
+            Self::V3 { user, local_engine } => f
+                .debug_struct("V3")
+                .field("user", user)
+                .field("local_engine", local_engine)
+                .finish(),
+        }
+    }
 }
 
 /// Builds the validated v1/v2c/v3 security configuration from CLI arguments
@@ -331,6 +374,9 @@ pub fn parse_hex_bytes(value: &str) -> Result<Vec<u8>, String> {
     for separator in [' ', '\n', '\t', ':', '-'] {
         normalized = normalized.replace(separator, "");
     }
+    if !normalized.is_ascii() {
+        return Err(format!("Invalid hex payload: {value}"));
+    }
     if !normalized.len().is_multiple_of(2) {
         return Err(format!(
             "Hex payload must contain an even number of digits: {value}"
@@ -515,14 +561,28 @@ fn parse_local_engine(
     if engine_time < 0 {
         return Err("--local-engine-time cannot be negative".to_string());
     }
+    if engine_boots > i64::from(i32::MAX) {
+        return Err(format!(
+            "--local-engine-boots exceeds {}: {engine_boots}",
+            i32::MAX
+        ));
+    }
+    if engine_time > i64::from(i32::MAX) {
+        return Err(format!(
+            "--local-engine-time exceeds {}: {engine_time}",
+            i32::MAX
+        ));
+    }
     let engine_id = parse_hex_bytes(engine_id)?;
     if engine_id.is_empty() {
         return Err("--local-engine-id cannot be empty".to_string());
     }
     Ok(Some(UsmLocalEngine {
         engine_id,
-        engine_boots: engine_boots as u32,
-        engine_time: engine_time as u32,
+        engine_boots: u32::try_from(engine_boots)
+            .map_err(|_| format!("--local-engine-boots out of range: {engine_boots}"))?,
+        engine_time: u32::try_from(engine_time)
+            .map_err(|_| format!("--local-engine-time out of range: {engine_time}"))?,
     }))
 }
 
@@ -1263,5 +1323,32 @@ mod tests {
         };
         let err = parse_cli_security(&security, "", true, true, &local_engine).unwrap_err();
         assert_eq!(err, "--local-engine-time cannot be negative");
+    }
+
+    #[test]
+    fn cli_security_debug_redacts_secrets_and_validates_hex_and_engine_bounds() {
+        let sec = SecurityArgs {
+            snmp_version: "2c".to_string(),
+            community: Some("secret-comm".to_string()),
+            usm: UsmArgs {
+                username: Some("alice".to_string()),
+                auth_key: Some("secret-auth".to_string()),
+                priv_key: Some("secret-priv".to_string()),
+                ..UsmArgs::default()
+            },
+        };
+        let dbg = format!("{sec:?}");
+        assert!(!dbg.contains("secret-comm"));
+        assert!(!dbg.contains("secret-auth"));
+        assert!(!dbg.contains("secret-priv"));
+
+        assert!(parse_hex_bytes("éé").is_err());
+
+        let too_big = LocalEngineArgs {
+            local_engine_id: Some("80001f8804".to_string()),
+            local_engine_boots: Some(i64::from(i32::MAX) + 1),
+            local_engine_time: Some(0),
+        };
+        assert!(parse_local_engine(&too_big, true, true, "listener").is_err());
     }
 }

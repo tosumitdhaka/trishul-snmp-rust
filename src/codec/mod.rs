@@ -40,6 +40,9 @@ pub(crate) fn decode_length(data: &[u8], offset: usize) -> Result<(usize, usize)
     if first < 0x80 {
         return Ok((usize::from(first), offset));
     }
+    if first == 0xFF {
+        return Err(ProtocolError::new("Reserved BER length octet 0xFF"));
+    }
     let count = usize::from(first & 0x7F);
     if count == 0 {
         return Err(ProtocolError::new(
@@ -52,7 +55,10 @@ pub(crate) fn decode_length(data: &[u8], offset: usize) -> Result<(usize, usize)
     }
     let mut value = 0usize;
     for &byte in &data[offset..end] {
-        value = value.saturating_mul(256) | usize::from(byte);
+        value = value
+            .checked_mul(256)
+            .and_then(|v| v.checked_add(usize::from(byte)))
+            .ok_or_else(|| ProtocolError::new("BER length exceeds usize bounds"))?;
     }
     Ok((value, end))
 }

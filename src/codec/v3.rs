@@ -101,6 +101,19 @@ pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
 
     let (msg_id, msg_max_size, msg_flags, msg_security_model) =
         decode_header_data(content, &mut offset)?;
+    if !(0..=i64::from(i32::MAX)).contains(&msg_id) {
+        return Err(ProtocolError::new(format!(
+            "SNMPv3 msgID {msg_id} out of range 0..=2147483647"
+        )));
+    }
+    if !(484..=i64::from(i32::MAX)).contains(&msg_max_size) {
+        return Err(ProtocolError::new(format!(
+            "SNMPv3 msgMaxSize {msg_max_size} out of range 484..=2147483647"
+        )));
+    }
+    if (msg_flags & MSG_FLAG_PRIV != 0) && (msg_flags & MSG_FLAG_AUTH == 0) {
+        return Err(ProtocolError::new("SNMPv3 msgFlags sets PRIV without AUTH"));
+    }
     if msg_security_model != SECURITY_MODEL_USM {
         return Err(ProtocolError::new(format!(
             "Expected USM security model (3), found {msg_security_model}"
@@ -120,6 +133,18 @@ pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
     // (v3message.py:113–120). Since expect_end verified the outer SEQUENCE
     // spans all of data, the outer content starts at len(data) - len(content).
     let (usm_params, auth_offset_in_sp) = decode_usm_params_with_offset(sp_content)?;
+    if !(0..=i64::from(i32::MAX)).contains(&usm_params.engine_boots) {
+        return Err(ProtocolError::new(format!(
+            "USM msgAuthoritativeEngineBoots {} out of range 0..=2147483647",
+            usm_params.engine_boots
+        )));
+    }
+    if !(0..=i64::from(i32::MAX)).contains(&usm_params.engine_time) {
+        return Err(ProtocolError::new(format!(
+            "USM msgAuthoritativeEngineTime {} out of range 0..=2147483647",
+            usm_params.engine_time
+        )));
+    }
     let outer_content_start = data.len() - content.len();
     let sp_content_start = outer_content_start + sp_offset - sp_content.len();
     let auth_params_offset = sp_content_start + auth_offset_in_sp;
@@ -203,6 +228,11 @@ pub fn decode_scoped_pdu(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Pdu), Protoco
 /// from re-encoded lengths, so non-canonical long-form BER length octets do
 /// not shift the result (test_v3_wire.py:302–327).
 pub fn locate_auth_params(data: &[u8]) -> Result<usize, ProtocolError> {
+    locate_auth_params_span(data).map(|(offset, _)| offset)
+}
+
+/// Returns `(offset, len)` of `msgAuthenticationParameters` content within `data`.
+pub(crate) fn locate_auth_params_span(data: &[u8]) -> Result<(usize, usize), ProtocolError> {
     let (tag, outer_content, end) = decode_tlv(data, 0)?;
     if tag != SEQUENCE_TAG {
         return Err(ProtocolError::new(format!(
@@ -289,7 +319,10 @@ pub fn locate_auth_params(data: &[u8]) -> Result<usize, ProtocolError> {
     let outer_content_start = data.len() - outer_content.len();
     let sp_content_start = outer_content_start + offset - sp_content.len();
     let usm_content_start = sp_content_start + (sp_content.len() - usm_content.len());
-    Ok(usm_content_start + auth_end - auth_content.len())
+    Ok((
+        usm_content_start + auth_end - auth_content.len(),
+        auth_content.len(),
+    ))
 }
 
 // ── internal helpers ─────────────────────────────────────────────────────────

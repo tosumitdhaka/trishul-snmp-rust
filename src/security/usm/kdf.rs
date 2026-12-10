@@ -98,15 +98,41 @@ pub fn auth_enabled(protocol: AuthProtocol) -> bool {
 /// RFC 3414 §2.6 step 1: engine-independent user key Ku — hash *password*
 /// repeated into a 1 MiB buffer (usm.py:_password_to_ku).
 pub fn password_to_ku(password: &[u8], protocol: AuthProtocol) -> Zeroizing<Vec<u8>> {
-    let mut buf = vec![0u8; 1_048_576];
-    let plen = password.len();
-    if plen > 0 {
-        for (i, slot) in buf.iter_mut().enumerate() {
-            *slot = password[i % plen];
-        }
+    if protocol == AuthProtocol::None_ {
+        return Zeroizing::new(Vec::new());
     }
-    let digest = hash_digest(&buf, protocol);
-    Zeroizing::new(digest.to_vec())
+    let digest = match protocol {
+        AuthProtocol::None_ => Vec::new(),
+        AuthProtocol::Md5 => stream_ku::<Md5>(password),
+        AuthProtocol::Sha1 => stream_ku::<Sha1>(password),
+        AuthProtocol::Sha224 => stream_ku::<Sha224>(password),
+        AuthProtocol::Sha256 => stream_ku::<Sha256>(password),
+        AuthProtocol::Sha384 => stream_ku::<Sha384>(password),
+        AuthProtocol::Sha512 => stream_ku::<Sha512>(password),
+    };
+    Zeroizing::new(digest)
+}
+
+fn stream_ku<D>(password: &[u8]) -> Vec<u8>
+where
+    D: hmac::digest::Digest,
+{
+    const TOTAL: usize = 1_048_576;
+    let mut hasher = D::new();
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    let plen = password.len();
+    let mut written = 0usize;
+    while written < TOTAL {
+        let take = (TOTAL - written).min(chunk.len());
+        if plen > 0 {
+            for (j, slot) in chunk[..take].iter_mut().enumerate() {
+                *slot = password[(written + j) % plen];
+            }
+        }
+        hasher.update(&chunk[..take]);
+        written += take;
+    }
+    hasher.finalize().to_vec()
 }
 
 /// RFC 3414 §2.6 step 2 / RFC 7860 §2.2: localized key
@@ -130,7 +156,8 @@ pub fn localize_key(
 /// RFC 3414 §2.6 step 2: `Kul = H(Ku || engine_id || Ku)` (plain digest, not
 /// HMAC). Shared by the auth KDF and the 3DES chain's second block.
 pub fn localize_ku(ku: &[u8], engine_id: &[u8], protocol: AuthProtocol) -> Zeroizing<Vec<u8>> {
-    let mut input = ku.to_vec();
+    let mut input = Zeroizing::new(Vec::with_capacity(ku.len() * 2 + engine_id.len()));
+    input.extend_from_slice(ku);
     input.extend_from_slice(engine_id);
     input.extend_from_slice(ku);
     Zeroizing::new(plain_digest(&input, protocol))
@@ -169,19 +196,6 @@ where
     let mut mac = <SimpleHmac<D> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(msg);
     mac.finalize().into_bytes().to_vec()
-}
-
-/// Plain digest of `data` under the protocol's hash (KDF internals).
-fn hash_digest(data: &[u8], protocol: AuthProtocol) -> Vec<u8> {
-    match protocol {
-        AuthProtocol::None_ => Vec::new(),
-        AuthProtocol::Md5 => digest_of::<Md5>(data),
-        AuthProtocol::Sha1 => digest_of::<Sha1>(data),
-        AuthProtocol::Sha224 => digest_of::<Sha224>(data),
-        AuthProtocol::Sha256 => digest_of::<Sha256>(data),
-        AuthProtocol::Sha384 => digest_of::<Sha384>(data),
-        AuthProtocol::Sha512 => digest_of::<Sha512>(data),
-    }
 }
 
 fn digest_of<D>(data: &[u8]) -> Vec<u8>

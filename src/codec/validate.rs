@@ -19,10 +19,15 @@ pub(crate) fn validate_trap_fields(
             "generic-trap {generic_trap} must be between 0 and 6"
         )));
     }
-    if specific_trap < 0 {
+    let generic = u8::try_from(generic_trap)
+        .map_err(|_| ProtocolError::new(format!("generic-trap {generic_trap} out of range")))?;
+    let specific = i32::try_from(specific_trap).map_err(|_| {
+        ProtocolError::new(format!("specific-trap {specific_trap} out of i32 range"))
+    })?;
+    if specific < 0 {
         return Err(ProtocolError::new(format!(
             "specific-trap {specific_trap} cannot be negative"
         )));
     }
-    Ok((generic_trap as u8, specific_trap as i32))
+    Ok((generic, specific))
 }

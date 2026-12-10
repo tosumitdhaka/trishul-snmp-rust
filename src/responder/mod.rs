@@ -26,11 +26,13 @@ use crate::error::Error;
 use crate::mib::MibBundle;
 use crate::notify::listener::{community_allowed, peek_message_version, run_isolated_with_panic};
 use crate::notify::v3_path::{
-    V3DecodedDatagram, V3ResponseContext, decode_v3_auth_priv, encode_discovery_report,
-    encode_v3_response, is_discovery_probe,
+    UsmStatsCounters, V3DecodedDatagram, V3ResponseContext, decode_v3_auth_priv,
+    encode_discovery_report_with_count, encode_not_in_time_windows_report,
+    encode_unknown_engine_id_report, encode_v3_response, is_discovery_probe,
 };
 use crate::security::usm::engine::advance_local_engine;
-use crate::security::usm::{NOT_IN_TIME_WINDOWS_OID, UsmLocalEngine, UsmModel, UsmUser};
+use crate::security::usm::kdf::auth_enabled;
+use crate::security::usm::{UsmLocalEngine, UsmModel, UsmUser};
 use crate::target::Target;
 use crate::time::{Clock, Rng, SystemClock, SystemRng};
 use crate::transport::udp::{ReceivedDatagram, UdpServer};
@@ -127,20 +129,20 @@ struct V3Responder {
     user: UsmUser,
     codec: UsmModel,
     local_engine: UsmLocalEngine,
+    counters: UsmStatsCounters,
     anchor: Duration,
     clock: Arc<dyn Clock>,
 }
 
 impl V3Responder {
-    /// The monotonic-advanced current engine time (listener.py:290–301).
-    fn current_engine_time(&self) -> u32 {
+    /// The monotonic-advanced authoritative engine state (handles boots rollover).
+    fn effective_engine(&self) -> UsmLocalEngine {
         advance_local_engine(
             &self.local_engine,
             Some(self.anchor),
             self.clock.monotonic(),
         )
         .0
-        .engine_time
     }
 }
 
@@ -215,6 +217,7 @@ impl SnmpResponder {
                 user,
                 codec,
                 local_engine,
+                counters: UsmStatsCounters::default(),
                 anchor,
                 clock: Arc::clone(&config.clock),
             }
@@ -417,14 +420,19 @@ impl SnmpResponder {
         };
         let version = message.version;
         let community = message.community.clone();
-        let encoded = match self.encode_response(message.pdu.kind, response_pdu, |pdu| {
-            encode_message(&SnmpMessage {
-                version,
-                community: community.clone(),
-                pdu: pdu.clone(),
-            })
-            .map_err(Error::Protocol)
-        }) {
+        let encoded = match self.encode_response(
+            message.pdu.kind,
+            response_pdu,
+            self.max_response_bytes,
+            |pdu| {
+                encode_message(&SnmpMessage {
+                    version,
+                    community: community.clone(),
+                    pdu: pdu.clone(),
+                })
+                .map_err(Error::Protocol)
+            },
+        ) {
             Ok(bytes) => bytes,
             Err(_) => return DatagramOutcome::Dropped,
         };
@@ -442,12 +450,40 @@ impl SnmpResponder {
             Ok(decoded) => decoded,
             Err(_) => return DatagramOutcome::Dropped,
         };
+        let effective_engine = v3.effective_engine();
+        let engine_time = effective_engine.engine_time;
         if is_discovery_probe(&decoded) {
-            let engine_time = v3.current_engine_time();
-            return match encode_discovery_report(&decoded, &v3.local_engine, Some(engine_time)) {
+            let count = v3.counters.next_unknown_engine_ids();
+            return match encode_discovery_report_with_count(
+                &decoded,
+                &effective_engine,
+                Some(engine_time),
+                count,
+            ) {
                 Ok(report) => DatagramOutcome::Respond(report),
                 Err(_) => DatagramOutcome::Dropped,
             };
+        }
+        if decoded.view.usm_params.engine_id != effective_engine.engine_id {
+            if decoded.view.msg_flags & MSG_FLAG_REPORTABLE != 0 {
+                let count = v3.counters.next_unknown_engine_ids();
+                let (ctx_eid, ctx_name, req_id) = decode_scoped_pdu(&decoded.view.msg_data_bytes)
+                    .map(|(e, c, p)| (e, c, p.request_id))
+                    .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0));
+                return match encode_unknown_engine_id_report(
+                    &decoded.view,
+                    &ctx_eid,
+                    &ctx_name,
+                    req_id,
+                    &effective_engine,
+                    Some(engine_time),
+                    count,
+                ) {
+                    Ok(report) => DatagramOutcome::Respond(report),
+                    Err(_) => DatagramOutcome::Dropped,
+                };
+            }
+            return DatagramOutcome::Dropped;
         }
         let Some(msg_data) = (match decode_v3_auth_priv(&decoded, &v3.user, &v3.codec) {
             Ok(result) => result,
@@ -459,48 +495,41 @@ impl SnmpResponder {
             Ok(fields) => fields,
             Err(_) => return DatagramOutcome::Dropped,
         };
-        let engine_time = v3.current_engine_time();
         // RFC 3414 §3.2 step 8: an authenticated request outside the local
-        // engine's time window (boots mismatch or more than ±150 s of
-        // snmpEngineTime) is answered with a usmStatsNotInTimeWindows REPORT
-        // — never with the data — so the sender's engine-recovery machinery
-        // can rebase and retry. Only reportable messages get the REPORT;
-        // unconfirmed traffic (traps) is dropped silently.
-        if decoded.view.msg_flags & MSG_FLAG_REPORTABLE != 0
-            && !in_time_window(&decoded.view, &v3.local_engine, engine_time)
+        // engine's time window is unconditionally rejected; only reportable
+        // messages receive a usmStatsNotInTimeWindows REPORT (at authNoPriv).
+        if auth_enabled(v3.user.auth_protocol)
+            && !in_time_window(&decoded.view, &effective_engine, engine_time)
         {
-            let report_pdu = Pdu {
-                kind: PduKind::Report,
-                request_id: pdu.request_id,
-                error_status: 0,
-                error_index: 0,
-                varbinds: vec![VarBind::new(
-                    Oid::from_arcs(&NOT_IN_TIME_WINDOWS_OID).expect("fixed OID"),
-                    SnmpValue::Counter32(1),
-                )],
-                v1_trap: None,
-            };
-            return match encode_v3_response(
-                &V3ResponseContext {
-                    view: &decoded.view,
-                    context_engine_id: &context_engine_id,
-                    context_name: &context_name,
-                },
-                &report_pdu,
-                &v3.user,
-                &v3.local_engine,
-                &v3.codec,
-                Some(engine_time),
-            ) {
-                Ok(report) => DatagramOutcome::Respond(report),
-                Err(_) => DatagramOutcome::Dropped,
-            };
+            if decoded.view.msg_flags & MSG_FLAG_REPORTABLE != 0 {
+                let count = v3.counters.next_not_in_time_windows();
+                return match encode_not_in_time_windows_report(
+                    &V3ResponseContext {
+                        view: &decoded.view,
+                        context_engine_id: &context_engine_id,
+                        context_name: &context_name,
+                    },
+                    pdu.request_id,
+                    &v3.user,
+                    &effective_engine,
+                    &v3.codec,
+                    Some(engine_time),
+                    count,
+                ) {
+                    Ok(report) => DatagramOutcome::Respond(report),
+                    Err(_) => DatagramOutcome::Dropped,
+                };
+            }
+            return DatagramOutcome::Dropped;
         }
         let response_pdu = match self.build_response_pdu(&pdu, false) {
             Some(pdu) => pdu,
             None => return DatagramOutcome::Dropped,
         };
-        let encoded = self.encode_response(pdu.kind, response_pdu, |pdu| {
+        let effective_max_bytes = usize::try_from(decoded.view.msg_max_size)
+            .map(|peer_max| self.max_response_bytes.min(peer_max))
+            .unwrap_or(self.max_response_bytes);
+        let encoded = self.encode_response(pdu.kind, response_pdu, effective_max_bytes, |pdu| {
             encode_v3_response(
                 &V3ResponseContext {
                     view: &decoded.view,
@@ -509,7 +538,7 @@ impl SnmpResponder {
                 },
                 pdu,
                 &v3.user,
-                &v3.local_engine,
+                &effective_engine,
                 &v3.codec,
                 Some(engine_time),
             )
@@ -536,10 +565,7 @@ impl SnmpResponder {
                         .varbinds
                         .iter()
                         .map(|varbind| {
-                            let value = self
-                                .source
-                                .lookup_exact(&varbind.oid)
-                                .unwrap_or(SnmpValue::NoSuchObject);
+                            let value = self.lookup_get_value(&varbind.oid);
                             VarBind::new(varbind.oid.clone(), value)
                         })
                         .collect();
@@ -602,6 +628,27 @@ impl SnmpResponder {
         })
     }
 
+    /// RFC 3416 §4.2.1 exact lookup distinguishing `noSuchInstance` vs `noSuchObject`.
+    fn lookup_get_value(&self, oid: &Oid) -> SnmpValue {
+        if let Some(value) = self.source.lookup_exact(oid) {
+            return value;
+        }
+        if let Some((next_oid, _)) = self.source.lookup_next(oid)
+            && next_oid.starts_with(oid)
+        {
+            return SnmpValue::NoSuchInstance;
+        }
+        if oid.arcs().len() > 2 {
+            let parent = Oid::from_arcs_unchecked(oid.arcs()[..oid.arcs().len() - 1].to_vec());
+            if let Some((next_oid, _)) = self.source.lookup_next(&parent)
+                && next_oid.starts_with(&parent)
+            {
+                return SnmpValue::NoSuchInstance;
+            }
+        }
+        SnmpValue::NoSuchObject
+    }
+
     /// One GETNEXT answer (server.py:260–265): the successor pair, or
     /// `endOfMibView` at the requested OID.
     fn lookup_next_varbind(&self, oid: &Oid) -> VarBind {
@@ -639,7 +686,12 @@ impl SnmpResponder {
             }
             for index in 0..current_oids.len() {
                 if exhausted[index] {
-                    // Frozen column: endOfMibView was already emitted once.
+                    // RFC 3416 §4.2.3: emit positional endOfMibView for the
+                    // exhausted column while other columns remain active.
+                    response_varbinds.push(VarBind::new(
+                        current_oids[index].clone(),
+                        SnmpValue::EndOfMibView,
+                    ));
                     continue;
                 }
                 let next_varbind = self.lookup_next_varbind(&current_oids[index]);
@@ -662,11 +714,29 @@ impl SnmpResponder {
         &self,
         request_kind: PduKind,
         response: Pdu,
+        max_bytes: usize,
         encode: impl Fn(&Pdu) -> Result<Vec<u8>, Error>,
     ) -> Result<Vec<u8>, Error> {
         let encoded = encode(&response)?;
-        if request_kind != PduKind::GetBulkRequest || encoded.len() <= self.max_response_bytes {
+        if encoded.len() <= max_bytes {
             return Ok(encoded);
+        }
+        if request_kind != PduKind::GetBulkRequest {
+            let too_big = Pdu {
+                kind: PduKind::Response,
+                request_id: response.request_id,
+                error_status: ErrorStatus::TooBig.as_raw(),
+                error_index: 0,
+                varbinds: Vec::new(),
+                v1_trap: None,
+            };
+            let too_big_encoded = encode(&too_big)?;
+            if too_big_encoded.len() <= max_bytes {
+                return Ok(too_big_encoded);
+            }
+            return Err(Error::Protocol(crate::error::ProtocolError::new(
+                "tooBig response exceeds max_response_bytes",
+            )));
         }
         let mut pdu = response;
         loop {
@@ -677,7 +747,7 @@ impl SnmpResponder {
             let keep = pdu.varbinds.len() / 2;
             pdu.varbinds.truncate(keep);
             let encoded = encode(&pdu)?;
-            if encoded.len() <= self.max_response_bytes {
+            if encoded.len() <= max_bytes {
                 return Ok(encoded);
             }
         }
@@ -695,8 +765,15 @@ impl Drop for SnmpResponder {
 /// engine's RFC 3414 §3.2 step-8 time window: same boots, and the
 /// msgAuthoritativeEngineTime within ±150 s of the local snmpEngineTime.
 fn in_time_window(view: &V3Message, local_engine: &UsmLocalEngine, local_time: u32) -> bool {
-    let boots = view.usm_params.engine_boots.max(0) as u32;
-    let time = view.usm_params.engine_time.max(0) as u32;
+    let Ok(boots) = u32::try_from(view.usm_params.engine_boots) else {
+        return false;
+    };
+    let Ok(time) = u32::try_from(view.usm_params.engine_time) else {
+        return false;
+    };
+    if local_engine.engine_boots >= 2_147_483_647 || boots >= 2_147_483_647 {
+        return false;
+    }
     boots == local_engine.engine_boots && time.abs_diff(local_time) <= TIME_WINDOW_SECONDS
 }
 
@@ -850,7 +927,7 @@ mod tests {
             }),
         };
         let err = responder
-            .encode_response(PduKind::GetRequest, unencodable, |pdu| {
+            .encode_response(PduKind::GetRequest, unencodable, 65535, |pdu| {
                 encode_message(&SnmpMessage {
                     version: SnmpVersion::V2c,
                     community: b"public".to_vec(),

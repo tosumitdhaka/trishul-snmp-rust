@@ -65,6 +65,11 @@ impl Oid {
             if part.starts_with('-') {
                 return Err(InvalidOid::new(format!("OID contains a negative arc: {s}")));
             }
+            if part.starts_with('+') {
+                return Err(InvalidOid::new(format!(
+                    "OID contains a non-numeric arc: {s}"
+                )));
+            }
             let arc: u128 = part
                 .parse()
                 .map_err(|_| InvalidOid::new(format!("OID contains a non-numeric arc: {s}")))?;
@@ -200,6 +205,14 @@ pub(crate) fn encode_base128(mut value: u64) -> Vec<u8> {
 /// Base-128 (sub-identifier) decoding, matching asn1.py `_decode_base128`.
 /// Returns the value and the offset just past the value.
 pub(crate) fn decode_base128(content: &[u8], offset: usize) -> Result<(u64, usize), ProtocolError> {
+    if offset >= content.len() {
+        return Err(ProtocolError::new("Truncated base-128 value"));
+    }
+    if content[offset] == 0x80 {
+        return Err(ProtocolError::new(
+            "Non-minimal base-128 OID subidentifier (leading 0x80)",
+        ));
+    }
     let mut value = 0u64;
     let mut offset = offset;
     loop {
@@ -208,7 +221,10 @@ pub(crate) fn decode_base128(content: &[u8], offset: usize) -> Result<(u64, usiz
         }
         let byte = content[offset];
         offset += 1;
-        value = value.saturating_mul(128) | u64::from(byte & 0x7F);
+        value = value
+            .checked_mul(128)
+            .and_then(|v| v.checked_add(u64::from(byte & 0x7F)))
+            .ok_or_else(|| ProtocolError::new("OID subidentifier overflows u64"))?;
         if byte & 0x80 == 0 {
             return Ok((value, offset));
         }

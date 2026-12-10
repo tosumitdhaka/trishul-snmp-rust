@@ -62,7 +62,7 @@ pub enum Command {
 ///
 /// The manual `Default` mirrors the clap `default_value`s so unit tests
 /// construct the same shape clap produces.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 pub struct SecurityArgs {
     /// SNMP version for live operations (default: 2c)
     #[arg(
@@ -88,11 +88,21 @@ impl Default for SecurityArgs {
     }
 }
 
+impl std::fmt::Debug for SecurityArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityArgs")
+            .field("snmp_version", &self.snmp_version)
+            .field("community", &self.community.as_ref().map(|_| "<redacted>"))
+            .field("usm", &self.usm)
+            .finish()
+    }
+}
+
 /// The v3 USM options (common.py `_add_v3_usm_options`).
 ///
 /// The manual `Default` mirrors the clap `default_value`s so unit tests
 /// construct the same shape clap produces.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 pub struct UsmArgs {
     /// SNMPv3 username
     #[arg(long)]
@@ -137,6 +147,20 @@ impl Default for UsmArgs {
             priv_key: None,
             priv_key_env: None,
         }
+    }
+}
+
+impl std::fmt::Debug for UsmArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsmArgs")
+            .field("username", &self.username)
+            .field("auth_protocol", &self.auth_protocol)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
+            .field("auth_key_env", &self.auth_key_env)
+            .field("priv_protocol", &self.priv_protocol)
+            .field("priv_key", &self.priv_key.as_ref().map(|_| "<redacted>"))
+            .field("priv_key_env", &self.priv_key_env)
+            .finish()
     }
 }
 

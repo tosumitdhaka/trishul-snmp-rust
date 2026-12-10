@@ -788,7 +788,7 @@ async fn v3_listener_skips_wrong_user_and_bad_auth() {
             engine_boots: p.engine_boots,
             engine_time: p.engine_time,
             username: p.username.clone(),
-            auth_params: vec![0u8; 16],
+            auth_params: vec![0u8; p.auth_params.len()],
             priv_params: p.priv_params.clone(),
         };
         trishul_snmp::codec::v3::encode_v3_message(
@@ -1032,21 +1032,25 @@ async fn v3_listener_accepts_higher_boots_reboot() {
 
 #[tokio::test]
 async fn v3_listener_does_not_ack_replayed_inform() {
+    // RFC 3414 §3.2.7a: InformRequest timeliness is validated against the
+    // listener's local (engine_boots, engine_time) ±150 s window. Out-of-window
+    // informs are rejected with an authNoPriv usmStatsNotInTimeWindows REPORT
+    // rather than an inform ack.
     let user = make_v3_user("authPriv", "listener");
     let receiver_engine = make_local_engine(0x81, 13, 456);
-    let replayed = make_raw_notification(
+    let out_of_window = make_raw_notification(
         &user,
         PduKind::InformRequest,
         51,
         None,
-        Some(receiver_engine.clone()),
+        Some(make_local_engine(0x81, 13, 100)),
     );
     let fresh = make_raw_notification(
         &user,
         PduKind::InformRequest,
         52,
         None,
-        Some(make_local_engine(0x81, 13, 457)),
+        Some(receiver_engine.clone()),
     );
 
     let listener =
@@ -1054,20 +1058,26 @@ async fn v3_listener_does_not_ack_replayed_inform() {
             .await
             .unwrap();
     let addr = listener.local_addr();
-    let socket = send_datagrams(addr, &[replayed.clone(), replayed, fresh]).await;
+    let socket = send_datagrams(addr, &[out_of_window, fresh]).await;
 
     let first = recv_v3_event(&listener).await;
-    let second = recv_v3_event(&listener).await;
-    assert_eq!(first.request_id, 51);
-    assert_eq!(second.request_id, 52);
-    // Exactly one ack per accepted inform; the replayed one gets none.
-    let _ack1 = recv_datagram(&socket).await;
-    let _ack2 = recv_datagram(&socket).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut [0u8; 16]))
-            .await
-            .is_err(),
-        "no third ack"
+    assert_eq!(first.request_id, 52);
+    // First reply is a REPORT (usmStatsNotInTimeWindows) at authNoPriv, second is the Inform RESPONSE.
+    let report = recv_datagram(&socket).await;
+    let report_view = trishul_snmp::codec::v3::decode_v3_message(&report).unwrap();
+    assert_eq!(
+        report_view.msg_flags & trishul_snmp::codec::v3::MSG_FLAG_PRIV,
+        0
+    );
+    let (_, _, report_pdu) =
+        trishul_snmp::codec::v3::decode_scoped_pdu(&report_view.msg_data_bytes).unwrap();
+    assert_eq!(report_pdu.kind, PduKind::Report);
+    assert_eq!(report_pdu.request_id, 51);
+    let ack = recv_datagram(&socket).await;
+    let ack_view = trishul_snmp::codec::v3::decode_v3_message(&ack).unwrap();
+    assert_ne!(
+        ack_view.msg_flags & trishul_snmp::codec::v3::MSG_FLAG_PRIV,
+        0
     );
     drop(listener);
 }
@@ -1175,7 +1185,7 @@ async fn v3_listener_drops_matching_user_non_notification() {
     let listener = V3NotificationListener::bind(
         config(FrozenClock::new(1000)),
         user,
-        make_local_engine(0x48, 7, 111),
+        make_local_engine(0x47, 7, 111),
     )
     .await
     .unwrap();
@@ -1251,13 +1261,13 @@ async fn v3_listener_inform_response_engine_time_advances() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
     let mut ack_times = Vec::new();
-    for request_id in 1..=3u32 {
+    for (request_id, engine_time) in [(1u32, 100u32), (2, 249), (3, 251)] {
         let inform = make_raw_notification(
             &user,
             PduKind::InformRequest,
             request_id,
             None,
-            Some(make_local_engine(0x70 + request_id as u8, 7, 111)),
+            Some(make_local_engine(0x61, 7, engine_time)),
         );
         socket.send_to(&inform, addr).await.unwrap();
         let ack = recv_datagram(&socket).await;

@@ -266,6 +266,14 @@ pub(crate) fn decode_signed_content(content: &[u8]) -> Result<i64, ProtocolError
     if content.len() > 8 {
         return Err(ProtocolError::new("INTEGER content exceeds i64 bounds"));
     }
+    if content.len() > 1
+        && ((content[0] == 0x00 && content[1] & 0x80 == 0)
+            || (content[0] == 0xFF && content[1] & 0x80 == 0x80))
+    {
+        return Err(ProtocolError::new(
+            "INTEGER content is not minimally encoded",
+        ));
+    }
     let mut buf = [if content[0] & 0x80 != 0 { 0xFF } else { 0x00 }; 8];
     buf[8 - content.len()..].copy_from_slice(content);
     Ok(i64::from_be_bytes(buf))
@@ -293,6 +301,11 @@ pub(crate) fn decode_unsigned(content: &[u8], max: u64, field: &str) -> Result<u
         return Err(ProtocolError::new(
             "Unsigned integer content cannot be empty",
         ));
+    }
+    if content.len() > 9 {
+        return Err(ProtocolError::new(format!(
+            "{field} value exceeds maximum {max}"
+        )));
     }
     let mut value = 0u128;
     for &byte in content {
@@ -420,7 +433,7 @@ mod tests {
     #[test]
     fn decode_unsigned_integer_rejects_value_beyond_uint64() {
         // 2**64 needs nine content octets.
-        let content = (1u128 << 64).to_be_bytes();
+        let content = [0x01, 0, 0, 0, 0, 0, 0, 0, 0];
         let err = decode_unsigned(&content, u64::MAX, "Counter64").unwrap_err();
         assert_eq!(
             err.message,

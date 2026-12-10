@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use subtle::ConstantTimeEq;
+
 use crate::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
 use crate::codec::pdu::Pdu;
 use crate::error::{Error, ProtocolError, UnwrapOutcome};
@@ -41,6 +43,18 @@ pub struct CommunityConfig {
     pub rng: Arc<dyn Rng>,
 }
 
+impl std::fmt::Debug for CommunityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommunityConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("community", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .field("retries", &self.retries)
+            .finish()
+    }
+}
+
 impl Default for CommunityConfig {
     fn default() -> Self {
         Self {
@@ -60,10 +74,19 @@ impl Default for CommunityConfig {
 /// The community string is bytewise (locked decision: no latin-1 fallback).
 /// Version and community mismatches yield [`UnwrapOutcome::NotForUs`] so the
 /// dispatcher skips foreign datagrams instead of failing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommunityModel {
     community: Vec<u8>,
     version: SnmpVersion,
+}
+
+impl std::fmt::Debug for CommunityModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommunityModel")
+            .field("community", &"<redacted>")
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 impl CommunityModel {
@@ -112,7 +135,7 @@ impl CommunityModel {
         if message.version != self.version {
             return UnwrapOutcome::NotForUs;
         }
-        if message.community != self.community {
+        if message.community.ct_eq(&self.community).unwrap_u8() != 1 {
             return UnwrapOutcome::NotForUs;
         }
         UnwrapOutcome::Ok(message.pdu)
@@ -203,5 +226,27 @@ mod tests {
             err.message.contains("cannot be constructed for SNMPv3"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn debug_redacts_community_secret() {
+        let config = CommunityConfig {
+            host: "127.0.0.1".to_string(),
+            port: 161,
+            community: "super-secret-community".to_string(),
+            bundle: None,
+            timeout: Duration::from_secs(1),
+            retries: 1,
+            rng: Arc::new(crate::time::SystemRng),
+        };
+        let dbg_cfg = format!("{config:?}");
+        assert!(!dbg_cfg.contains("super-secret-community"));
+        assert!(dbg_cfg.contains("<redacted>"));
+
+        let model =
+            CommunityModel::new(b"super-secret-community".to_vec(), SnmpVersion::V2c).unwrap();
+        let dbg_model = format!("{model:?}");
+        assert!(!dbg_model.contains("super-secret-community"));
+        assert!(dbg_model.contains("<redacted>"));
     }
 }

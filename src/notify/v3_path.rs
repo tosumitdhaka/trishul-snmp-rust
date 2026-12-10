@@ -5,6 +5,8 @@
 //! decrypt, security-level and reportable-flag validation), discovery-probe
 //! detection, the discovery REPORT encoder, and the inform RESPONSE encoder.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::codec::pdu::{Pdu, PduKind, decode_pdu};
 use crate::codec::v3::{
     MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, V3Message,
@@ -24,8 +26,32 @@ const MAX_MSG_SIZE: i64 = 65507;
 const SEQUENCE_TAG: u8 = 0x30;
 const OCTET_STRING_TAG: u8 = 0x04;
 const GET_REQUEST_TAG: u8 = 0xA0;
-/// usmStatsUnknownUserNames.0 — the discovery probe target.
-const DISCOVERY_PROBE_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0];
+/// usmStatsUnknownUserNames.0 (RFC 3414 §5.2.3).
+#[allow(dead_code)]
+pub(crate) const UNKNOWN_USER_NAMES_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 15, 1, 1, 3, 0];
+/// usmStatsUnknownEngineIDs.0 (RFC 3414 §5.2.3) — the discovery probe target.
+pub(crate) const UNKNOWN_ENGINE_IDS_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0];
+
+/// Per-engine USM statistics counters (RFC 3414 §5.2.3).
+#[derive(Debug, Default)]
+pub(crate) struct UsmStatsCounters {
+    pub unknown_engine_ids: AtomicU32,
+    pub not_in_time_windows: AtomicU32,
+}
+
+impl UsmStatsCounters {
+    pub(crate) fn next_unknown_engine_ids(&self) -> u32 {
+        self.unknown_engine_ids
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    pub(crate) fn next_not_in_time_windows(&self) -> u32 {
+        self.not_in_time_windows
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+}
 const NOTIFICATION_PDU_TAGS: [u8; 2] = [0xA6, 0xA7]; // INFORM, SNMPV2-TRAP
 
 /// `(context_engine_id, context_name, pdu_tag, pdu_content)` from the
@@ -205,20 +231,52 @@ pub fn encode_discovery_report(
     local_engine: &UsmLocalEngine,
     engine_time: Option<u32>,
 ) -> Result<Vec<u8>, ProtocolError> {
+    encode_discovery_report_with_count(decoded, local_engine, engine_time, 1)
+}
+
+/// Encodes a discovery REPORT with an explicit `usmStatsUnknownEngineIDs` count.
+pub(crate) fn encode_discovery_report_with_count(
+    decoded: &V3DecodedDatagram,
+    local_engine: &UsmLocalEngine,
+    engine_time: Option<u32>,
+    unknown_engine_ids_count: u32,
+) -> Result<Vec<u8>, ProtocolError> {
     let (view, context_engine_id, context_name, probe) = decode_discovery_probe(decoded)?;
+    encode_unknown_engine_id_report(
+        &view,
+        &context_engine_id,
+        &context_name,
+        probe.request_id,
+        local_engine,
+        engine_time,
+        unknown_engine_ids_count,
+    )
+}
+
+/// Encodes a `usmStatsUnknownEngineIDs` REPORT for a non-discovery message
+/// targeting a foreign engineID (noAuthNoPriv per RFC 3414 §3.2.3b).
+pub(crate) fn encode_unknown_engine_id_report(
+    view: &V3Message,
+    context_engine_id: &[u8],
+    context_name: &[u8],
+    request_id: u32,
+    local_engine: &UsmLocalEngine,
+    engine_time: Option<u32>,
+    count: u32,
+) -> Result<Vec<u8>, ProtocolError> {
     let effective_engine_time = engine_time.unwrap_or(local_engine.engine_time);
     let report_pdu = Pdu {
         kind: PduKind::Report,
-        request_id: probe.request_id,
+        request_id,
         error_status: 0,
         error_index: 0,
         varbinds: vec![VarBind::new(
-            Oid::from_arcs(&DISCOVERY_PROBE_OID).expect("fixed OID"),
-            SnmpValue::Counter32(1),
+            Oid::from_arcs(&UNKNOWN_ENGINE_IDS_OID).expect("fixed OID"),
+            SnmpValue::Counter32(count),
         )],
         v1_trap: None,
     };
-    let scoped = encode_scoped_pdu(&context_engine_id, &context_name, &report_pdu)?;
+    let scoped = encode_scoped_pdu(context_engine_id, context_name, &report_pdu)?;
     let usm = UsmSecurityParameters {
         engine_id: local_engine.engine_id.clone(),
         engine_boots: i64::from(local_engine.engine_boots),
@@ -228,6 +286,62 @@ pub fn encode_discovery_report(
         priv_params: Vec::new(),
     };
     encode_v3_message(view.msg_id, MAX_MSG_SIZE, 0, &usm, &scoped)
+}
+
+/// Encodes a `usmStatsNotInTimeWindows` REPORT at `authNoPriv` (clearing
+/// `MSG_FLAG_PRIV` per RFC 3414 §3.2.7a/8b).
+pub(crate) fn encode_not_in_time_windows_report(
+    context: &V3ResponseContext<'_>,
+    request_id: u32,
+    user: &UsmUser,
+    local_engine: &UsmLocalEngine,
+    codec: &UsmModel,
+    engine_time: Option<u32>,
+    count: u32,
+) -> Result<Vec<u8>, Error> {
+    let report_pdu = Pdu {
+        kind: PduKind::Report,
+        request_id,
+        error_status: 0,
+        error_index: 0,
+        varbinds: vec![VarBind::new(
+            Oid::from_arcs(&crate::security::usm::NOT_IN_TIME_WINDOWS_OID).expect("fixed OID"),
+            SnmpValue::Counter32(count),
+        )],
+        v1_trap: None,
+    };
+    let msg_data = encode_scoped_pdu(context.context_engine_id, context.context_name, &report_pdu)?;
+    let effective_engine_time = engine_time.unwrap_or(local_engine.engine_time);
+    let auth_flag = if auth_enabled(user.auth_protocol) {
+        MSG_FLAG_AUTH
+    } else {
+        0
+    };
+    let auth_params = if auth_flag != 0 {
+        vec![0u8; auth_tag_length(user.auth_protocol)]
+    } else {
+        Vec::new()
+    };
+    let usm = UsmSecurityParameters {
+        engine_id: local_engine.engine_id.clone(),
+        engine_boots: i64::from(local_engine.engine_boots),
+        engine_time: i64::from(effective_engine_time),
+        username: user.username.as_bytes().to_vec(),
+        auth_params,
+        priv_params: Vec::new(),
+    };
+    let raw = encode_v3_message(
+        context.view.msg_id,
+        MAX_MSG_SIZE,
+        auth_flag,
+        &usm,
+        &msg_data,
+    )?;
+    if auth_flag != 0 {
+        codec.stamp_auth(&raw, &local_engine.engine_id)
+    } else {
+        Ok(raw)
+    }
 }
 
 /// Encodes a USM RESPONSE that acknowledges an INFORM request
@@ -425,11 +539,14 @@ fn has_probe_payload(
     if !context_engine_id.is_empty() || !context_name.is_empty() || pdu_tag != GET_REQUEST_TAG {
         return false;
     }
+    if probe.varbinds.is_empty() {
+        return true;
+    }
     if probe.varbinds.len() != 1 {
         return false;
     }
     let varbind = &probe.varbinds[0];
-    varbind.oid.arcs() == DISCOVERY_PROBE_OID && varbind.value == SnmpValue::Null
+    varbind.oid.arcs() == UNKNOWN_ENGINE_IDS_OID && varbind.value == SnmpValue::Null
 }
 
 fn decode_discovery_probe(
@@ -561,7 +678,7 @@ mod tests {
     #[test]
     fn probe_oid_constant_is_valid() {
         assert_eq!(
-            oid(&DISCOVERY_PROBE_OID).display(),
+            oid(&UNKNOWN_ENGINE_IDS_OID).display(),
             "1.3.6.1.6.3.15.1.1.4.0"
         );
     }
@@ -662,7 +779,7 @@ mod tests {
                 request_id: 1,
                 error_status: 0,
                 error_index: 0,
-                varbinds: vec![VarBind::new(oid(&DISCOVERY_PROBE_OID), SnmpValue::Null)],
+                varbinds: vec![VarBind::new(oid(&UNKNOWN_ENGINE_IDS_OID), SnmpValue::Null)],
                 v1_trap: None,
             },
         )
@@ -696,7 +813,7 @@ mod tests {
                 error_status: 0,
                 error_index: 0,
                 varbinds: vec![
-                    VarBind::new(oid(&DISCOVERY_PROBE_OID), SnmpValue::Null),
+                    VarBind::new(oid(&UNKNOWN_ENGINE_IDS_OID), SnmpValue::Null),
                     VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]), SnmpValue::Null),
                 ],
                 v1_trap: None,

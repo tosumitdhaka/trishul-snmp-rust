@@ -2,8 +2,8 @@
 
 use subtle::ConstantTimeEq;
 
-use crate::codec::v3::locate_auth_params;
-use crate::error::Error;
+use crate::codec::v3::locate_auth_params_span;
+use crate::error::{Error, ProtocolError};
 use crate::security::usm::kdf::{AuthProtocol, auth_enabled, auth_tag_length, hmac_digest};
 
 /// Zero-fill semantics are byte-exact (usm.py:640–644): verification zeroes
@@ -26,12 +26,25 @@ pub fn compute_auth_tag(raw: &[u8], key: &[u8], protocol: AuthProtocol) -> Vec<u
 /// Send side: the placeholder is exactly `tag_len` zero bytes before splicing
 /// the computed HMAC (usm.py:622–629). Locates the offset itself.
 pub fn stamp_auth(raw: &[u8], key: &[u8], protocol: AuthProtocol) -> Result<Vec<u8>, Error> {
-    let offset = locate_auth_params(raw)?;
-    let tag = compute_auth_tag(raw, key, protocol);
+    if !auth_enabled(protocol) {
+        return Ok(raw.to_vec());
+    }
+    let (offset, auth_len) = locate_auth_params_span(raw)?;
     let tag_len = auth_tag_length(protocol);
+    if auth_len != tag_len {
+        return Err(Error::Protocol(ProtocolError::new(format!(
+            "auth_params length {auth_len} does not match expected tag length {tag_len}"
+        ))));
+    }
+    let end = offset
+        .checked_add(tag_len)
+        .filter(|&end| end <= raw.len())
+        .ok_or_else(|| Error::Protocol(ProtocolError::new("auth_params offset out of bounds")))?;
+    let zeroed = zero_fill(raw, offset, tag_len);
+    let tag = compute_auth_tag(&zeroed, key, protocol);
     let mut out = raw[..offset].to_vec();
     out.extend_from_slice(&tag);
-    out.extend_from_slice(&raw[offset + tag_len..]);
+    out.extend_from_slice(&raw[end..]);
     Ok(out)
 }
 
@@ -48,20 +61,23 @@ pub fn verify_auth(
         return Ok(());
     }
     let tag_len = auth_tag_length(protocol);
+    if received_tag.len() != tag_len {
+        return Err(Error::Authentication);
+    }
     let zeroed = zero_fill(raw, offset, tag_len);
     let expected = compute_auth_tag(&zeroed, key, protocol);
-    let received = &received_tag[..received_tag.len().min(tag_len)];
-    let matches = expected.len() == received.len() && expected.ct_eq(received).unwrap_u8() == 1;
+    let matches =
+        expected.len() == received_tag.len() && expected.ct_eq(received_tag).unwrap_u8() == 1;
     if !matches {
         return Err(Error::Authentication);
     }
     Ok(())
 }
 
-/// Zeroes exactly `tag_len` bytes at `offset` (not the received field length).
+/// Zeroes exactly `tag_len` bytes at `offset`.
 fn zero_fill(raw: &[u8], offset: usize, tag_len: usize) -> Vec<u8> {
     let mut out = raw.to_vec();
-    let end = (offset + tag_len).min(out.len());
+    let end = offset.saturating_add(tag_len).min(out.len());
     if offset < out.len() {
         for slot in &mut out[offset..end] {
             *slot = 0;
@@ -73,6 +89,7 @@ fn zero_fill(raw: &[u8], offset: usize, tag_len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::v3::locate_auth_params;
     use crate::security::usm::kdf::localize_key;
     use crate::types::oid::Oid;
     use crate::types::value::SnmpValue;
@@ -165,13 +182,11 @@ mod tests {
     }
 
     #[test]
-    fn verify_ignores_extra_bytes_of_overlong_field_but_keeps_them_in_mac() {
-        // An over-long auth field: extra bytes stay raw in the MAC input, the
-        // comparison uses only the first tag_len bytes (usm.py:640–644).
+    fn verify_rejects_overlong_and_underlong_auth_params() {
         let protocol = AuthProtocol::Sha256;
         let key = localize_key(b"maplesyrup", &engine_id(), protocol).unwrap();
         let tag_len = auth_tag_length(protocol);
-        let base_usm = crate::codec::v3::UsmSecurityParameters {
+        let overlong_usm = crate::codec::v3::UsmSecurityParameters {
             engine_id: engine_id(),
             engine_boots: 2,
             engine_time: 500,
@@ -180,58 +195,39 @@ mod tests {
             priv_params: Vec::new(),
         };
         let scoped =
-            crate::codec::v3::encode_scoped_pdu(&base_usm.engine_id, b"", &get_pdu()).unwrap();
-        // Messages whose auth field is tag_len+1 bytes with a varying extra byte.
-        let message = |extra: u8| {
-            let mut auth_params = vec![0u8; tag_len + 1];
-            auth_params[tag_len] = extra;
-            crate::codec::v3::encode_v3_message(
-                1,
-                65507,
-                crate::codec::v3::MSG_FLAG_AUTH | crate::codec::v3::MSG_FLAG_REPORTABLE,
-                &crate::codec::v3::UsmSecurityParameters {
-                    auth_params,
-                    ..base_usm.clone()
-                },
-                &scoped,
-            )
-            .unwrap()
-        };
-        let msg_extra_zero = message(0x00);
-        let msg_extra_one = message(0x01);
-        let offset = locate_auth_params(&msg_extra_zero).unwrap();
-        assert_eq!(locate_auth_params(&msg_extra_one).unwrap(), offset);
-        // Tag computed over the zeroed field — the extra byte is part of the
-        // MAC input.
-        let tag = compute_auth_tag(&msg_extra_zero, &key, protocol);
-        assert_eq!(tag.len(), tag_len);
-        // A legitimate over-long datagram (tag || extra) verifies: only the
-        // first tag_len bytes are compared.
-        let mut signed = msg_extra_zero.clone();
+            crate::codec::v3::encode_scoped_pdu(&overlong_usm.engine_id, b"", &get_pdu()).unwrap();
+        let raw_overlong = crate::codec::v3::encode_v3_message(
+            1,
+            65507,
+            crate::codec::v3::MSG_FLAG_AUTH | crate::codec::v3::MSG_FLAG_REPORTABLE,
+            &overlong_usm,
+            &scoped,
+        )
+        .unwrap();
+        let offset = locate_auth_params(&raw_overlong).unwrap();
+        let tag = compute_auth_tag(&raw_overlong, &key, protocol);
+        let mut signed = raw_overlong.clone();
         signed[offset..offset + tag_len].copy_from_slice(&tag);
-        assert!(
+        assert!(matches!(
             verify_auth(
                 &signed,
                 offset,
                 &signed[offset..offset + tag_len + 1],
                 &key,
                 protocol
-            )
-            .is_ok()
-        );
-        // The extra byte is in the MAC input: msg_extra_one with the same tag
-        // fails even though its first tag_len field bytes match exactly.
-        let mut forged = msg_extra_one.clone();
-        forged[offset..offset + tag_len].copy_from_slice(&tag);
-        assert!(
+            ),
+            Err(Error::Authentication)
+        ));
+        assert!(matches!(
             verify_auth(
-                &forged,
+                &signed,
                 offset,
-                &forged[offset..offset + tag_len + 1],
+                &signed[offset..offset + tag_len - 1],
                 &key,
                 protocol
-            )
-            .is_err()
-        );
+            ),
+            Err(Error::Authentication)
+        ));
+        assert!(stamp_auth(&raw_overlong, &key, protocol).is_err());
     }
 }

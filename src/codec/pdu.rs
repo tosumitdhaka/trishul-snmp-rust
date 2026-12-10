@@ -423,30 +423,43 @@ impl Encode for RawVarbindList {
 
 impl RawPdu {
     pub(crate) fn into_pdu(self) -> Result<Pdu, ProtocolError> {
-        Ok(match self {
+        match self {
             RawPdu::Get(body) => body.into_pdu(PduKind::GetRequest),
             RawPdu::GetNext(body) => body.into_pdu(PduKind::GetNextRequest),
             RawPdu::Response(body) => body.into_pdu(PduKind::Response),
             RawPdu::Set(body) => body.into_pdu(PduKind::SetRequest),
-            RawPdu::Trap(body) => body.into_pdu()?,
+            RawPdu::Trap(body) => body.into_pdu(),
             RawPdu::GetBulk(body) => body.into_pdu(PduKind::GetBulkRequest),
             RawPdu::Inform(body) => body.into_pdu(PduKind::InformRequest),
             RawPdu::SnmpV2Trap(body) => body.into_pdu(PduKind::SnmpV2Trap),
             RawPdu::Report(body) => body.into_pdu(PduKind::Report),
-        })
+        }
     }
 }
 
 impl RawBody {
-    fn into_pdu(self, kind: PduKind) -> Pdu {
-        Pdu {
+    fn into_pdu(self, kind: PduKind) -> Result<Pdu, ProtocolError> {
+        let request_id_i32 = i32::try_from(self.request_id).map_err(|_| {
+            ProtocolError::new(format!("request-id {} out of i32 range", self.request_id))
+        })?;
+        let request_id = u32::try_from(request_id_i32).unwrap_or(request_id_i32 as u32);
+        let error_status = i32::try_from(self.error_status).map_err(|_| {
+            ProtocolError::new(format!(
+                "error-status {} out of i32 range",
+                self.error_status
+            ))
+        })?;
+        let error_index = i32::try_from(self.error_index).map_err(|_| {
+            ProtocolError::new(format!("error-index {} out of i32 range", self.error_index))
+        })?;
+        Ok(Pdu {
             kind,
-            request_id: self.request_id as u32,
-            error_status: self.error_status as i32,
-            error_index: self.error_index as i32,
+            request_id,
+            error_status,
+            error_index,
             varbinds: self.varbinds.0.into_iter().map(VarBind::from).collect(),
             v1_trap: None,
-        }
+        })
     }
 }
 

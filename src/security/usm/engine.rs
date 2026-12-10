@@ -165,7 +165,11 @@ pub(crate) struct UsmEngineState {
 impl UsmEngineState {
     /// Next monotonically increasing message id (wraps at u32).
     pub(crate) fn next_msg_id(&mut self) -> u32 {
-        self.msg_id_counter = self.msg_id_counter.wrapping_add(1);
+        if self.msg_id_counter >= MAX_ENGINE_TIME {
+            self.msg_id_counter = 1;
+        } else {
+            self.msg_id_counter += 1;
+        }
         self.msg_id_counter
     }
 
@@ -192,12 +196,12 @@ impl UsmEngineState {
     /// Peer engine time now: discovery value plus elapsed monotonic time
     /// (usm.py:_current_engine_time).
     pub(crate) fn current_engine_time(&self, now: Duration) -> u32 {
-        let base = self.peer_engine_time;
+        let base = u64::from(self.peer_engine_time);
         let elapsed = match self.monotonic_ref {
-            Some(ref_then) => now.saturating_sub(ref_then).as_secs() as u32,
+            Some(ref_then) => now.saturating_sub(ref_then).as_secs(),
             None => 0,
         };
-        base.saturating_add(elapsed).min(MAX_ENGINE_TIME)
+        base.saturating_add(elapsed).min(u64::from(MAX_ENGINE_TIME)) as u32
     }
 }
 
@@ -212,14 +216,21 @@ pub(crate) fn advance_local_engine(
         Some(a) => a,
         None => now,
     };
-    let elapsed = now.saturating_sub(anchor).as_secs() as u32;
+    let elapsed = now.saturating_sub(anchor).as_secs();
+    let base_time = u64::from(engine.engine_time.min(MAX_ENGINE_TIME));
+    let total_time = base_time.saturating_add(elapsed);
+    let modulus = u64::from(MAX_ENGINE_TIME) + 1;
+    let boot_increments = total_time / modulus;
+    let new_boots = u64::from(engine.engine_boots).saturating_add(boot_increments);
+    let (engine_boots, engine_time) = if new_boots >= u64::from(MAX_ENGINE_TIME) {
+        (MAX_ENGINE_TIME, MAX_ENGINE_TIME)
+    } else {
+        (new_boots as u32, (total_time % modulus) as u32)
+    };
     let advanced = UsmLocalEngine {
         engine_id: engine.engine_id.clone(),
-        engine_boots: engine.engine_boots,
-        engine_time: engine
-            .engine_time
-            .saturating_add(elapsed)
-            .min(MAX_ENGINE_TIME),
+        engine_boots,
+        engine_time,
     };
     (advanced, Some(anchor))
 }

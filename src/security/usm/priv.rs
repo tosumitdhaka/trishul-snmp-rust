@@ -46,15 +46,42 @@ pub fn extend_localized_key(
     length: usize,
     protocol: AuthProtocol,
 ) -> Zeroizing<Vec<u8>> {
+    if key.is_empty() || !auth_enabled(protocol) {
+        return Zeroizing::new(Vec::new());
+    }
     if key.len() >= length {
         return Zeroizing::new(key[..length].to_vec());
     }
-    let mut extended = key.to_vec();
+    let mut extended = Zeroizing::new(key.to_vec());
     while extended.len() < length {
-        extended.extend_from_slice(&plain_digest(&extended, protocol));
+        let digest = Zeroizing::new(plain_digest(&extended, protocol));
+        if digest.is_empty() {
+            return Zeroizing::new(Vec::new());
+        }
+        extended.extend_from_slice(&digest);
     }
     extended.truncate(length);
-    Zeroizing::new(extended)
+    extended
+}
+
+/// Checked variant of [`extend_localized_key`] that rejects empty keys or
+/// `AuthProtocol::None_`.
+pub(crate) fn extend_localized_key_checked(
+    key: &[u8],
+    length: usize,
+    protocol: AuthProtocol,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if !auth_enabled(protocol) {
+        return Err(Error::Protocol(ProtocolError::new(
+            "Cannot extend localized key without an auth protocol",
+        )));
+    }
+    if key.is_empty() {
+        return Err(Error::Protocol(ProtocolError::new(
+            "Cannot extend an empty localized key",
+        )));
+    }
+    Ok(extend_localized_key(key, length, protocol))
 }
 
 /// Adapts an already-localized priv key to the cipher key length (truncate;
@@ -74,10 +101,15 @@ pub fn adapt_localized_key(
             "Cannot derive priv key without an auth protocol",
         )));
     }
+    if protocol != PrivProtocol::None_ && key.is_empty() {
+        return Err(Error::Protocol(ProtocolError::new(
+            "Localized privacy key cannot be empty",
+        )));
+    }
     Ok(match protocol {
         PrivProtocol::Aes128 => Zeroizing::new(key[..key.len().min(16)].to_vec()),
         PrivProtocol::Aes192 | PrivProtocol::Aes256 | PrivProtocol::Des3Ede => {
-            extend_localized_key(key, priv_key_length(protocol).unwrap_or(32), auth)
+            extend_localized_key_checked(key, priv_key_length(protocol)?, auth)?
         }
         PrivProtocol::None_ => Zeroizing::new(Vec::new()),
     })
@@ -107,7 +139,7 @@ pub fn localized_priv_key(
             // net-snmp's default: localize the digest-length Ku, then extend
             // the LOCALIZED key (usm.py:_localize_priv_key_blumenthal).
             let kul = localize_key(passphrase, engine_id, auth)?;
-            Ok(extend_localized_key(&kul, length, auth))
+            extend_localized_key_checked(&kul, length, auth)
         }
         PrivProtocol::Des3Ede => {
             // draft-reeder chain: K1 = localized key; if under 32 octets,
@@ -118,10 +150,10 @@ pub fn localized_priv_key(
             }
             let ku_prime = password_to_ku(&kul, auth);
             let kul_prime = localize_ku(&ku_prime, engine_id, auth);
-            let mut key = kul.as_slice().to_vec();
+            let mut key = Zeroizing::new(kul.as_slice().to_vec());
             key.extend_from_slice(&kul_prime);
             key.truncate(32);
-            Ok(Zeroizing::new(key))
+            Ok(key)
         }
         PrivProtocol::None_ => Err(Error::Protocol(ProtocolError::new(
             "no privacy protocol configured",
@@ -299,11 +331,13 @@ pub fn tripledes_encrypt(
     plaintext: &[u8],
     salt: &[u8; 8],
 ) -> Result<Vec<u8>, Error> {
-    let des_key: [u8; 24] = key_material[..24]
-        .try_into()
-        .map_err(|_| Error::Protocol(ProtocolError::new("3DES key material truncated")))?;
+    let des_key: Zeroizing<[u8; 24]> = Zeroizing::new(
+        key_material[..24]
+            .try_into()
+            .map_err(|_| Error::Protocol(ProtocolError::new("3DES key material truncated")))?,
+    );
     let iv = xor8(&key_material[24..32], salt);
-    let padded = pkcs7_pad(plaintext);
+    let padded: Zeroizing<Vec<u8>> = Zeroizing::new(pkcs7_pad(plaintext));
     Ok(cbc_ede_encrypt(&des_key, &iv, &padded))
 }
 

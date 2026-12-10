@@ -1176,9 +1176,10 @@ async fn getbulk_stops_exhausted_column_but_continues_others() {
         .iter()
         .filter(|v| v.value != SnmpValue::EndOfMibView)
         .collect();
-    // The exhausted column emits endOfMibView exactly once and then stops;
-    // the live column keeps advancing until it exhausts as well.
-    assert_eq!(end_of_mib.len(), 2);
+    // RFC 3416 §4.2.3: an exhausted repeater column emits positional
+    // endOfMibView for each repetition while another column remains live,
+    // stopping once all columns are exhausted (3 rounds * 2 columns = 6).
+    assert_eq!(end_of_mib.len(), 4);
     assert_eq!(
         live.iter().map(|v| v.oid.clone()).collect::<Vec<_>>(),
         vec![
@@ -1186,7 +1187,7 @@ async fn getbulk_stops_exhausted_column_but_continues_others() {
             oid(&[1, 3, 6, 1, 2, 1, 1, 5, 0])
         ]
     );
-    assert_eq!(response.pdu.varbinds.len(), 4);
+    assert_eq!(response.pdu.varbinds.len(), 6);
     responder.close();
     serve.await.unwrap();
 }
@@ -1782,6 +1783,208 @@ async fn v1_getbulk_is_dropped() {
         exchange(&responder, &valid).await.is_some(),
         "responder stays available for valid v1 requests"
     );
+    responder.close();
+    serve.await.unwrap();
+}
+
+// ── Phase 1 security & RFC regression tests ─────────────────────────────────
+
+#[tokio::test]
+async fn v3_responder_foreign_engine_id_reportable_vs_unreportable() {
+    let user = v3_priv_user("simulator");
+    let mut cfg = config(
+        None,
+        vec![object(
+            &[1, 3, 6, 1, 2, 1, 1, 3, 0],
+            SnmpValue::TimeTicks(9),
+        )],
+    );
+    cfg.v3 = Some((user.clone(), local_engine(100)));
+    let (responder, _port) = spawn(cfg).await;
+    let serve = start_serve(&responder);
+
+    let foreign_engine = vec![0x80, 0x00, 0x99, 0x99, 0x99];
+    let model = UsmModel::new(user, Vec::new(), None, clock(), rng());
+    model.adopt_engine_state(foreign_engine, 1, 100);
+
+    // Reportable request with foreign engineID -> usmStatsUnknownEngineIDs REPORT
+    let req = model
+        .wrap_pdu(&get_pdu(77, &[1, 3, 6, 1, 2, 1, 1, 3, 0]))
+        .unwrap();
+    let reply = exchange(&responder, &req)
+        .await
+        .expect("reportable foreign engineID gets REPORT");
+    let view = decode_v3_message(&reply).unwrap();
+    let (_, _, report_pdu) = decode_scoped_pdu(&view.msg_data_bytes).unwrap();
+    assert_eq!(report_pdu.kind, PduKind::Report);
+    assert_eq!(
+        report_pdu.varbinds[0].oid,
+        oid(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0])
+    );
+
+    // Unreportable request with foreign engineID -> silently dropped
+    let mut trap_pdu = get_pdu(78, &[1, 3, 6, 1, 2, 1, 1, 3, 0]);
+    trap_pdu.kind = PduKind::Response; // wrap_pdu clears reportable for Response
+    let unreportable = model.wrap_pdu(&trap_pdu).unwrap();
+    assert!(
+        exchange(&responder, &unreportable).await.is_none(),
+        "unreportable foreign engineID is dropped"
+    );
+
+    responder.close();
+    serve.await.unwrap();
+}
+
+#[tokio::test]
+async fn v3_responder_out_of_window_reportable_emits_auth_nopriv_and_unreportable_drops() {
+    let user = v3_priv_user("simulator");
+    let fake_clock = Arc::new(FakeClock::new(Duration::from_secs(0), 100));
+    let mut cfg = config(
+        None,
+        vec![object(
+            &[1, 3, 6, 1, 2, 1, 1, 3, 0],
+            SnmpValue::TimeTicks(9),
+        )],
+    );
+    cfg.clock = fake_clock.clone();
+    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    let (responder, _port) = spawn(cfg).await;
+    let serve = start_serve(&responder);
+
+    let model = UsmModel::new(user, Vec::new(), None, fake_clock, rng());
+    // Stale time (1000 - 200 = 800, outside ±150 s window)
+    model.adopt_engine_state(ENGINE_ID.to_vec(), 1, 800);
+
+    // Reportable authPriv request out of window -> authNoPriv usmStatsNotInTimeWindows REPORT
+    let req = model
+        .wrap_pdu(&get_pdu(88, &[1, 3, 6, 1, 2, 1, 1, 3, 0]))
+        .unwrap();
+    let reply = exchange(&responder, &req)
+        .await
+        .expect("out-of-window reportable gets REPORT");
+    let view = decode_v3_message(&reply).unwrap();
+    assert_eq!(
+        view.msg_flags & trishul_snmp::codec::v3::MSG_FLAG_PRIV,
+        0,
+        "REPORT must clear PRIV flag (authNoPriv)"
+    );
+    assert_ne!(
+        view.msg_flags & trishul_snmp::codec::v3::MSG_FLAG_AUTH,
+        0,
+        "REPORT must keep AUTH flag"
+    );
+    let (_, _, report_pdu) = decode_scoped_pdu(&view.msg_data_bytes).unwrap();
+    assert_eq!(report_pdu.kind, PduKind::Report);
+    assert_eq!(
+        report_pdu.varbinds[0].oid,
+        oid(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0])
+    );
+
+    // Unreportable out-of-window request -> dropped (no REPORT)
+    let mut unrep_pdu = get_pdu(89, &[1, 3, 6, 1, 2, 1, 1, 3, 0]);
+    unrep_pdu.kind = PduKind::Response;
+    let unrep = model.wrap_pdu(&unrep_pdu).unwrap();
+    assert!(
+        exchange(&responder, &unrep).await.is_none(),
+        "unreportable out-of-window request must be dropped"
+    );
+
+    responder.close();
+    serve.await.unwrap();
+}
+
+#[tokio::test]
+async fn v2c_responder_distinguishes_no_such_instance_vs_no_such_object() {
+    let (responder, _port) = spawn(config(
+        None,
+        vec![object(
+            &[1, 3, 6, 1, 2, 1, 1, 3, 0],
+            SnmpValue::TimeTicks(9),
+        )],
+    ))
+    .await;
+    let serve = start_serve(&responder);
+
+    // Instance under existing object prefix (1.3.6.1.2.1.1.3.1) -> NoSuchInstance
+    let req_inst = message(
+        SnmpVersion::V2c,
+        "public",
+        get_pdu(1, &[1, 3, 6, 1, 2, 1, 1, 3, 1]),
+    );
+    let reply_inst = exchange(&responder, &req_inst).await.unwrap();
+    let resp_inst = decode_message(&reply_inst).unwrap();
+    assert_eq!(resp_inst.pdu.varbinds[0].value, SnmpValue::NoSuchInstance);
+
+    // Completely unknown subtree -> NoSuchObject
+    let req_obj = message(
+        SnmpVersion::V2c,
+        "public",
+        get_pdu(2, &[1, 3, 6, 1, 99, 1, 0]),
+    );
+    let reply_obj = exchange(&responder, &req_obj).await.unwrap();
+    let resp_obj = decode_message(&reply_obj).unwrap();
+    assert_eq!(resp_obj.pdu.varbinds[0].value, SnmpValue::NoSuchObject);
+
+    responder.close();
+    serve.await.unwrap();
+}
+
+#[tokio::test]
+async fn v2c_responder_enforces_too_big_and_getbulk_truncation() {
+    let mut cfg = config(
+        None,
+        vec![
+            object(
+                &[1, 3, 6, 1, 2, 1, 1, 1, 0],
+                SnmpValue::OctetString(vec![b'a'; 80]),
+            ),
+            object(
+                &[1, 3, 6, 1, 2, 1, 1, 2, 0],
+                SnmpValue::OctetString(vec![b'b'; 80]),
+            ),
+            object(
+                &[1, 3, 6, 1, 2, 1, 1, 3, 0],
+                SnmpValue::OctetString(vec![b'c'; 80]),
+            ),
+        ],
+    );
+    cfg.max_response_bytes = 140;
+    let (responder, _port) = spawn(cfg).await;
+    let serve = start_serve(&responder);
+
+    // GetRequest exceeding max_response_bytes -> tooBig(1) with empty varbinds
+    let get_req = message(
+        SnmpVersion::V2c,
+        "public",
+        Pdu {
+            kind: PduKind::GetRequest,
+            request_id: 10,
+            error_status: 0,
+            error_index: 0,
+            varbinds: vec![
+                VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]), SnmpValue::Null),
+                VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 2, 0]), SnmpValue::Null),
+            ],
+            v1_trap: None,
+        },
+    );
+    let reply = exchange(&responder, &get_req).await.unwrap();
+    let resp = decode_message(&reply).unwrap();
+    assert_eq!(resp.pdu.error_status, ErrorStatus::TooBig as i32);
+    assert!(resp.pdu.varbinds.is_empty());
+
+    // GetBulkRequest exceeding max_response_bytes -> truncated varbinds with NoError
+    let bulk_req = message(
+        SnmpVersion::V2c,
+        "public",
+        get_bulk_pdu(11, 0, 3, &[1, 3, 6, 1, 2, 1, 1]),
+    );
+    let bulk_reply = exchange(&responder, &bulk_req).await.unwrap();
+    assert!(bulk_reply.len() <= 140);
+    let bulk_resp = decode_message(&bulk_reply).unwrap();
+    assert_eq!(bulk_resp.pdu.error_status, ErrorStatus::NoError as i32);
+    assert!(bulk_resp.pdu.varbinds.len() < 3);
+
     responder.close();
     serve.await.unwrap();
 }

@@ -442,6 +442,16 @@ fn load_optional_bundle(path: Option<&PathBuf>) -> Result<Option<Arc<MibBundle>>
 }
 
 /// The shared manager connect path (main.py:_manager_from_args).
+fn parse_timeout(timeout: f64) -> Result<Duration, String> {
+    if !timeout.is_finite() || timeout <= 0.0 {
+        return Err(format!(
+            "--timeout must be a finite positive number: {timeout}"
+        ));
+    }
+    Duration::try_from_secs_f64(timeout)
+        .map_err(|_| format!("--timeout is out of range: {timeout}"))
+}
+
 async fn connect_manager(
     security: &CliSecurity,
     host: &str,
@@ -450,7 +460,7 @@ async fn connect_manager(
     retries: u32,
     bundle: Option<Arc<MibBundle>>,
 ) -> Result<Manager, String> {
-    let timeout = Duration::from_secs_f64(timeout);
+    let timeout = parse_timeout(timeout)?;
     match security {
         CliSecurity::Community { community, version } => {
             let config = crate::security::community::CommunityConfig {
@@ -498,7 +508,7 @@ async fn connect_notifier(
     retries: u32,
     bundle: Option<Arc<MibBundle>>,
 ) -> Result<Notifier, String> {
-    let timeout = Duration::from_secs_f64(timeout);
+    let timeout = parse_timeout(timeout)?;
     match security {
         CliSecurity::Community { community, version } => {
             let config = crate::security::community::CommunityConfig {

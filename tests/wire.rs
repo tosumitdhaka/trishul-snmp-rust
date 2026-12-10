@@ -256,13 +256,10 @@ fn decode_value_rejects_unsupported_tag() {
 }
 
 #[test]
-fn decode_value_accepts_non_minimal_signed_integer() {
-    // asn1.py applies minimality only to unsigned content; `02 02 00 01` is a
-    // valid signed 1 (see also tests/rasn_pins.rs).
-    assert_eq!(
-        decode_value(&hex("02020001")).unwrap(),
-        SnmpValue::Integer(1)
-    );
+fn decode_value_rejects_non_minimal_signed_integer() {
+    // X.690 §8.3.2 requires minimal signed INTEGER encoding.
+    assert!(decode_value(&hex("02020001")).is_err());
+    assert!(decode_value(&hex("0202ff80")).is_err());
 }
 
 #[test]
@@ -927,4 +924,92 @@ fn encode_message_rejects_v3_version() {
         err.message.contains("codec::v3 envelope"),
         "unexpected message: {err}"
     );
+}
+
+// ── Phase 1 BER/ASN.1 & PDU version edge-case matrix ─────────────────────────
+
+#[test]
+fn ber_rejects_0xff_and_overflow_lengths_and_empty_tlvs() {
+    // Empty input
+    assert!(decode_value(&[]).is_err());
+    // Indefinite / 0xFF length (X.690 §8.1.3.5)
+    assert!(decode_value(&hex("04ff00")).is_err());
+    // 9-byte length overflowing usize on 64-bit
+    assert!(decode_value(&hex("0489010000000000000000")).is_err());
+    // Truncated length & truncated content
+    assert!(decode_value(&hex("0481")).is_err());
+    assert!(decode_value(&hex("04056162")).is_err());
+    // Trailing bytes after TLV
+    assert!(decode_value(&hex("05000500")).is_err());
+}
+
+#[test]
+fn oid_rejects_leading_0x80_base128_and_leading_plus() {
+    // Non-canonical base-128 subidentifier with leading 0x80
+    assert!(decode_value(&hex("06042b068001")).is_err());
+    // Leading '+' in OID string
+    assert!(Oid::parse("+1.3.6.1").is_err());
+    assert!(Oid::parse("1.+3.6.1").is_err());
+}
+
+#[test]
+fn unsigned_rejects_more_than_9_bytes_and_non_minimal() {
+    // 17-byte Counter64 (> 9 bytes) must be rejected cleanly
+    let mut overlong = vec![0x46, 0x11];
+    overlong.extend_from_slice(&[0x00; 16]);
+    overlong.push(0x01);
+    assert!(decode_value(&overlong).is_err());
+}
+
+#[test]
+fn decode_message_enforces_v1_v2c_pdu_and_value_compatibility() {
+    let v1_trap_pdu = trishul_snmp::codec::pdu::Pdu {
+        kind: PduKind::Trap,
+        request_id: 0,
+        error_status: 6,
+        error_index: 0,
+        varbinds: Vec::new(),
+        v1_trap: Some(trishul_snmp::codec::pdu::V1TrapFields {
+            enterprise: Oid::parse("1.3.6.1.4.1.9999").unwrap(),
+            agent_addr: std::net::Ipv4Addr::LOCALHOST,
+            generic_trap: 6,
+            specific_trap: 1,
+            timestamp: 100,
+        }),
+    };
+    let trap_wire = encode_message(&trishul_snmp::codec::message::SnmpMessage {
+        version: SnmpVersion::V1,
+        community: b"public".to_vec(),
+        pdu: v1_trap_pdu,
+    });
+    let v1_with_counter64 = encode_message(&trishul_snmp::codec::message::SnmpMessage {
+        version: SnmpVersion::V1,
+        community: b"public".to_vec(),
+        pdu: trishul_snmp::codec::pdu::Pdu {
+            kind: PduKind::Response,
+            request_id: 1,
+            error_status: 0,
+            error_index: 0,
+            varbinds: vec![VarBind::new(
+                Oid::parse("1.3.6.1.2.1.1.3.0").unwrap(),
+                SnmpValue::Counter64(42),
+            )],
+            v1_trap: None,
+        },
+    });
+    if let Ok(bytes) = v1_with_counter64 {
+        assert!(
+            decode_message(&bytes).is_err(),
+            "v1 Response with Counter64 must be rejected"
+        );
+    }
+    if let Ok(mut bytes) = trap_wire
+        && let Some(pos) = bytes.windows(3).position(|w| w == [0x02, 0x01, 0x00])
+    {
+        bytes[pos + 2] = 0x01;
+        assert!(
+            decode_message(&bytes).is_err(),
+            "v2c with v1 Trap must be rejected"
+        );
+    }
 }

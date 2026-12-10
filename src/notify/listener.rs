@@ -24,6 +24,7 @@ use tokio::sync::watch;
 
 use crate::codec::message::{SnmpMessage, decode_message, encode_message};
 use crate::codec::pdu::{Pdu, PduKind};
+use crate::codec::v3::MSG_FLAG_REPORTABLE;
 use crate::error::{Error, ProtocolError, TransportError};
 use crate::mib::MibBundle;
 use crate::notify::event::{
@@ -33,9 +34,12 @@ use crate::notify::replay::{
     DropReason, V3ReceiveVerdict, V3ReplayGuard, drop_reason_from_verdict,
 };
 use crate::notify::v3_path::{
-    V3DecodedDatagram, classify_v3_unmatched, decode_v3_notification_message,
-    encode_discovery_report, encode_inform_response, is_discovery_probe,
+    UsmStatsCounters, V3DecodedDatagram, V3ResponseContext, classify_v3_unmatched,
+    decode_v3_notification_message, encode_discovery_report_with_count, encode_inform_response,
+    encode_not_in_time_windows_report, encode_unknown_engine_id_report, is_discovery_probe,
 };
+use crate::security::usm::engine::advance_local_engine;
+use crate::security::usm::kdf::auth_enabled;
 use crate::security::usm::{UsmLocalEngine, UsmModel, UsmUser};
 use crate::time::{Clock, SystemClock, SystemRng};
 use crate::transport::udp::{ReceivedDatagram, UdpServer};
@@ -388,6 +392,7 @@ impl ListenerHandle {
                     local_engine,
                     codec,
                     guard,
+                    counters: UsmStatsCounters::default(),
                     anchor,
                     clock: Arc::clone(&config.clock),
                     bundle,
@@ -657,6 +662,7 @@ struct V3LoopContext {
     local_engine: UsmLocalEngine,
     codec: UsmModel,
     guard: V3ReplayGuard,
+    counters: UsmStatsCounters,
     anchor: Duration,
     clock: Arc<dyn Clock>,
     bundle: Option<Arc<MibBundle>>,
@@ -682,10 +688,14 @@ async fn v3_receive_loop(
             }
             datagram = server.receive() => {
                 let Some(datagram) = datagram else { break; };
-                let current_engine_time =
-                    current_engine_time(&ctx.local_engine, ctx.anchor, ctx.clock.as_ref());
+                let (effective_engine, _) = advance_local_engine(
+                    &ctx.local_engine,
+                    Some(ctx.anchor),
+                    ctx.clock.monotonic(),
+                );
+                let current_engine_time = effective_engine.engine_time;
                 let outcome = run_isolated(|| {
-                    handle_v3_datagram(&datagram, &ctx, current_engine_time)
+                    handle_v3_datagram(&datagram, &ctx, &effective_engine, current_engine_time)
                 });
                 match outcome {
                     Ok(V3Outcome::Event { reply, event }) => {
@@ -732,6 +742,7 @@ async fn v3_receive_loop(
 fn handle_v3_datagram(
     datagram: &ReceivedDatagram,
     ctx: &V3LoopContext,
+    effective_engine: &UsmLocalEngine,
     current_engine_time: u32,
 ) -> Result<V3Outcome, Error> {
     let decoded = match tracked_decode_v3(&datagram.data) {
@@ -746,11 +757,13 @@ fn handle_v3_datagram(
         }
     };
     if is_discovery_probe(&decoded) {
-        // A REPORT for an empty-engineID probe; encode failure is itself a
-        // drop (listener.py:316–331). A send failure surfaces as an `Err`
-        // event via the loop's `Reply` dispatch.
-        return match encode_discovery_report(&decoded, &ctx.local_engine, Some(current_engine_time))
-        {
+        let count = ctx.counters.next_unknown_engine_ids();
+        return match encode_discovery_report_with_count(
+            &decoded,
+            effective_engine,
+            Some(current_engine_time),
+            count,
+        ) {
             Ok(report) => Ok(V3Outcome::Reply { reply: report }),
             Err(_) => {
                 ctx.tracker.record(
@@ -760,6 +773,28 @@ fn handle_v3_datagram(
                 );
                 Ok(V3Outcome::Dropped)
             }
+        };
+    }
+
+    if (decoded.view.msg_flags & MSG_FLAG_REPORTABLE != 0)
+        && decoded.view.usm_params.engine_id != effective_engine.engine_id
+    {
+        let count = ctx.counters.next_unknown_engine_ids();
+        let (ctx_eid, ctx_name, req_id) =
+            crate::codec::v3::decode_scoped_pdu(&decoded.view.msg_data_bytes)
+                .map(|(e, c, p)| (e, c, p.request_id))
+                .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0));
+        return match encode_unknown_engine_id_report(
+            &decoded.view,
+            &ctx_eid,
+            &ctx_name,
+            req_id,
+            effective_engine,
+            Some(current_engine_time),
+            count,
+        ) {
+            Ok(report) => Ok(V3Outcome::Reply { reply: report }),
+            Err(_) => Ok(V3Outcome::Dropped),
         };
     }
 
@@ -792,33 +827,92 @@ fn handle_v3_datagram(
     };
 
     let params = &envelope.view.usm_params;
-    let verdict = ctx.guard.check(
-        &params.engine_id,
-        params.engine_boots,
-        params.engine_time,
-        &ctx.user.username,
-        &params.priv_params,
-    );
-    if verdict != V3ReceiveVerdict::Accept {
-        ctx.tracker.record(
-            drop_reason_from_verdict(verdict),
-            datagram.source_address,
-            &datagram.data,
-        );
-        return Ok(V3Outcome::Dropped);
-    }
-
     let reply = if envelope.pdu.kind == PduKind::InformRequest {
+        if params.engine_id != effective_engine.engine_id {
+            if envelope.view.msg_flags & MSG_FLAG_REPORTABLE != 0 {
+                let count = ctx.counters.next_unknown_engine_ids();
+                return match encode_unknown_engine_id_report(
+                    &envelope.view,
+                    &envelope.context_engine_id,
+                    &envelope.context_name,
+                    envelope.pdu.request_id,
+                    effective_engine,
+                    Some(current_engine_time),
+                    count,
+                ) {
+                    Ok(report) => Ok(V3Outcome::Reply { reply: report }),
+                    Err(_) => Ok(V3Outcome::Dropped),
+                };
+            }
+            ctx.tracker.record(
+                DropReason::WrongUser,
+                datagram.source_address,
+                &datagram.data,
+            );
+            return Ok(V3Outcome::Dropped);
+        }
+        let boots_ok = u32::try_from(params.engine_boots).ok().is_some_and(|b| {
+            b < MAX_ENGINE_TIME
+                && effective_engine.engine_boots < MAX_ENGINE_TIME
+                && b == effective_engine.engine_boots
+        });
+        let time_ok = u32::try_from(params.engine_time)
+            .ok()
+            .is_some_and(|t| t.abs_diff(current_engine_time) <= 150);
+        if !(boots_ok && time_ok) {
+            if envelope.view.msg_flags & MSG_FLAG_REPORTABLE != 0 {
+                let count = ctx.counters.next_not_in_time_windows();
+                return match encode_not_in_time_windows_report(
+                    &V3ResponseContext {
+                        view: &envelope.view,
+                        context_engine_id: &envelope.context_engine_id,
+                        context_name: &envelope.context_name,
+                    },
+                    envelope.pdu.request_id,
+                    &ctx.user,
+                    effective_engine,
+                    &ctx.codec,
+                    Some(current_engine_time),
+                    count,
+                ) {
+                    Ok(report) => Ok(V3Outcome::Reply { reply: report }),
+                    Err(_) => Ok(V3Outcome::Dropped),
+                };
+            }
+            ctx.tracker.record(
+                DropReason::OutsideTimeWindow,
+                datagram.source_address,
+                &datagram.data,
+            );
+            return Ok(V3Outcome::Dropped);
+        }
         Some(encode_inform_response(
             &envelope,
             &ctx.user,
-            &ctx.local_engine,
+            effective_engine,
             &ctx.codec,
             Some(current_engine_time),
         )?)
     } else {
+        let verdict = ctx.guard.check_with_auth(
+            &params.engine_id,
+            params.engine_boots,
+            params.engine_time,
+            &ctx.user.username,
+            &params.priv_params,
+            auth_enabled(ctx.user.auth_protocol),
+        );
+        if verdict != V3ReceiveVerdict::Accept {
+            ctx.tracker.record(
+                drop_reason_from_verdict(verdict),
+                datagram.source_address,
+                &datagram.data,
+            );
+            return Ok(V3Outcome::Dropped);
+        }
         None
     };
+
     let event = notification_event_from_v3_envelope(
         &envelope,
         Some(datagram.source_address),
@@ -829,17 +923,6 @@ fn handle_v3_datagram(
         reply,
         event: Box::new(event),
     })
-}
-
-/// The listener's monotonic-advanced engine time (listener.py:290–301): the
-/// configured `engine_time` advanced by the elapsed monotonic time, clamped to
-/// the signed-INTEGER maximum.
-fn current_engine_time(local_engine: &UsmLocalEngine, anchor: Duration, clock: &dyn Clock) -> u32 {
-    let elapsed = clock.monotonic().saturating_sub(anchor).as_secs() as u32;
-    local_engine
-        .engine_time
-        .saturating_add(elapsed)
-        .min(MAX_ENGINE_TIME)
 }
 
 /// Picks the drop reason for a datagram that failed the v1/v2c decode path
@@ -903,6 +986,15 @@ pub(crate) fn community_allowed(communities: &Option<Vec<Vec<u8>>>, community: &
         None => true,
         Some(allowed) => allowed.iter().any(|candidate| candidate == community),
     }
+}
+
+#[cfg(test)]
+fn current_engine_time(local_engine: &UsmLocalEngine, anchor: Duration, clock: &dyn Clock) -> u32 {
+    let elapsed = clock.monotonic().saturating_sub(anchor).as_secs() as u32;
+    local_engine
+        .engine_time
+        .saturating_add(elapsed)
+        .min(MAX_ENGINE_TIME)
 }
 
 #[cfg(test)]

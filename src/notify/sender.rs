@@ -329,21 +329,16 @@ pub fn build_v1_notification_varbinds(
     bundle: Option<&crate::mib::MibBundle>,
 ) -> Result<(Vec<VarBind>, u32), Error> {
     let normalized = normalize_varbind_targets(varbinds, bundle)?;
-    let mut sys_uptime = SnmpValue::TimeTicks(timestamp);
-    let mut extras: Vec<VarBind> = Vec::new();
+    let mut effective_timestamp = timestamp;
+    let mut out: Vec<VarBind> = Vec::with_capacity(normalized.len());
     for (oid, value) in normalized {
-        if oid == sys_uptime_oid() && matches!(value, SnmpValue::TimeTicks(_)) {
-            sys_uptime = value;
-            continue;
+        if oid == sys_uptime_oid()
+            && let SnmpValue::TimeTicks(explicit) = value
+        {
+            effective_timestamp = explicit;
         }
-        extras.push(VarBind::new(oid, value));
+        out.push(VarBind::new(oid, value));
     }
-    let effective_timestamp = match &sys_uptime {
-        SnmpValue::TimeTicks(value) => *value,
-        _ => unreachable!("sys_uptime is always TimeTicks"),
-    };
-    let mut out = vec![VarBind::new(sys_uptime_oid(), sys_uptime)];
-    out.extend(extras);
     Ok((out, effective_timestamp))
 }
 
@@ -427,7 +422,6 @@ mod tests {
     fn build_v1_notification_varbinds_defaults_to_input_timestamp() {
         let (built, effective) = build_v1_notification_varbinds(123, &[], None).unwrap();
         assert_eq!(effective, 123);
-        assert_eq!(built.len(), 1);
-        assert_eq!(built[0].value, SnmpValue::TimeTicks(123));
+        assert!(built.is_empty(), "v1 Trap-PDU must not prepend sysUpTime.0");
     }
 }

@@ -12,6 +12,7 @@ use crate::time::Clock;
 
 /// Receive-side time-window half-width in seconds (notify/v3.py:71).
 const TIME_WINDOW_SECONDS: f64 = 150.0;
+const MAX_ENGINE_BOOTS: i64 = 2_147_483_647;
 /// Bounded per-(engine, username) salt cache size (notify/v3.py:72).
 const SALT_CACHE_SIZE: usize = 64;
 /// Maximum number of distinct engine IDs a guard tracks (LRU; §8 bounded
@@ -234,7 +235,7 @@ struct ReplayState {
 /// test clock advances replay windows in the unit tests below.
 pub struct V3ReplayGuard {
     state: std::sync::Mutex<ReplayState>,
-    time_window: f64,
+    time_window_secs: u64,
     salt_cache_size: usize,
     engine_cap: usize,
     clock: Arc<dyn Clock>,
@@ -272,9 +273,14 @@ impl V3ReplayGuard {
         salt_cache_size: usize,
         engine_cap: usize,
     ) -> Self {
+        let time_window_secs = if time_window.is_finite() && time_window >= 0.0 {
+            time_window as u64
+        } else {
+            0
+        };
         Self {
             state: std::sync::Mutex::new(ReplayState::default()),
-            time_window,
+            time_window_secs,
             salt_cache_size,
             engine_cap,
             clock,
@@ -292,12 +298,32 @@ impl V3ReplayGuard {
         username: &str,
         salt: &[u8],
     ) -> V3ReceiveVerdict {
+        self.check_with_auth(engine_id, engine_boots, engine_time, username, salt, false)
+    }
+
+    #[must_use]
+    pub(crate) fn check_with_auth(
+        &self,
+        engine_id: &[u8],
+        engine_boots: i64,
+        engine_time: i64,
+        username: &str,
+        salt: &[u8],
+        authenticated: bool,
+    ) -> V3ReceiveVerdict {
+        if !(0..MAX_ENGINE_BOOTS).contains(&engine_boots) {
+            return V3ReceiveVerdict::EngineBootsReplay;
+        }
+        if !(0..=MAX_ENGINE_BOOTS).contains(&engine_time) {
+            return V3ReceiveVerdict::OutsideTimeWindow;
+        }
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.touch_engine(&mut state, engine_id);
-        let verdict = self.check_boots_and_time(&mut state, engine_id, engine_boots, engine_time);
+        let verdict =
+            self.check_boots_and_time(&mut state, engine_id, engine_boots, engine_time, false);
         if verdict != V3ReceiveVerdict::Accept {
             return verdict;
         }
@@ -312,6 +338,10 @@ impl V3ReplayGuard {
             )
         {
             return V3ReceiveVerdict::DuplicateSalt;
+        }
+        if authenticated {
+            let _ =
+                self.check_boots_and_time(&mut state, engine_id, engine_boots, engine_time, true);
         }
         V3ReceiveVerdict::Accept
     }
@@ -392,15 +422,17 @@ impl V3ReplayGuard {
         engine_id: &[u8],
         engine_boots: i64,
         engine_time: i64,
+        latch_forward: bool,
     ) -> V3ReceiveVerdict {
-        let Some(baseline) = state.baselines.get(engine_id) else {
+        let now = self.clock.monotonic();
+        let Some(baseline) = state.baselines.get(engine_id).cloned() else {
             self.adopt_engine(
                 state,
                 engine_id,
                 EngineBaseline {
                     engine_boots,
                     engine_time,
-                    monotonic: self.clock.monotonic(),
+                    monotonic: now,
                 },
             );
             return V3ReceiveVerdict::Accept;
@@ -409,26 +441,30 @@ impl V3ReplayGuard {
             return V3ReceiveVerdict::EngineBootsReplay;
         }
         if engine_boots == baseline.engine_boots {
-            let elapsed = self
-                .clock
-                .monotonic()
-                .saturating_sub(baseline.monotonic)
-                .as_secs_f64();
-            let expected_time = baseline.engine_time as f64 + elapsed;
-            if (engine_time as f64 - expected_time).abs() > self.time_window {
+            let elapsed = now.saturating_sub(baseline.monotonic).as_secs();
+            let expected_time = (baseline.engine_time as u64).saturating_add(elapsed);
+            if (engine_time as u64).abs_diff(expected_time) > self.time_window_secs {
                 return V3ReceiveVerdict::OutsideTimeWindow;
+            }
+            if latch_forward && (engine_time as u64) > expected_time {
+                state.baselines.insert(
+                    engine_id.to_vec(),
+                    EngineBaseline {
+                        engine_boots,
+                        engine_time,
+                        monotonic: now,
+                    },
+                );
             }
             return V3ReceiveVerdict::Accept;
         }
         // Engine rebooted: accept and rebase the baseline (and the salt cache).
-        // The engine is already tracked — recency was refreshed by
-        // `touch_engine` at the top of `check`, so no LRU push here.
         state.baselines.insert(
             engine_id.to_vec(),
             EngineBaseline {
                 engine_boots,
                 engine_time,
-                monotonic: self.clock.monotonic(),
+                monotonic: now,
             },
         );
         self.reset_salt_caches(state, engine_id);

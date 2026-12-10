@@ -94,9 +94,48 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
             )));
         }
     };
+    let pdu = raw.pdu.into_pdu()?;
+    match version {
+        SnmpVersion::V1 => {
+            if matches!(
+                pdu.kind,
+                crate::codec::pdu::PduKind::GetBulkRequest
+                    | crate::codec::pdu::PduKind::InformRequest
+                    | crate::codec::pdu::PduKind::SnmpV2Trap
+                    | crate::codec::pdu::PduKind::Report
+            ) {
+                return Err(ProtocolError::new(format!(
+                    "PDU {:?} is not valid in SNMPv1",
+                    pdu.kind
+                )));
+            }
+            for vb in &pdu.varbinds {
+                if matches!(
+                    vb.value,
+                    crate::types::value::SnmpValue::Counter64(_)
+                        | crate::types::value::SnmpValue::NoSuchObject
+                        | crate::types::value::SnmpValue::NoSuchInstance
+                        | crate::types::value::SnmpValue::EndOfMibView
+                ) {
+                    return Err(ProtocolError::new(format!(
+                        "Value {} is not valid in SNMPv1",
+                        vb.value.type_name()
+                    )));
+                }
+            }
+        }
+        SnmpVersion::V2c => {
+            if pdu.kind == crate::codec::pdu::PduKind::Trap {
+                return Err(ProtocolError::new(
+                    "SNMPv1 Trap-PDU (0xA4) is not valid in SNMPv2c",
+                ));
+            }
+        }
+        SnmpVersion::V3 => {}
+    }
     Ok(SnmpMessage {
         version,
         community: raw.community.as_ref().to_vec(),
-        pdu: raw.pdu.into_pdu()?,
+        pdu,
     })
 }
