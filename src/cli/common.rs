@@ -1,10 +1,10 @@
 //! Shared CLI argument plumbing: security parsing, secret-via-env resolution,
 //! notification varbind / value parsing, and version-specific flag validation
-//! (← cli/common.py). Every error message is the reference's exact string —
+//!. Every error message is the reference's exact string —
 //! the CLI tests pin them.
 //!
 //! `--auth-key-env`/`--priv-key-env` name an environment variable at runtime;
-//! the passphrase is read from it here (`_resolve_secret`, common.py:557–579).
+//! the passphrase is read from it here.
 //! The clap `env` feature is not used because the variable name is a user
 //! value, not a static attribute.
 
@@ -54,7 +54,7 @@ impl HasLocalEngine for HiddenLocalEngineArgs {
     }
 }
 
-/// A validated v1/v2c or v3 security configuration (common.py:CliSecurity).
+/// A validated v1/v2c or v3 security configuration.
 #[derive(Clone)]
 pub enum CliSecurity {
     /// v1/v2c community security.
@@ -76,7 +76,7 @@ pub enum CliSecurity {
 }
 
 /// A validated listener security configuration
-/// (common.py:ListenerCliSecurity).
+///.
 #[derive(Clone)]
 pub enum ListenerCliSecurity {
     /// v1/v2c community listener; `None` allows every community.
@@ -137,7 +137,7 @@ impl std::fmt::Debug for ListenerCliSecurity {
 }
 
 /// Builds the validated v1/v2c/v3 security configuration from CLI arguments
-/// (common.py:parse_cli_security).
+///.
 pub fn parse_cli_security(
     security: &SecurityArgs,
     context_name: &str,
@@ -171,7 +171,7 @@ pub fn parse_cli_security(
 }
 
 /// Builds the validated listener security configuration
-/// (common.py:parse_listener_cli_security).
+///.
 pub fn parse_listener_cli_security(
     snmp_version: &str,
     communities: &[String],
@@ -210,7 +210,7 @@ pub fn parse_listener_cli_security(
 }
 
 /// Builds the optional v3 user for offline decode commands
-/// (common.py:parse_decode_notification_user).
+///.
 pub fn parse_decode_notification_user(
     snmp_version: &str,
     usm: &UsmArgs,
@@ -223,7 +223,7 @@ pub fn parse_decode_notification_user(
 }
 
 /// Validates SNMP-version-specific flag mixing for the trap command
-/// (common.py:validate_trap_version_flags).
+///.
 pub fn validate_trap_version_flags(
     snmp_version: &str,
     notification: &Option<String>,
@@ -264,7 +264,7 @@ pub fn validate_trap_version_flags(
 }
 
 /// Fails fast when an inform is requested over SNMPv1
-/// (common.py:validate_inform_version).
+///.
 pub fn validate_inform_version(snmp_version: &str) -> Result<(), String> {
     if snmp_version == "1" {
         return Err("SNMPv1 has no inform operations — use trap".to_string());
@@ -273,7 +273,7 @@ pub fn validate_inform_version(snmp_version: &str) -> Result<(), String> {
 }
 
 /// Parses repeated CLI notification varbind specifications
-/// (common.py:parse_notification_varbinds). Varbind OIDs are resolved eagerly
+///. Varbind OIDs are resolved eagerly
 /// to numeric targets so symbolic-resolution failures surface before the
 /// network connect, like the reference.
 pub fn parse_notification_varbinds(
@@ -287,7 +287,7 @@ pub fn parse_notification_varbinds(
 }
 
 /// Parses a single `OID=TYPE:VALUE` notification varbind specification
-/// (common.py:parse_notification_varbind).
+///.
 pub fn parse_notification_varbind(
     value: &str,
     bundle: Option<&MibBundle>,
@@ -302,7 +302,7 @@ pub fn parse_notification_varbind(
     Ok((Target::Numeric(target), snmp_value))
 }
 
-/// Parses a typed CLI value specification (common.py:parse_snmp_value).
+/// Parses a typed CLI value specification.
 pub fn parse_snmp_value(value: &str, bundle: Option<&MibBundle>) -> Result<SnmpValue, String> {
     let (type_name, sep, raw_value) = partition_once(value, ':');
     let normalized_type = type_name.trim().to_lowercase();
@@ -358,7 +358,7 @@ pub fn parse_snmp_value(value: &str, bundle: Option<&MibBundle>) -> Result<SnmpV
 }
 
 /// Resolves a numeric or symbolic OID target for CLI inputs
-/// (common.py:resolve_oid_target).
+///.
 pub fn resolve_oid_target(target: &str, bundle: Option<&MibBundle>) -> Result<Oid, String> {
     if target.contains("::") {
         let bundle = bundle.ok_or_else(|| format!("Symbolic OID requires --bundle: {target}"))?;
@@ -370,7 +370,7 @@ pub fn resolve_oid_target(target: &str, bundle: Option<&MibBundle>) -> Result<Oi
 }
 
 /// Parses raw hex bytes while tolerating common separators
-/// (common.py:parse_hex_bytes).
+///.
 pub fn parse_hex_bytes(value: &str) -> Result<Vec<u8>, String> {
     let mut normalized = value.trim().to_string();
     if let Some(rest) = normalized.strip_prefix("0x") {
@@ -396,7 +396,7 @@ pub fn parse_hex_bytes(value: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// The v3 user parse + key validation (common.py:_parse_v3_user).
+/// The v3 user parse + key validation.
 fn parse_v3_user(usm: &UsmArgs) -> Result<UsmUser, String> {
     let username = usm
         .username
@@ -447,7 +447,7 @@ fn parse_v3_user(usm: &UsmArgs) -> Result<UsmUser, String> {
 }
 
 /// The v1/v2c security parse with every v3-flag rejection
-/// (common.py:_parse_community_cli_security).
+///.
 fn parse_community_cli_security(
     security: &SecurityArgs,
     context_name: &str,
@@ -472,7 +472,7 @@ fn parse_community_cli_security(
 }
 
 /// The v3-flag-with-community-version rejections shared by the manager,
-/// listener, and decode paths (common.py `_parse_community_cli_security` /
+// listener, and decode paths (common.py `_parse_community_cli_security` /
 /// `parse_listener_cli_security` / `parse_decode_notification_user`).
 fn reject_community_usm_flags(usm: &UsmArgs, version: &str) -> Result<(), String> {
     if usm.username.is_some() {
@@ -504,7 +504,7 @@ fn reject_community_usm_flags(usm: &UsmArgs, version: &str) -> Result<(), String
 }
 
 /// Resolves a secret from the inline flag or the named environment variable
-/// (common.py:_resolve_secret). The user names the variable: `--auth-key-env
+///. The user names the variable: `--auth-key-env
 /// TSNMP_AUTH` reads the passphrase from `$TSNMP_AUTH`.
 fn resolve_secret(
     inline: &Option<String>,
@@ -529,7 +529,7 @@ fn resolve_secret(
     }
 }
 
-/// The local-engine parse (common.py:_parse_local_engine). The usage string is
+/// The local-engine parse. The usage string is
 /// "trap" for the live notifier path and "listener" for the listen command.
 fn parse_local_engine(
     args: &impl HasLocalEngine,

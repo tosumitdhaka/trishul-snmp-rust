@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use common::agent::{FakeAgent, object_logic, scripted_logic};
 use common::transport::{FakeTransport, reply_for, reply_for_with_id, upcast};
-use common::{hex, oid, vb};
+use common::{oid, vb};
 
 use trishul_snmp::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
 use trishul_snmp::codec::pdu::{Pdu, PduKind};
@@ -55,7 +55,7 @@ fn sys_uptime_reply() -> Vec<VarBind> {
     vec![vb(&[1, 3, 6, 1, 2, 1, 1, 3, 0], SnmpValue::TimeTicks(42))]
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dispatcher_retries_then_succeeds() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let transport = FakeTransport::new({
@@ -138,7 +138,7 @@ async fn dispatcher_raises_protocol_error_for_non_response_pdu() {
     assert!(d.issued_request_ids().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dispatcher_raises_after_retry_budget_exhausted() {
     let transport = FakeTransport::new(|_request| vec![]);
     let d = dispatcher(upcast(Arc::clone(&transport)), Duration::from_millis(15), 2);
@@ -153,7 +153,7 @@ async fn dispatcher_raises_after_retry_budget_exhausted() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dispatcher_reuses_same_request_id_across_retries() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let transport = FakeTransport::new({
@@ -179,7 +179,7 @@ async fn dispatcher_reuses_same_request_id_across_retries() {
     assert_eq!(first_id, second_id, "same id across retries");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dispatcher_send_failure_releases_request_id() {
     // A transport whose send always fails.
     let transport: Arc<dyn UdpTransport> = Arc::new(TransportSendFail);
@@ -279,12 +279,7 @@ async fn dispatcher_send_prepared_request_releases_id_on_cancellation() {
         }
     });
     // Wait until the request was sent, then cancel while it waits forever.
-    for _ in 0..100 {
-        if transport.sent_count() >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    transport.wait_for_sent(1).await;
     assert!(transport.sent_count() >= 1, "request must have been sent");
     handle.abort();
     let _ = handle.await;
@@ -703,11 +698,6 @@ fn response_error_status_rejects_unknown_values() {
         err.to_string()
             .contains("Unsupported SNMP error-status value 999")
     );
-}
-
-#[test]
-fn hex_helper_is_available() {
-    assert_eq!(hex("020105"), vec![0x02, 0x01, 0x05]);
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Truncated HMAC stamp/verify, zero-fill semantics (← usm.py:622–645)
+//! Truncated HMAC stamp/verify, zero-fill semantics
 
 use hmac::{Mac, SimpleHmac};
 use md5::Md5;
@@ -151,7 +151,7 @@ fn finalize_mac<M: Mac>(mut mac: M, slices: &[&[u8]], tag_len: usize, out: &mut 
     tag_len
 }
 
-/// Zero-fill semantics are byte-exact (usm.py:640–644): verification zeroes
+/// Zero-fill semantics are byte-exact: verification zeroes
 /// **exactly `tag_len` bytes** at the located offset — not the received
 /// field's length — and compares only the first `tag_len` bytes of the
 /// received value. Consequences to replicate: an over-long received auth field
@@ -159,7 +159,7 @@ fn finalize_mac<M: Mac>(mut mac: M, slices: &[&[u8]], tag_len: usize, out: &mut 
 /// comparison; an under-long field lets zeros spill into the following TLV
 /// (framing altered, MAC fails).
 ///
-/// Computes the truncated HMAC tag over `raw` (usm.py:_compute_auth_tag).
+/// Computes the truncated HMAC tag over `raw`.
 ///
 /// Callers must zero the auth_params placeholder at the located offset before
 /// calling: the MAC input is the full message as given.
@@ -197,7 +197,7 @@ pub(crate) fn stamp_auth_in_place(
 }
 
 /// Send side: the placeholder is exactly `tag_len` zero bytes before splicing
-/// the computed HMAC (usm.py:622–629). Locates the offset itself.
+/// the computed HMAC. Locates the offset itself.
 pub fn stamp_auth(raw: &[u8], key: &[u8], protocol: AuthProtocol) -> Result<Vec<u8>, Error> {
     if !auth_enabled(protocol) {
         return Ok(raw.to_vec());
@@ -214,7 +214,7 @@ pub fn stamp_auth(raw: &[u8], key: &[u8], protocol: AuthProtocol) -> Result<Vec<
     Ok(out)
 }
 
-/// Verification (usm.py:_verify_auth). Returns `Error::Authentication` on
+/// Verification. Returns `Error::Authentication` on
 /// HMAC mismatch via a constant-time comparison of the first `tag_len` bytes.
 /// Uses 3-slice streaming HMAC with zero heap allocations.
 pub fn verify_auth(

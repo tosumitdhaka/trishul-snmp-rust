@@ -1,4 +1,4 @@
-//! AES-CFB 128/192/256, 3DES-EDE, salt rules (← usm.py priv path)
+//! AES-CFB 128/192/256, 3DES-EDE, salt rules
 //!
 //! `priv` is a Rust reserved word, so the file `priv.rs` is declared as the
 //! module `privacy` (see `usm/mod.rs`); the on-disk name matches the
@@ -172,7 +172,7 @@ fn wrap_octet_string_tlv(content: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(writer.into_vec())
 }
 
-/// The localized privacy key length each protocol consumes (usm.py:_priv_key_length).
+/// The localized privacy key length each protocol consumes.
 pub fn priv_key_length(protocol: PrivProtocol) -> Result<usize, Error> {
     Ok(match protocol {
         PrivProtocol::None => {
@@ -187,7 +187,7 @@ pub fn priv_key_length(protocol: PrivProtocol) -> Result<usize, Error> {
     })
 }
 
-/// Extends a LOCALIZED key to `length` octets (usm.py:_extend_localized_key,
+// Extends a LOCALIZED key to `length` octets (usm.py:_extend_localized_key,
 /// draft-blumenthal-aes-usm-04 §3.1.2.2). A key already at/above the target is
 /// truncated; a shorter key is extended by appending `H(buffer)` where the
 /// hash input is the whole buffer built so far (`Kul || H(Kul) || H(Kul||…)`).
@@ -304,7 +304,7 @@ pub(crate) fn localized_priv_key_from_ku(
 }
 
 /// Derives the localized privacy key for a passphrase and protocol
-/// (usm.py:_localize_priv_key_* + _priv_key).
+///.
 pub fn localized_priv_key(
     passphrase: &[u8],
     engine_id: &[u8],
@@ -409,14 +409,14 @@ pub fn aes_cfb_decrypt(
     aes_cfb_dispatch(key, ciphertext, boots, time, salt, key_length, true)
 }
 
-/// 8-octet random salt (RFC 3826; usm.py:os.urandom(8)).
+/// 8-octet random salt).
 pub fn fresh_aes_salt(rng: &dyn Rng) -> [u8; 8] {
     let mut salt = [0u8; 8];
     rng.fill_bytes(&mut salt);
     salt
 }
 
-/// CBC (3DES) salt with the first-octet change rule (usm.py:_fresh_cbc_salt,
+// CBC (3DES) salt with the first-octet change rule (usm.py:_fresh_cbc_salt,
 /// lines 955–969): if the random first octet equals the previous message's,
 /// XOR it with 0x01 so the IV (pre-IV XOR salt) cannot be reused.
 pub fn fresh_cbc_salt(rng: &dyn Rng, last_first_octet: &mut Option<u8>) -> [u8; 8] {
@@ -431,7 +431,7 @@ pub fn fresh_cbc_salt(rng: &dyn Rng, last_first_octet: &mut Option<u8>) -> [u8; 
     salt
 }
 
-/// PKCS#7 padding to an 8-octet block (the draft's CBC scheme; usm.py pads
+// PKCS#7 padding to an 8-octet block (the draft's CBC scheme; usm.py pads
 /// via `cryptography`'s PKCS7(64)).
 fn pkcs7_pad(data: &[u8]) -> Vec<u8> {
     let pad_len = 8 - (data.len() % 8);
@@ -477,7 +477,7 @@ fn cbc_ede_decrypt_with_cipher(cipher: &TdesEde3, iv: &[u8; 8], data: &[u8]) -> 
 
 /// 3DES-EDE encrypt: the 32-octet key material splits into a 24-octet 3DES
 /// key and an 8-octet pre-IV; `iv = pre-IV XOR salt`; PKCS#7 padded
-/// (usm.py:_encrypt_3des_ede).
+///.
 pub fn tripledes_encrypt(
     key_material: &[u8; 32],
     plaintext: &[u8],
@@ -523,7 +523,7 @@ fn xor8(a: &[u8], b: &[u8; 8]) -> [u8; 8] {
 }
 
 /// The BER extent of `data`: tag(1) + length header + declared content
-/// (usm.py:_ber_extent). `None` when `data` does not begin with a well-formed
+///. `None` when `data` does not begin with a well-formed
 /// definite-length header.
 pub fn ber_extent(data: &[u8]) -> Option<usize> {
     if data.is_empty() {

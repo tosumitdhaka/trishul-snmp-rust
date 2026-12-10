@@ -152,7 +152,7 @@ async fn manager_retries_once_after_recovery_report() {
     assert!(model.take_recovery().is_none(), "recovery consumed");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn manager_recovery_report_without_adoption_is_swallowed() {
     // A REPORT that is NOT a notInTimeWindows report must not trigger recovery:
     // it is skipped like any other stray datagram, and the request times out.
@@ -237,7 +237,7 @@ async fn manager_second_report_on_retry_propagates() {
     assert!(model.take_recovery().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn manager_timeout_propagates_without_recovery() {
     // No REPORT at all: the request times out and nothing is retried.
     let transport = FakeTransport::new(|_request| vec![]);
@@ -274,12 +274,6 @@ async fn recovery_adopts_engine_state_from_report() {
     let view = trishul_snmp::codec::v3::decode_v3_message(&retried).unwrap();
     assert_eq!(view.usm_params.engine_boots, i64::from(REPORT_BOOTS));
     assert_eq!(view.usm_params.engine_time, i64::from(REPORT_TIME));
-}
-
-#[test]
-fn helper_surface_compiles() {
-    let _ = SnmpVersion::V3;
-    let _: Vec<u8> = ENGINE_ID.to_vec();
 }
 
 // ── walk / notifier recovery (review batch) ─────────────────────────────────
@@ -434,7 +428,7 @@ async fn v3notifier_send_inform_retries_immediately_on_report_error() {
     assert_ne!(ids[0], ids[1]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn v3notifier_send_inform_unrelated_errors_propagate_without_retry() {
     // Re-spec of test_engine_recovery.py:243–263: the typed dispatcher only
     // surfaces EngineRecovery after the model adopted the REPORT, so a

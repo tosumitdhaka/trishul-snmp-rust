@@ -20,14 +20,23 @@ const TAG_TIMETICKS: u8 = 0x43;
 /// SNMP PDU kinds, one per wire tag 0xA0-0xA8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PduKind {
+    /// GetRequest-PDU (0xA0).
     GetRequest,
+    /// GetNextRequest-PDU (0xA1).
     GetNextRequest,
+    /// Response-PDU (0xA2).
     Response,
+    /// SetRequest-PDU (0xA3).
     SetRequest,
+    /// SNMPv1 Trap-PDU (0xA4).
     Trap,
+    /// GetBulkRequest-PDU (0xA5).
     GetBulkRequest,
+    /// InformRequest-PDU (0xA6).
     InformRequest,
+    /// SNMPv2-Trap-PDU (0xA7).
     SnmpV2Trap,
+    /// Report-PDU (0xA8).
     Report,
 }
 
@@ -61,12 +70,19 @@ impl PduKind {
 /// Standard (non-Bulk, non-v1-Trap) PDU kinds sharing `(request_id, error_status, error_index)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StandardPduKind {
+    /// GetRequest-PDU (0xA0).
     GetRequest,
+    /// GetNextRequest-PDU (0xA1).
     GetNextRequest,
+    /// Response-PDU (0xA2).
     Response,
+    /// SetRequest-PDU (0xA3).
     SetRequest,
+    /// InformRequest-PDU (0xA6).
     InformRequest,
+    /// SNMPv2-Trap-PDU (0xA7).
     SnmpV2Trap,
+    /// Report-PDU (0xA8).
     Report,
 }
 
@@ -109,22 +125,33 @@ pub struct V1TrapFields {
 pub enum Pdu {
     /// Standard request/response/notification/report PDU.
     Standard {
+        /// PDU tag kind.
         kind: StandardPduKind,
+        /// Request identifier.
         request_id: i32,
+        /// Error status code.
         error_status: i32,
+        /// 1-based varbind index of an error, or 0.
         error_index: i32,
+        /// Variable bindings.
         varbinds: Vec<VarBind>,
     },
     /// SNMPv2c/v3 GetBulkRequest-PDU (0xA5).
     Bulk {
+        /// Request identifier.
         request_id: i32,
+        /// Number of non-repeating leading varbinds.
         non_repeaters: i32,
+        /// Maximum repetitions for each repeating varbind.
         max_repetitions: i32,
+        /// Variable bindings.
         varbinds: Vec<VarBind>,
     },
     /// SNMPv1 Trap-PDU (0xA4).
     V1Trap {
+        /// SNMPv1 trap header fields.
         fields: V1TrapFields,
+        /// Variable bindings.
         varbinds: Vec<VarBind>,
     },
 }
@@ -510,4 +537,73 @@ pub fn decode_pdu(data: &[u8]) -> Result<Pdu, ProtocolError> {
 pub fn response_error_status(status: i32) -> Result<ErrorStatus, ProtocolError> {
     ErrorStatus::from_raw(status)
         .ok_or_else(|| ProtocolError::new(format!("Unsupported SNMP error-status value {status}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::types::oid::Oid;
+    use crate::types::value::SnmpValue;
+
+    #[test]
+    fn pdu_standard_bulk_and_v1_trap_roundtrip() {
+        let oid = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap();
+        let std_pdu = Pdu::standard(
+            StandardPduKind::GetRequest,
+            42,
+            vec![VarBind::new(oid.clone(), SnmpValue::Null)],
+        );
+        let buf = encode_pdu(&std_pdu).unwrap();
+        let decoded = decode_pdu(&buf).unwrap();
+        assert_eq!(decoded, std_pdu);
+
+        let bulk_pdu = Pdu::bulk(77, 1, 10, vec![VarBind::new(oid.clone(), SnmpValue::Null)]);
+        let buf = encode_pdu(&bulk_pdu).unwrap();
+        let decoded_bulk = decode_pdu(&buf).unwrap();
+        assert_eq!(decoded_bulk, bulk_pdu);
+        assert_eq!(decoded_bulk.error_status(), 1);
+        assert_eq!(decoded_bulk.error_index(), 10);
+
+        let trap = Pdu::v1_trap(
+            V1TrapFields {
+                enterprise: Oid::from_arcs(&[1, 3, 6, 1, 4, 1, 999]).unwrap(),
+                agent_addr: Ipv4Addr::new(192, 0, 2, 1),
+                generic_trap: 6,
+                specific_trap: 42,
+                timestamp: 12345,
+            },
+            vec![VarBind::new(oid, SnmpValue::Integer(7))],
+        );
+        let buf = encode_pdu(&trap).unwrap();
+        let decoded_trap = decode_pdu(&buf).unwrap();
+        assert_eq!(decoded_trap, trap);
+    }
+
+    #[test]
+    fn decode_pdu_rejects_trailing_bytes_and_unknown_tag() {
+        let oid = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+        let pdu = Pdu::standard(
+            StandardPduKind::GetNextRequest,
+            1,
+            vec![VarBind::new(oid, SnmpValue::Null)],
+        );
+        let mut buf = encode_pdu(&pdu).unwrap();
+        buf.push(0x00);
+        assert!(decode_pdu(&buf).is_err());
+
+        assert!(decode_pdu(&[0xBF, 0x00]).is_err());
+    }
+
+    #[test]
+    fn response_error_status_maps_valid_and_rejects_invalid() {
+        assert_eq!(response_error_status(0).unwrap(), ErrorStatus::NoError);
+        assert_eq!(
+            response_error_status(18).unwrap(),
+            ErrorStatus::InconsistentName
+        );
+        assert!(response_error_status(19).is_err());
+        assert!(response_error_status(-1).is_err());
+    }
 }

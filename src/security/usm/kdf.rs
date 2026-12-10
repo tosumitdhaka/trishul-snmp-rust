@@ -1,4 +1,4 @@
-//! Ku/localize, RFC 3414 §2.6 + RFC 7860 §2.2 (← usm.py:499–953 KDF region)
+//! Ku/localize, RFC 3414 §2.6 + RFC 7860 §2.2
 
 use hmac::{Mac, SimpleHmac};
 use md5::Md5;
@@ -112,7 +112,7 @@ pub fn auth_enabled(protocol: AuthProtocol) -> bool {
 }
 
 /// RFC 3414 §2.6 step 1: engine-independent user key Ku — hash *password*
-/// repeated into a 1 MiB buffer (usm.py:_password_to_ku).
+/// repeated into a 1 MiB buffer.
 pub fn password_to_ku(password: &[u8], protocol: AuthProtocol) -> Zeroizing<Vec<u8>> {
     if protocol == AuthProtocol::None {
         return Zeroizing::new(Vec::new());
@@ -144,7 +144,7 @@ where
 }
 
 /// RFC 3414 §2.6 step 2 / RFC 7860 §2.2: localized key
-/// `Kul = H(Ku || engine_id || Ku)` (usm.py:_localize_key).
+/// `Kul = H(Ku || engine_id || Ku)`.
 ///
 /// No caching here — the model's state cache owns caching.
 pub fn localize_key(
@@ -173,7 +173,7 @@ pub fn plain_digest(data: &[u8], protocol: AuthProtocol) -> Vec<u8> {
     dispatch_digest!(protocol, Vec::new(), digest_slices(&[data]))
 }
 
-/// The full HMAC digest over `msg` with the localized `key` (usm.py:_compute_auth_tag).
+/// The full HMAC digest over `msg` with the localized `key`.
 pub fn hmac_digest(key: &[u8], msg: &[u8], protocol: AuthProtocol) -> Vec<u8> {
     let mut out = [0u8; 64];
     let len = hmac_digest_slices_into(key, &[msg], protocol, &mut out);

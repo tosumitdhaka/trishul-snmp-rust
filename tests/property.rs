@@ -345,3 +345,163 @@ fn tripledes_truncated_valid_ciphertext_never_panics() {
         let _ = tripledes_decrypt(&material, &ct[..len], &salt);
     }
 }
+
+fn varbinds_strategy() -> impl Strategy<Value = Vec<VarBind>> {
+    let vb_strat = (oid_strategy(), snmp_value_strategy()).prop_map(|(o, v)| VarBind::new(o, v));
+    prop::collection::vec(vb_strat, 0..6)
+}
+
+fn pdu_strategy() -> impl Strategy<Value = Pdu> {
+    let std_kinds = prop_oneof![
+        Just(trishul_snmp::codec::pdu::StandardPduKind::GetRequest),
+        Just(trishul_snmp::codec::pdu::StandardPduKind::GetNextRequest),
+        Just(trishul_snmp::codec::pdu::StandardPduKind::SetRequest),
+        Just(trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap),
+        Just(trishul_snmp::codec::pdu::StandardPduKind::InformRequest),
+    ];
+    prop_oneof![
+        (std_kinds, 1..=i32::MAX, varbinds_strategy())
+            .prop_map(|(kind, req_id, vbs)| { Pdu::standard(kind, req_id, vbs) }),
+        (1..=i32::MAX, 0..=18i32, 0..=6i32, varbinds_strategy())
+            .prop_map(|(req_id, status, idx, vbs)| { Pdu::response(req_id, status, idx, vbs) }),
+        (1..=i32::MAX, 0..=4i32, 0..=25i32, varbinds_strategy()).prop_map(
+            |(req_id, non_rep, max_rep, vbs)| { Pdu::bulk(req_id, non_rep, max_rep, vbs) }
+        ),
+        (
+            oid_strategy(),
+            any::<[u8; 4]>(),
+            0..=6u8,
+            0..=1000i32,
+            any::<u32>(),
+            varbinds_strategy(),
+        )
+            .prop_map(|(enterprise, addr, generic, specific, ts, vbs)| {
+                Pdu::v1_trap(
+                    trishul_snmp::codec::pdu::V1TrapFields {
+                        enterprise,
+                        agent_addr: Ipv4Addr::from(addr),
+                        generic_trap: generic,
+                        specific_trap: specific,
+                        timestamp: ts,
+                    },
+                    vbs,
+                )
+            }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    #[test]
+    fn oid_display_and_parse_round_trip(oid in oid_strategy()) {
+        let s = oid.display();
+        prop_assert_eq!(Oid::parse(&s).unwrap(), oid);
+    }
+
+    #[test]
+    fn pdu_round_trip_and_prefix_truncation_fails(pdu in pdu_strategy()) {
+        let encoded = trishul_snmp::codec::pdu::encode_pdu(&pdu).unwrap();
+        prop_assert_eq!(decode_pdu(&encoded).unwrap(), pdu);
+        for cut in 0..encoded.len() {
+            prop_assert!(decode_pdu(&encoded[..cut]).is_err());
+        }
+    }
+
+    #[test]
+    fn snmp_message_round_trip_and_prefix_truncation_fails(
+        v2c in any::<bool>(),
+        community in prop::collection::vec(any::<u8>(), 1..24),
+        req_id in 1..=i32::MAX,
+        vb_oid in oid_strategy(),
+        vb_val in snmp_value_strategy(),
+    ) {
+        let version = if v2c {
+            trishul_snmp::codec::message::SnmpVersion::V2c
+        } else {
+            trishul_snmp::codec::message::SnmpVersion::V1
+        };
+        let msg = trishul_snmp::codec::message::SnmpMessage {
+            version,
+            community,
+            pdu: Pdu::response(
+                req_id,
+                0,
+                0,
+                vec![VarBind::new(vb_oid, vb_val)],
+            ),
+        };
+        let is_v1_forbidden = !v2c && matches!(
+            msg.pdu.varbinds()[0].value,
+            SnmpValue::Counter64(_)
+                | SnmpValue::NoSuchObject
+                | SnmpValue::NoSuchInstance
+                | SnmpValue::EndOfMibView
+        );
+        let encoded = trishul_snmp::codec::message::encode_message(&msg).unwrap();
+        if is_v1_forbidden {
+            prop_assert!(decode_message(&encoded).is_err());
+        } else {
+            prop_assert_eq!(decode_message(&encoded).unwrap(), msg);
+        }
+        for cut in 0..encoded.len() {
+            prop_assert!(decode_message(&encoded[..cut]).is_err());
+        }
+    }
+
+    #[test]
+    fn usm_auth_priv_round_trip_and_bit_flip_rejection(
+        req_id in 1..=i32::MAX,
+        vb_oid in oid_strategy(),
+        vb_val in snmp_value_strategy(),
+        flip_idx in any::<usize>(),
+        flip_bit in 0..8u8,
+    ) {
+        let user = UsmUser::new(
+            "simulator".to_string(),
+            AuthProtocol::Sha256,
+            AuthKey::passphrase(b"authpassword12345".to_vec()),
+            PrivProtocol::Aes128,
+            PrivKey::passphrase(b"privpassword12345".to_vec()),
+        )
+        .unwrap();
+        let eid = vec![0x80, 0x00, 0x00, 0x01, 0x02];
+        let clock = Arc::new(common::fake::FakeClock::new(
+            std::time::Duration::from_secs(10),
+            1_700_000_000,
+        ));
+        let sender = UsmModel::new(
+            user.clone(),
+            Vec::new(),
+            None,
+            Arc::clone(&clock) as Arc<dyn trishul_snmp::time::Clock>,
+            Arc::new(common::fake::CounterRng::new(11)),
+        );
+        sender.adopt_engine_state(eid.clone(), 2, 500);
+
+        let receiver = UsmModel::new(
+            user,
+            Vec::new(),
+            None,
+            clock,
+            Arc::new(common::fake::CounterRng::new(17)),
+        );
+        receiver.adopt_engine_state(eid, 2, 500);
+
+        let pdu = Pdu::response(
+            req_id,
+            0,
+            0,
+            vec![VarBind::new(vb_oid, vb_val)],
+        );
+        let mut wire = sender.wrap_pdu(&pdu).unwrap();
+        let outcome = receiver.unwrap_message(&wire);
+        prop_assert!(matches!(outcome, trishul_snmp::security::UnwrapOutcome::Ok(ref got) if got == &pdu));
+
+        // Flipping any bit in the authenticated datagram must never yield Ok.
+        let idx = flip_idx % wire.len();
+        wire[idx] ^= 1u8 << flip_bit;
+        let tampered = receiver.unwrap_message(&wire);
+        prop_assert!(!matches!(tampered, trishul_snmp::security::UnwrapOutcome::Ok(_)));
+    }
+}

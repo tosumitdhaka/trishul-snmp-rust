@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "crates/tsnmp", "benchmarks/tsnmp-bench"]
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -8,7 +9,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/tosumitdhaka/trishul-snmp-rust"
-homepage = "https://github.com/tosumitdhaka/trishul-snmp-rust"
 documentation = "https://docs.rs/trishul-snmp"
 
 [package]
@@ -19,7 +19,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Async SNMP toolkit: manager, notifications, read-only responder, MIB enrichment"
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 readme = "README.md"
 keywords = ["snmp", "network", "monitoring", "mib", "usm"]
@@ -35,6 +34,7 @@ exclude = [
     "docs/plan.md",
     "docs/release.md",
     "docs/plans/",
+    "fuzz/",
     "fixtures/wire-golden/generate.py",
     "fixtures/3des-datagram/generate.py",
 ]
@@ -120,7 +120,7 @@ tracing = { version = "0.1", optional = true }
 [dev-dependencies]
 rasn = "0.28"
 proptest = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 serde_json = "1"
 

@@ -79,7 +79,12 @@ impl From<std::io::Error> for TransportError {
 pub enum BundleError {
     /// A module or bundle artifact is structurally invalid, with its path.
     #[error("bundle validation failed: {message} (path: {path})")]
-    Validation { path: String, message: String },
+    Validation {
+        /// Path to the invalid bundle file.
+        path: String,
+        /// Validation failure message.
+        message: String,
+    },
     /// The bundle could not be loaded.
     #[error("bundle load failed: {0}")]
     Load(String),
@@ -129,7 +134,10 @@ pub enum Error {
     Transport(#[from] TransportError),
     /// Retries exhausted.
     #[error("request timed out after {attempts} attempt(s)")]
-    Timeout { attempts: u32 },
+    Timeout {
+        /// Total transmission attempts made.
+        attempts: u32,
+    },
     /// HMAC mismatch; `Debug` never contains key material.
     #[error("authentication failed")]
     Authentication,
@@ -138,7 +146,12 @@ pub enum Error {
     EngineRecovery(EngineReport),
     /// A walk terminated early on an error response.
     #[error("walk aborted: {} at index {index}", status.label())]
-    WalkAborted { status: ErrorStatus, index: u32 },
+    WalkAborted {
+        /// Error status returned by the agent.
+        status: ErrorStatus,
+        /// 1-based varbind index.
+        index: u32,
+    },
     /// Bundle loading or validation failure.
     #[error(transparent)]
     Bundle(#[from] BundleError),
@@ -148,4 +161,53 @@ pub enum Error {
     /// Constructor or argument validation failure.
     #[error("invalid input: {0}")]
     InvalidInput(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn protocol_error_display_with_and_without_offset() {
+        let plain = ProtocolError::new("bad tag");
+        assert_eq!(plain.offset, None);
+        assert_eq!(plain.to_string(), "protocol error: bad tag");
+
+        let at = ProtocolError::at(12, "truncated");
+        assert_eq!(at.offset, Some(12));
+        assert_eq!(at.to_string(), "protocol error at offset 12: truncated");
+    }
+
+    #[test]
+    fn transport_error_preserves_io_source_and_clones() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        let err = TransportError::from(io_err);
+        let cloned = err.clone();
+        assert!(cloned.to_string().contains("reset"));
+        assert!(cloned.source().is_some());
+        assert_eq!(
+            TransportError::Timeout.to_string(),
+            "SNMP request timed out waiting for a response"
+        );
+    }
+
+    #[test]
+    fn error_variants_format_cleanly() {
+        let timeout = Error::Timeout { attempts: 3 };
+        assert_eq!(timeout.to_string(), "request timed out after 3 attempt(s)");
+
+        let aborted = Error::WalkAborted {
+            status: ErrorStatus::GenErr,
+            index: 2,
+        };
+        assert_eq!(aborted.to_string(), "walk aborted: gen_err at index 2");
+
+        let auth = Error::Authentication;
+        assert_eq!(auth.to_string(), "authentication failed");
+
+        let invalid = Error::InvalidInput("bad arg".to_string());
+        assert_eq!(invalid.to_string(), "invalid input: bad arg");
+    }
 }

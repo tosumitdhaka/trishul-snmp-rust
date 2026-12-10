@@ -1,4 +1,4 @@
-//! v1/v2c SnmpMessage (← message.py)
+//! v1/v2c SnmpMessage
 
 use crate::codec::pdu::{Pdu, PduKind, decode_pdu_at, write_pdu};
 use crate::codec::types_codec::{decode_signed_content, write_signed_tlv};
@@ -73,13 +73,13 @@ pub fn encode_message_parts(
     Ok(writer.into_vec())
 }
 
-/// Encodes a v1/v2c message to BER bytes (← message.py:encode_message).
+/// Encodes a v1/v2c message to BER bytes.
 pub fn encode_message(message: &SnmpMessage) -> Result<Vec<u8>, ProtocolError> {
     encode_message_parts(message.version, &message.community, &message.pdu)
 }
 
 /// Decodes a BER-encoded v1/v2c message using a single-pass zero-copy slice
-/// decoder with trailing-content rejection (← message.py:decode_message, §5.3a).
+/// decoder with trailing-content rejection.
 pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
     let content = expect_tlv_exact(data, TAG_SEQUENCE, "SNMP message SEQUENCE")?;
 

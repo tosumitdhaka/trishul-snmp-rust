@@ -1,14 +1,14 @@
 //! SnmpResponder — v1/v2c/v3 read-only responder and simulator
-//! (← responder/server.py; v1 and v3 answer paths are Rust extensions over
+//! (
 //! the reference's v2c-only `V2cResponder` — docs/architecture.md §8).
 //!
-//! The receive loop follows the Phase 5 listener design: a synchronous
+// The receive loop follows the Phase 5 listener design: a synchronous
 //! per-datagram handler running under `catch_unwind` so a panic cannot kill
 //! the loop, with replies moved back into the loop for the (async) send.
 //! Decode/build/encode failures are per-datagram drops — exactly the
-//! reference's `continue` behavior (server.py:131–152); a transport failure
+//! reference's `continue` behavior; a transport failure
 //! on the reply send surfaces out of `serve()` like the reference's re-raise
-//! (server.py:115–122).
+//!.
 
 use crate::util::MutexExt;
 use std::collections::VecDeque;
@@ -59,9 +59,9 @@ pub use crate::responder::sources::{
     CallbackObjectSource, InMemoryObjectSource, ObjectInput, ObjectValue, ResponderSource,
 };
 
-/// The responder's default GETBULK repetition cap (server.py:33).
+/// The responder's default GETBULK repetition cap.
 const DEFAULT_MAX_BULK_REPETITIONS: u32 = 1000;
-/// The responder's default maximum encoded response size (server.py:34).
+/// The responder's default maximum encoded response size.
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 65535;
 /// The RFC 3414 §3.2 step-8 time-window half-width: a request's
 /// msgAuthoritativeEngineTime must be within ±150 s of the local
@@ -102,11 +102,11 @@ pub struct ResponderConfig {
     /// MIB bundle resolving symbolic `objects`/`set_object` targets.
     #[cfg(feature = "mib")]
     pub bundle: Option<MibBundle>,
-    /// GETBULK repetition cap (server.py:33; a huge wire value never drives
+    // GETBULK repetition cap (server.py:33; a huge wire value never drives
     /// more than this).
     pub max_bulk_repetitions: u32,
     /// Maximum encoded response size; GETBULK responses are truncated to fit
-    /// (RFC 3416 §4.2.3, server.py:34).
+    ///.
     pub max_response_bytes: usize,
     /// Clock seam (engine-time anchors for the v3 answer path).
     pub clock: Arc<dyn Clock>,
@@ -257,7 +257,7 @@ impl V3Responder {
     }
 }
 
-/// Async read-only SNMP responder and simulator (← responder/server.py).
+/// Async read-only SNMP responder and simulator.
 ///
 /// Binds over [`UdpServer`]; `serve` drives the receive loop with per-datagram
 /// error isolation. Answers GET/GETNEXT (v1 and v2c/v3) and GETBULK (v2c/v3)
@@ -286,7 +286,7 @@ pub struct SnmpResponder {
 
 impl SnmpResponder {
     /// Binds the responder socket (port 0 = ephemeral) and validates the
-    /// config (server.py:47–75 constructor validation).
+    /// config.
     pub async fn bind(config: ResponderConfig) -> Result<Self, Error> {
         if config.max_response_bytes < 1 {
             return Err(Error::InvalidInput(
@@ -362,7 +362,7 @@ impl SnmpResponder {
         self.local_addr
     }
 
-    /// The active lookup source (server.py:94–96 `source` property).
+    /// The active lookup source.
     #[must_use]
     pub fn source(&self) -> &Arc<dyn ResponderSource> {
         &self.source
@@ -402,13 +402,13 @@ impl SnmpResponder {
             .collect()
     }
 
-    /// Sets an object on the default in-memory source (server.py:157–159).
+    /// Sets an object on the default in-memory source.
     pub fn set_object(&self, target: impl IntoTarget, value: ObjectValue) -> Result<Oid, Error> {
         self.require_in_memory()?.set_object(target, value)
     }
 
     /// Sets multiple objects on the default in-memory source
-    /// (server.py:161–163).
+    ///.
     pub fn set_objects(&self, objects: Vec<ObjectInput>) -> Result<Vec<Oid>, Error> {
         self.require_in_memory()?.set_objects(objects)
     }
@@ -418,13 +418,13 @@ impl SnmpResponder {
         self.require_in_memory()?.delete_object(target)
     }
 
-    /// Clears all objects on the default in-memory source (server.py:165–167).
+    /// Clears all objects on the default in-memory source.
     pub fn clear_objects(&self) -> Result<(), Error> {
         self.require_in_memory()?.clear();
         Ok(())
     }
 
-    /// The in-memory source handle (server.py:169–172 `_require_in_memory_source`);
+    /// The in-memory source handle;
     /// the reference raises `TypeError` here, mapped to `InvalidInput`.
     fn require_in_memory(&self) -> Result<&Arc<InMemoryObjectSource>, Error> {
         self.in_memory.as_ref().ok_or_else(|| {
@@ -434,7 +434,7 @@ impl SnmpResponder {
 
     /// Serves up to `count` requests, or runs until the responder is closed
     /// (dropped or [`SnmpResponder::close`]) when `count` is 0
-    /// (server.py:108–122 `serve`).
+    ///.
     ///
     /// The reference rejects a negative `count`; `usize` makes that
     /// unrepresentable. Returns the number of handled requests.
@@ -498,12 +498,12 @@ impl SnmpResponder {
         Ok(handled)
     }
 
-    /// Serves requests until the responder is closed (server.py:124–126).
+    /// Serves requests until the responder is closed.
     pub async fn serve_forever(&self) -> Result<usize, Error> {
         self.serve(0).await
     }
 
-    /// Signals the serve loop to stop (server.py:103–106 `close`).
+    /// Signals the serve loop to stop.
     pub fn close(&self) {
         let _ = self.cancel.send(true);
     }
@@ -521,7 +521,7 @@ impl SnmpResponder {
         }
     }
 
-    /// The v1/v2c path (server.py:128–155): decode, community filter, answer,
+    /// The v1/v2c path: decode, community filter, answer,
     /// encode. Every failure is a per-datagram drop.
     fn handle_community(&self, datagram: &ReceivedDatagram) -> DatagramOutcome {
         let message = match decode_message(&datagram.data) {
@@ -671,7 +671,7 @@ impl SnmpResponder {
     // ── PDU answering (shared by v1/v2c/v3) ────────────────────────────────
 
     /// Builds the RESPONSE PDU for a request, or `None` for PDU kinds the
-    /// responder does not answer (server.py:207–236). `v1` selects RFC 1157
+    /// responder does not answer. `v1` selects RFC 1157
     /// semantics: `noSuchName` instead of v2 exception values, `readOnly`
     /// instead of `notWritable`.
     fn build_response_pdu(&self, request_pdu: &Pdu, v1: bool) -> Option<Pdu> {
@@ -761,7 +761,7 @@ impl SnmpResponder {
         SnmpValue::NoSuchObject
     }
 
-    /// One GETNEXT answer (server.py:260–265): the successor pair, or
+    /// One GETNEXT answer: the successor pair, or
     /// `endOfMibView` at the requested OID.
     fn lookup_next_varbind(&self, oid: &Oid) -> VarBind {
         match self.source.lookup_next(oid) {
@@ -770,7 +770,7 @@ impl SnmpResponder {
         }
     }
 
-    /// GETBULK repetition expansion (server.py:267–306), verbatim: the
+    /// GETBULK repetition expansion, verbatim: the
     /// non-repeaters are answered once; each repeater column advances until it
     /// exhausts (`endOfMibView` is emitted exactly once per frozen column);
     /// total repetition work is clamped to the configured cap.
@@ -822,9 +822,9 @@ impl SnmpResponder {
     }
 
     /// Encodes the response, truncating a GETBULK response to
-    /// `max_response_bytes` by halving trailing varbinds (server.py:187–205;
+    // `max_response_bytes` by halving trailing varbinds (server.py:187–205;
     /// RFC 3416 §4.2.3 — never a tooBig error). An unencodable value drops
-    /// the response (server.py:144–152).
+    /// the response.
     fn encode_response(
         &self,
         request_kind: PduKind,

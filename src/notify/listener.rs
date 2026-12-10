@@ -55,11 +55,16 @@ const MAX_ENGINE_TIME: u32 = (1 << 31) - 1;
 #[derive(Clone)]
 pub enum ListenerAuth {
     /// v1/v2c community allow-list (`None` allows any community; `Some(vec![])` is rejected).
-    V2c { communities: Option<Vec<Vec<u8>>> },
+    V2c {
+        /// Allowed communities (`None` allows any community).
+        communities: Option<Vec<Vec<u8>>>,
+    },
     /// SNMPv3 USM authentication/privacy.
     #[cfg(feature = "v3")]
     V3 {
+        /// USM user credentials.
         user: UsmUser,
+        /// Local authoritative engine identity.
         local_engine: UsmLocalEngine,
     },
 }

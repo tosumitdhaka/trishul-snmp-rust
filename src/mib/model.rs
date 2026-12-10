@@ -1,17 +1,17 @@
 //! Serde types for the compiled-JSON bundle format (schema 1.1)
-//! (← mib/models.py + registry.py:305–587)
+//!
 //!
 //! The compiled-JSON format is the tsmi/trishul-smi contract: a module JSON
 //! file carrying `module`/`language`/`imports`/`objects`/`notifications`/
 //! `types`/`module_metadata`, plus the optional `manifest.json` and
 //! `oid_index.json` sidecars (loader.rs). The reference's `isinstance`
-//! normalization (registry.py:305–587) collapses into typed `Deserialize` —
+//! normalization collapses into typed `Deserialize` —
 //! a wrong field type fails serde and becomes a [`BundleError`]. The checks
 //! that encode policy rather than shape stay explicit: the `schema_version`
 //! gate, the producer check, the `oid_path`/`oid` consistency rule, and the
 //! required non-empty string fields.
 //!
-//! Field-level leniency mirrors registry.py: `language`/`producer_version`/
+// Field-level leniency mirrors registry.py: `language`/`producer_version`/
 //! `generated_at`/`nodetype` are coerced to strings when present (non-strings
 //! become `None`/the default), while `syntax`/`max_access`/`status`/… are
 //! strict (a present non-string is an error).
@@ -24,12 +24,12 @@ use serde::Deserialize;
 use crate::error::BundleError;
 use crate::types::oid::Oid;
 
-/// The producer that generates supported bundles (registry.py:19).
+/// The producer that generates supported bundles.
 pub(crate) const SUPPORTED_PRODUCER: &str = "trishul-smi";
-/// The newest accepted schema version (registry.py:20).
+/// The newest accepted schema version.
 pub(crate) const SUPPORTED_SCHEMA_VERSION: &str = "1.1";
 
-/// Structured reference to another retained symbol (models.py:12–21).
+/// Structured reference to another retained symbol.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct MibMemberRef {
     /// The referenced module name.
@@ -39,14 +39,14 @@ pub struct MibMemberRef {
 }
 
 impl MibMemberRef {
-    /// `MODULE::symbol` form (models.py:19–21).
+    /// `MODULE::symbol` form.
     #[must_use]
     pub fn symbolic(&self) -> String {
         format!("{}::{}", self.module, self.object)
     }
 }
 
-/// Normalized object or notification record (models.py:24–47).
+/// Normalized object or notification record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MibNode {
     /// The owning module name.
@@ -89,14 +89,14 @@ pub struct MibNode {
 }
 
 impl MibNode {
-    /// `MODULE::name` form (models.py:45–47).
+    /// `MODULE::name` form.
     #[must_use]
     pub fn symbolic(&self) -> String {
         format!("{}::{}", self.module, self.name)
     }
 }
 
-/// Normalized textual-convention record (models.py:50–61).
+/// Normalized textual-convention record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MibTypeRecord {
     /// The owning module name.
@@ -115,7 +115,7 @@ pub struct MibTypeRecord {
     pub constraints: Option<serde_json::Value>,
 }
 
-/// Normalized module payload (models.py:63–80).
+/// Normalized module payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MibModuleRecord {
     /// The module name.
@@ -143,14 +143,14 @@ pub struct MibModuleRecord {
 }
 
 impl MibModuleRecord {
-    /// Objects and notifications in one iterator (models.py:79–80).
+    /// Objects and notifications in one iterator.
     pub fn iter_nodes(&self) -> impl Iterator<Item = &MibNode> {
         self.objects.values().chain(self.notifications.values())
     }
 }
 
 /// Raw node fields as they appear in a module JSON `objects`/`notifications`
-/// map (registry.py:331–407).
+/// map.
 #[derive(Debug, Deserialize)]
 struct RawNode {
     #[serde(default)]
@@ -184,7 +184,7 @@ struct RawNode {
 }
 
 /// Raw textual-convention fields as they appear in a module JSON `types` map
-/// (registry.py:409–442).
+///.
 #[derive(Debug, Deserialize)]
 struct RawType {
     class: String,
@@ -199,7 +199,7 @@ struct RawType {
 }
 
 /// Raw module payload as it appears in a module JSON file
-/// (registry.py:541–587). The collection fields (`imports`/`objects`/
+///. The collection fields (`imports`/`objects`/
 /// `notifications`/`types`) are intentionally absent here: presence vs
 /// present-`null` matters for them (see [`normalize_module_payload`]), and
 /// serde's `Option` cannot distinguish the two, so they are read directly
@@ -221,7 +221,7 @@ struct RawModule {
     module_metadata: Option<serde_json::Value>,
 }
 
-/// Builds a `BundleError::Validation` for `path` (← `errors.py`'s
+/// Builds a `BundleError::Validation` for `path` (
 /// `BundleValidationError` message-plus-path shape).
 fn validation(path: &Path, message: impl Into<String>) -> BundleError {
     BundleError::Validation {
@@ -230,7 +230,7 @@ fn validation(path: &Path, message: impl Into<String>) -> BundleError {
     }
 }
 
-/// Parses a dotted numeric version into a comparable tuple (registry.py:23–28).
+/// Parses a dotted numeric version into a comparable tuple.
 fn schema_version_key(value: &str) -> Option<Vec<u32>> {
     if value.is_empty() {
         return None;
@@ -246,7 +246,7 @@ fn schema_version_key(value: &str) -> Option<Vec<u32>> {
 }
 
 /// Validates an artifact's `schema_version` against the supported maximum
-/// (registry.py:31–70). Returns the normalized version string, or `None` when
+///. Returns the normalized version string, or `None` when
 /// the artifact has no `schema_version`.
 pub fn validate_schema_version(
     schema_version: Option<&serde_json::Value>,
@@ -291,7 +291,7 @@ pub fn validate_schema_version(
     ))
 }
 
-/// Validates the producer of a normalized module record (registry.py:305–311).
+/// Validates the producer of a normalized module record.
 fn validate_module_record(record: &MibModuleRecord, path: &Path) -> Result<(), BundleError> {
     if record.generated_by != SUPPORTED_PRODUCER {
         return Err(validation(
@@ -302,7 +302,7 @@ fn validate_module_record(record: &MibModuleRecord, path: &Path) -> Result<(), B
     Ok(())
 }
 
-/// Normalizes a module's import graph (registry.py:314–328). The isinstance
+/// Normalizes a module's import graph. The isinstance
 /// checks collapse into serde; only the empty-string module-name guard stays
 /// explicit.
 fn normalize_imports(
@@ -321,9 +321,9 @@ fn normalize_imports(
 }
 
 /// Resolves a node's OID from its `oid_path` and/or `oid` fields
-/// (registry.py:445–468). A present `oid` string is parsed strictly even when
+///. A present `oid` string is parsed strictly even when
 /// `oid_path` wins — a malformed `oid` errors exactly like the reference's
-/// `parse_oid(oid_value)` propagating `InvalidOidError` (registry.py:458).
+/// `parse_oid(oid_value)` propagating `InvalidOidError`.
 fn normalize_node_oid(
     oid_path: Option<Vec<u32>>,
     oid_value: Option<&str>,
@@ -360,7 +360,7 @@ fn normalize_node_oid(
     ))
 }
 
-/// Requires a non-empty string field (registry.py:479–487).
+/// Requires a non-empty string field.
 fn require_string(value: &str, field: &str, name: &str, path: &Path) -> Result<(), BundleError> {
     if value.is_empty() {
         return Err(validation(
@@ -371,7 +371,7 @@ fn require_string(value: &str, field: &str, name: &str, path: &Path) -> Result<(
     Ok(())
 }
 
-/// Normalizes one module's object or notification map (registry.py:331–407).
+/// Normalizes one module's object or notification map.
 pub fn normalize_node_map(
     raw_nodes: Option<&serde_json::Value>,
     module_name: &str,
@@ -438,7 +438,7 @@ pub fn normalize_node_map(
     Ok(normalized)
 }
 
-/// Normalizes one module's textual-convention map (registry.py:409–442).
+/// Normalizes one module's textual-convention map.
 pub fn normalize_type_map(
     raw_types: Option<&serde_json::Value>,
     module_name: &str,
@@ -480,7 +480,7 @@ pub fn normalize_type_map(
     Ok(normalized)
 }
 
-/// Normalizes the free-form module metadata object (registry.py:531–538).
+/// Normalizes the free-form module metadata object.
 pub fn normalize_module_metadata(
     raw_metadata: Option<&serde_json::Value>,
     path: &Path,
@@ -492,7 +492,7 @@ pub fn normalize_module_metadata(
     }
 }
 
-/// Validates and normalizes a raw module payload (registry.py:541–587).
+/// Validates and normalizes a raw module payload.
 pub fn normalize_module_payload(
     payload: &serde_json::Value,
     path: &Path,
@@ -572,7 +572,7 @@ pub fn normalize_module_payload(
 }
 
 /// Applies a normalize function to a collection field read from the raw
-/// payload object (registry.py:575): an absent field yields the empty default,
+/// payload object: an absent field yields the empty default,
 /// a present explicit `null` is rejected with `message`, and a present value
 /// is validated by `normalize`.
 fn normalize_collection_field<T>(
@@ -595,7 +595,7 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     /// The `_base_module` payload helper shared by the in-module test suites
-    /// (test_bundle_loading.py:_base_module).
+    ///.
     pub(crate) fn test_base_module(module: &str, imports: &Value) -> Value {
         json!({
             "module": module,
@@ -608,5 +608,39 @@ pub(crate) mod tests {
             "notifications": {},
             "module_metadata": {"lastupdated": null, "revisions": []},
         })
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use super::tests::test_base_module;
+    use super::*;
+
+    #[test]
+    fn normalize_module_payload_rejects_missing_and_invalid_fields() {
+        let p = Path::new("test.json");
+        assert!(normalize_module_payload(&json!("not an object"), p).is_err());
+
+        let mut bad_mod = test_base_module("", &json!({}));
+        bad_mod["module"] = json!("");
+        assert!(normalize_module_payload(&bad_mod, p).is_err());
+
+        let mut null_objects = test_base_module("TEST-MIB", &json!({}));
+        null_objects["objects"] = json!(null);
+        assert!(normalize_module_payload(&null_objects, p).is_err());
+    }
+
+    #[test]
+    fn normalize_module_payload_accepts_minimal_valid_module() {
+        let p = Path::new("TEST-MIB.json");
+        let payload = test_base_module("TEST-MIB", &json!({}));
+        let record = normalize_module_payload(&payload, p).unwrap();
+        assert_eq!(record.module, "TEST-MIB");
+        assert!(record.objects.is_empty());
+        assert!(record.notifications.is_empty());
     }
 }

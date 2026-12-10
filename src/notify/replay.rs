@@ -1,4 +1,4 @@
-//! V3ReplayGuard, salt LRU, shared drop taxonomy, verdicts (← notify/v3.py:90–285)
+//! V3ReplayGuard, salt LRU, shared drop taxonomy, verdicts
 //!
 //! The RFC 3414 §3.2.7 receive-side replay and time-window checks live here,
 //! together with the nine-member drop taxonomy shared by both notification
@@ -11,14 +11,14 @@ use std::time::Duration;
 
 use crate::time::Clock;
 
-/// Receive-side time-window half-width in seconds (notify/v3.py:71).
+/// Receive-side time-window half-width in seconds.
 const TIME_WINDOW_SECONDS: f64 = 150.0;
 const MAX_ENGINE_BOOTS: i64 = 2_147_483_647;
-/// Bounded per-(engine, username) salt cache size (notify/v3.py:72).
+/// Bounded per-(engine, username) salt cache size.
 const SALT_CACHE_SIZE: usize = 64;
 /// Maximum number of distinct engine IDs a guard tracks (LRU; §8 bounded
 /// engine tracking). The reference keeps unbounded per-engine dicts
-/// (notify/v3.py:203–204); only noAuthNoPriv traffic reaches the guard (auth
+///; only noAuthNoPriv traffic reaches the guard (auth
 /// verification precedes it), so rotating engine IDs could otherwise grow the
 /// maps without bound.
 const DEFAULT_ENGINE_CAP: usize = 1024;
@@ -26,7 +26,7 @@ const DEFAULT_ENGINE_CAP: usize = 1024;
 macro_rules! define_drop_reasons {
     ($($(#[$meta:meta])* $variant:ident = $idx:expr => $label:literal),* $(,)?) => {
         /// Shared drop taxonomy for the v2c and v3 notification listeners
-        /// (notify/v3.py:90–107).
+        ///.
         ///
         /// One member per reason a received datagram is discarded instead of being
         /// surfaced as a notification event. The replay/time-window members map
@@ -86,7 +86,7 @@ define_drop_reasons! {
 }
 
 /// Receive-side disposition for an inbound SNMPv3 notification
-/// (notify/v3.py:75–87).
+///.
 ///
 /// `Accept` is the only pass verdict; every other member names the reason an
 /// RFC 3414 §3.2.7 receive-side check rejected the datagram.
@@ -103,7 +103,7 @@ pub enum V3ReceiveVerdict {
 }
 
 /// Maps a non-`Accept` verdict onto the shared drop taxonomy
-/// (notify/v3.py:110–118).
+///.
 #[must_use]
 pub fn drop_reason_from_verdict(verdict: V3ReceiveVerdict) -> Option<DropReason> {
     match verdict {
@@ -115,7 +115,7 @@ pub fn drop_reason_from_verdict(verdict: V3ReceiveVerdict) -> Option<DropReason>
 }
 
 /// Snapshot of an authoritative engine's boots/time and its monotonic anchor
-/// (notify/v3.py:145–152).
+///.
 #[derive(Clone, Debug)]
 struct EngineBaseline {
     engine_boots: i64,
@@ -124,7 +124,7 @@ struct EngineBaseline {
 }
 
 /// Bounded LRU of recently seen (engine_boots, engine_time, salt) tuples
-/// (notify/v3.py:154–185).
+///.
 ///
 /// Mirrors the RFC 3414 §3.2.7 privacy salt cache. Entries are keyed by the
 /// full (boots, time, salt) tuple so a salt may be legitimately reused once
@@ -225,7 +225,7 @@ struct ReplayState {
 }
 
 /// RFC 3414 §3.2.7 receive-side replay and time-window checks
-/// (notify/v3.py:188–285).
+///.
 ///
 /// Tracks the authoritative engine (boots, time) baseline per engine_id,
 /// anchored to the injected monotonic clock, plus a bounded per-(engine_id,
@@ -308,7 +308,7 @@ impl V3ReplayGuard {
     }
 
     /// Returns `Accept` for a fresh message, otherwise the drop reason
-    /// (notify/v3.py:212–237).
+    ///.
     #[must_use]
     pub fn check(
         &self,

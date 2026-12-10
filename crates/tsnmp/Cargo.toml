@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Alias crate: tsnmp and trishul-snmp are the same Rust SNMP toolkit (manager v1/v2c/v3, notifications, responder, MIB, CLI)"
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 readme = "README.md"
 keywords = ["snmp", "snmpv3", "network", "monitoring", "async"]

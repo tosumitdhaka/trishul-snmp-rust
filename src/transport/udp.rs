@@ -1,4 +1,4 @@
-//! UdpClient, UdpServer (bounded queue, drop counters) (← udp.py)
+//! UdpClient, UdpServer (bounded queue, drop counters)
 
 use crate::util::MutexExt;
 use std::future::Future;
@@ -86,7 +86,7 @@ pub(crate) fn is_transient_udp_error(err: &std::io::Error) -> bool {
     false
 }
 
-/// Connected UDP client for request/response flows (← udp.py:UdpClient).
+/// Connected UDP client for request/response flows.
 ///
 /// The tokio socket is created in `open` and shared behind an `Arc` so
 /// `send`/`receive` (which take `&self`) can clone it out of the std mutex and
@@ -279,7 +279,7 @@ impl UdpTransport for UdpClient {
     }
 }
 
-/// One inbound datagram (← udp.py:ReceivedDatagram).
+/// One inbound datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceivedDatagram {
     /// The datagram payload.
@@ -288,7 +288,7 @@ pub struct ReceivedDatagram {
     pub source_address: SocketAddr,
 }
 
-/// Bound UDP server for inbound receive and reply flows (← udp.py:UdpServer).
+/// Bound UDP server for inbound receive and reply flows.
 ///
 /// A background task pumps the socket into a bounded mpsc channel. Datagrams
 /// arriving while the queue is full are dropped and counted (`dropped`), with

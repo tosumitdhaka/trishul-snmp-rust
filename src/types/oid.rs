@@ -1,4 +1,4 @@
-//! Oid newtype (types.py:9, registry.py:77-106)
+//! Oid newtype
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;

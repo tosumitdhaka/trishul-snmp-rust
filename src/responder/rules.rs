@@ -220,3 +220,76 @@ impl SimulationRule for TimestampRule {
         TimestampRule::get_value(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use super::*;
+
+    struct FixedClock {
+        monotonic: Mutex<Duration>,
+        unix: Mutex<u64>,
+    }
+
+    impl Clock for FixedClock {
+        fn monotonic(&self) -> Duration {
+            *self.monotonic.lock().unwrap()
+        }
+        fn unix(&self) -> u64 {
+            *self.unix.lock().unwrap()
+        }
+    }
+
+    struct ZeroRng;
+    impl Rng for ZeroRng {
+        fn fill_bytes(&self, buf: &mut [u8]) {
+            buf.fill(0);
+        }
+    }
+
+    #[test]
+    fn counter_rule_increments_and_wraps() {
+        let rule =
+            CounterRule::new(u64::from(u32::MAX) - 1, 2, CounterValueType::Counter32).unwrap();
+        assert_eq!(rule.get_value(), SnmpValue::Counter32(u32::MAX - 1));
+        assert_eq!(rule.get_value(), SnmpValue::Counter32(0));
+        assert_eq!(rule.get_value(), SnmpValue::Counter32(2));
+
+        let zero_inc = CounterRule::new(0, 0, CounterValueType::Counter32).unwrap();
+        assert_eq!(zero_inc.get_value(), SnmpValue::Counter32(0));
+        assert!(CounterRule::new(u64::from(u32::MAX) + 1, 1, CounterValueType::Counter32).is_err());
+    }
+
+    #[test]
+    fn random_numeric_rule_respects_bounds_and_types() {
+        let rng: Arc<dyn Rng> = Arc::new(ZeroRng);
+        let r = RandomNumericRule::new(10, 20, RandomValueType::Gauge32, Arc::clone(&rng));
+        assert_eq!(r.get_value(), SnmpValue::Gauge32(10));
+
+        let inverted = RandomNumericRule::new(30, 10, RandomValueType::Integer, rng);
+        assert_eq!(inverted.get_value(), SnmpValue::Integer(30));
+    }
+
+    #[test]
+    fn uptime_and_timestamp_rules_read_clock() {
+        let clock = Arc::new(FixedClock {
+            monotonic: Mutex::new(Duration::from_secs(5)),
+            unix: Mutex::new(3_000_000_000),
+        });
+        let uptime = UptimeRule::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        assert_eq!(uptime.get_value(), SnmpValue::TimeTicks(0));
+        *clock.monotonic.lock().unwrap() = Duration::from_secs(7);
+        assert_eq!(uptime.get_value(), SnmpValue::TimeTicks(200));
+
+        let ts_i32 = TimestampRule::new(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            TimestampValueType::Integer,
+        );
+        assert_eq!(ts_i32.get_value(), SnmpValue::Integer(i32::MAX));
+
+        let ts_c64 = TimestampRule::new(clock, TimestampValueType::Counter64);
+        assert_eq!(ts_c64.get_value(), SnmpValue::Counter64(3_000_000_000));
+    }
+}

@@ -292,3 +292,54 @@ fn default_value(
         _ => ObjectValue::Static(SnmpValue::OctetString(Vec::new())),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_source_crud_and_next_lookup() {
+        let o1 = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+        let o2 = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap();
+        let src = InMemoryObjectSource::new(
+            #[cfg(feature = "mib")]
+            None,
+            vec![(
+                Target::from(&o1),
+                ObjectValue::Static(SnmpValue::Integer(1)),
+            )],
+        )
+        .unwrap();
+
+        src.set_object(
+            Target::from(&o2),
+            ObjectValue::Static(SnmpValue::TimeTicks(42)),
+        )
+        .unwrap();
+
+        assert_eq!(src.lookup_exact(&o1), Some(SnmpValue::Integer(1)));
+        assert_eq!(
+            src.lookup_next(&Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1]).unwrap()),
+            Some((o1.clone(), SnmpValue::Integer(1)))
+        );
+        let mut out = Vec::new();
+        src.lookup_next_many(&o1, 2, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(src.delete_object(Target::from(&o1)).unwrap());
+        assert!(!src.delete_object(Target::from(&o1)).unwrap());
+        assert_eq!(src.oids(), vec![o2]);
+        src.clear();
+        assert!(src.oids().is_empty());
+    }
+
+    #[test]
+    fn callback_source_delegates_lookups() {
+        let o = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+        let src = CallbackObjectSource::new(
+            |oid| (oid.arcs() == [1, 3, 6, 1, 2, 1, 1, 1, 0]).then_some(SnmpValue::Integer(9)),
+            |oid| Some((oid.clone(), SnmpValue::Integer(10))),
+        );
+        assert_eq!(src.lookup_exact(&o), Some(SnmpValue::Integer(9)));
+        assert_eq!(src.lookup_next(&o), Some((o, SnmpValue::Integer(10))));
+    }
+}

@@ -1,57 +1,101 @@
 # trishul-snmp (tsnmp)
 
-A native Rust SNMP toolkit — manager, notifier, listener, and read-only responder for
-SNMPv1/v2c/v3 (USM), with optional compiled-JSON MIB enrichment.
+[![CI](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/trishul-snmp.svg)](https://crates.io/crates/trishul-snmp)
+[![docs.rs](https://docs.rs/trishul-snmp/badge.svg)](https://docs.rs/trishul-snmp)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A native Rust SNMP toolkit — async manager, notifier, notification listener, and read-only responder for SNMPv1, SNMPv2c, and SNMPv3 (USM), with optional compiled-JSON MIB enrichment.
 
 - **Crate**: `trishul-snmp` · **Binary**: `tsnmp` · **License**: MIT · **MSRV**: 1.88
-- Rust port of the Python `trishul-snmp` reference implementation
-  (`/home/dhaka/trishul/trishul-snmp`). The Python library is the reference for the
-  *feature surface*; the API shape here is Rust-native.
-- **Status**: Phase 8 (CLI + release prep) complete — the 11-subcommand `tsnmp`
-  binary, user docs, and publish metadata are in place.
+- Designed for parity with the Python `trishul-snmp` feature surface using an idiomatic, async-first Rust API and optional compiled-JSON MIB bundles produced by `trishul-smi` (`tsmi`).
 
-## Goal
+## Library quickstart
 
-Deliver the Python reference's complete feature surface as an idiomatic, async-first
-Rust runtime: manager operations (get / getnext / getbulk / walk / bulkwalk) over
-v1/v2c/v3-USM, notification send and listen across all three security models, offline
-notification decode, a narrow read-only v2c responder/simulator, and optional
-compiled-JSON MIB enrichment produced by `trishul-smi` (tsmi) — with a live-snmpd
-conformance gate as the interop proof.
+Add `trishul-snmp` to `Cargo.toml` (disable default features if you don't need the CLI binary):
+
+```toml
+[dependencies]
+trishul-snmp = { version = "0.2.0", default-features = false, features = ["v3", "mib"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
+
+### SNMPv2c GET & walk
+
+```rust
+use std::time::Duration;
+use trishul_snmp::{Manager, V2cConfig, WalkOptions};
+
+#[tokio::main]
+async fn main() -> Result<(), trishul_snmp::Error> {
+    let cfg = V2cConfig::new("127.0.0.1", "public")
+        .with_port(161)
+        .with_timeout(Duration::from_secs(2));
+    let mgr = Manager::connect_v2c(cfg).await?;
+
+    let resp = mgr.get(["1.3.6.1.2.1.1.1.0"]).await?;
+    for vb in &resp.varbinds {
+        println!("{} = {}", vb.oid, vb.value);
+    }
+
+    let rows = mgr.walk("1.3.6.1.2.1.1", WalkOptions::default()).await?;
+    println!("walked {} varbinds", rows.len());
+    Ok(())
+}
+```
+
+### SNMPv3 USM (`authPriv`)
+
+```rust
+use trishul_snmp::{
+    AuthKey, AuthProtocol, Manager, PrivKey, PrivProtocol, UsmUser, V3Config,
+};
+
+# async fn poll_v3() -> Result<(), trishul_snmp::Error> {
+let user = UsmUser::new(
+    "monitor".to_string(),
+    AuthProtocol::Sha256,
+    AuthKey::passphrase(b"authpassphrase".to_vec()),
+    PrivProtocol::Aes128,
+    PrivKey::passphrase(b"privpassphrase".to_vec()),
+)?;
+let mgr = Manager::connect_v3(V3Config::new("10.0.0.10", user)).await?;
+let resp = mgr.get(["1.3.6.1.2.1.1.3.0"]).await?;
+println!("sysUpTime = {}", resp.varbinds[0].value);
+# Ok(())
+# }
+```
+
+See [`examples/`](examples/) for runnable examples (`get.rs`, `walk.rs`, `listen.rs`, `v3_get.rs`, `mib_walk.rs`, `responder.rs`).
 
 ## Feature surface
 
 | Area | Coverage |
 |---|---|
 | Versions | SNMPv1, v2c, v3-USM (auth: MD5, SHA-1, SHA-224/256/384/512; priv: AES-128/192/256-CFB, 3DES-EDE) |
-| Manager | GET, GETNEXT, GETBULK (V1: transparent GETNEXT downgrade), walk, bulkwalk |
+| Manager | GET, GETNEXT, GETBULK (v1: transparent GETNEXT downgrade), `walk`, `bulkwalk`, shared-socket `TransportPool` |
 | v3 machinery | engine discovery, engine-time window adoption, single-retry recovery from `usmStatsNotInTimeWindows` |
 | Notifications | v1/v2c/v3 trap send; inform send with retry; v1/v2c/v3 listeners with replay guard and drop taxonomy; offline decode |
-| Responder | read-only v2c responder/simulator (GET/GETNEXT/GETBULK, `noSuchObject`/`endOfMibView` synthesis, GETBULK truncation) |
-| MIB | consumer of tsmi compiled-JSON bundles (schema ≤ 1.1): symbol resolution, OID lookup, enum/BITS/units enrichment |
+| Responder | read-only v1/v2c/v3 responder/simulator (GET/GETNEXT/GETBULK, `noSuchObject`/`endOfMibView` synthesis, GETBULK truncation) |
+| MIB | consumer of `tsmi` compiled-JSON bundles (schema ≤ 1.1): symbol resolution, OID lookup, enum/BITS/units enrichment |
 
 ## Non-goals
 
-- No SET operation (reference has none; responder answers `notWritable`)
-- No DES-CBC privacy (reference fails fast on it)
-- No MIB parsing/compiling — tsmi owns that; this crate consumes its JSON bundles
-- No sync API (reference is async-only; parity)
-- No full agent framework, no TLS/DTLS, no FIPS mode
+- No SET manager operation (responder answers `readOnly` / `notWritable`)
+- No DES-CBC privacy (fails fast on construction)
+- No MIB parsing/compiling — `tsmi` owns that; this crate consumes its JSON bundles
+- No sync API (async-only via Tokio)
+- No TLS/DTLS or FIPS mode
 
 ## Documentation
 
-- [`docs/architecture.md`](docs/architecture.md) — goal, module tree, public API design,
-  error taxonomy, test seams, and deliberate deviations from the Python reference
-- [`docs/plan.md`](docs/plan.md) — phased implementation plan with verification gates,
-  test architecture, and risk register
-- [`docs/cli.md`](docs/cli.md) — CLI reference: every subcommand, flag, exit code, and
-  output mode
+- [`docs/architecture.md`](docs/architecture.md) — module tree, public API design, error taxonomy, and test seams
+- [`docs/cli.md`](docs/cli.md) — CLI reference: every subcommand, flag, exit code, and output mode
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes
 
 ## CLI usage
 
-The `tsnmp` binary covers SNMPv1, SNMPv2c, and SNMPv3 for polling, notification
-send/listen, and offline decode. Full option tables live in
-[`docs/cli.md`](docs/cli.md).
+The `tsnmp` binary covers SNMPv1, SNMPv2c, and SNMPv3 for polling, notification send/listen, and offline decode. Full option tables live in [`docs/cli.md`](docs/cli.md).
 
 ```bash
 # Build
@@ -83,22 +127,17 @@ tsnmp decode-notification --hex 302602010104067075626c6963...
 tsnmp translate --bundle ./IF-MIB.json IF-MIB::ifDescr.1
 ```
 
-Secrets: `--auth-key-env TSNMP_AUTH` names an environment variable whose value
-is the passphrase — the secret never appears on the command line.
+Secrets: `--auth-key-env TSNMP_AUTH` names an environment variable whose value is the passphrase — the secret never appears on the command line.
 
-Output defaults to line-oriented text (`NAME = VALUE`); `--json` switches to
-machine-readable JSON, and `--numeric` forces numeric OIDs even when a bundle
-is loaded.
+Output defaults to line-oriented text (`NAME = VALUE`); `--json` switches to machine-readable JSON, and `--numeric` forces numeric OIDs even when a bundle is loaded.
 
-Exit codes: `0` success, `1` runtime/translation/protocol failure or non-zero
-SNMP error status, `2` invalid CLI usage.
+Exit codes: `0` success, `1` runtime/translation/protocol failure or non-zero SNMP error status, `2` invalid CLI usage.
 
 ## Ecosystem position
 
-```
+```text
 trishul-smi (tsmi)          trishul-snmp (tsnmp)           trishul-snmp (Python)
 MIB compiler ──JSON────▶  Rust SNMP runtime   ◄──feature parity──  reference implementation
 ```
 
-The compiled-JSON bundle format is a language-agnostic contract: the same fixture
-bundles validate both implementations.
+The compiled-JSON bundle format is a language-agnostic contract: the same fixture bundles validate both implementations.

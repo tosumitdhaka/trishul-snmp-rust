@@ -269,3 +269,87 @@ impl SnmpSession {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::codec::message::SnmpVersion;
+    use crate::error::TransportError;
+    use crate::security::community::CommunityModel;
+    use crate::time::FastRng;
+
+    struct DummyTransport;
+
+    impl UdpTransport for DummyTransport {
+        fn open(&self) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&self) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send(
+            &self,
+            _data: &[u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn receive(
+            &self,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>> {
+            Box::pin(async { Err(TransportError::Timeout) })
+        }
+    }
+
+    fn dummy_session() -> SnmpSession {
+        let security = Arc::new(SecurityModel::Community(
+            CommunityModel::new(b"public".to_vec(), SnmpVersion::V2c).unwrap(),
+        ));
+        let client: Arc<dyn UdpTransport> = Arc::new(DummyTransport);
+        let dispatcher = RequestDispatcher::new(
+            Arc::clone(&client),
+            Arc::clone(&security),
+            Duration::from_millis(50),
+            0,
+            Arc::new(FastRng),
+        )
+        .unwrap();
+        SnmpSession::from_parts(
+            security,
+            client,
+            dispatcher,
+            #[cfg(feature = "mib")]
+            None,
+        )
+    }
+
+    #[test]
+    fn response_from_pdu_rejects_negative_error_index() {
+        let session = dummy_session();
+        let pdu = Pdu::response(9, 0, -1, Vec::new());
+        let err = session.response_from_pdu(pdu).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[test]
+    fn resolve_target_accepts_numeric_and_rejects_symbolic_without_bundle() {
+        let session = dummy_session();
+        let numeric = Target::try_from("1.3.6.1.2.1.1.3.0").unwrap();
+        assert_eq!(
+            session.resolve_target(&numeric).unwrap().display(),
+            "1.3.6.1.2.1.1.3.0"
+        );
+
+        let symbolic = Target::try_from("IF-MIB::ifDescr.1").unwrap();
+        let err = session.resolve_target(&symbolic).unwrap_err();
+        #[cfg(feature = "mib")]
+        assert!(matches!(err, Error::Translation(_)));
+        #[cfg(not(feature = "mib"))]
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+}

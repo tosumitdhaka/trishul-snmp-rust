@@ -1,7 +1,7 @@
-//! Text/JSON renderers (← cli/output.py)
+//! Text/JSON renderers
 //!
 //! stdout shapes are the pinned CLI contract: every string here matches the
-//! reference's output.py byte-for-byte (docs/cli.md). The JSON
+// reference's output.py byte-for-byte (docs/cli.md). The JSON
 //! payloads reproduce `_response_payload`, `_varbind_payload`, and
 //! `_notification_payload`; key insertion order is irrelevant (JSON objects
 //! compare by key), but key presence/absence and values are exact.
@@ -11,13 +11,13 @@ use serde_json::{Map, Value, json};
 use crate::notify::event::{NotificationEvent, NotificationMemberBinding};
 use crate::types::varbind::{Response, VarBind};
 
-/// Renders a translated OID or symbol (output.py:render_translation).
+/// Renders a translated OID or symbol.
 #[must_use]
 pub fn render_translation(result: &str) -> String {
     result.to_string()
 }
 
-/// Renders an SNMP response for CLI output (output.py:render_response).
+/// Renders an SNMP response for CLI output.
 #[must_use]
 pub fn render_response(response: &Response, json_output: bool, numeric: bool) -> String {
     if json_output {
@@ -41,7 +41,7 @@ pub fn render_response(response: &Response, json_output: bool, numeric: bool) ->
     lines.join("\n")
 }
 
-/// Renders walked varbinds for CLI output (output.py:render_walk).
+/// Renders walked varbinds for CLI output.
 #[must_use]
 pub fn render_walk(varbinds: &[VarBind], json_output: bool, numeric: bool) -> String {
     if json_output {
@@ -58,7 +58,7 @@ pub fn render_walk(varbinds: &[VarBind], json_output: bool, numeric: bool) -> St
 }
 
 /// Renders a request identifier for trap-style CLI commands
-/// (output.py:render_request_id).
+///.
 #[must_use]
 pub fn render_request_id(request_id: i32, json_output: bool) -> String {
     if json_output {
@@ -69,7 +69,7 @@ pub fn render_request_id(request_id: i32, json_output: bool) -> String {
 }
 
 /// Renders the timestamp returned by an SNMPv1 trap send
-/// (output.py:render_v1_trap_timestamp).
+///.
 #[must_use]
 pub fn render_v1_trap_timestamp(timestamp: u32, json_output: bool) -> String {
     if json_output {
@@ -79,7 +79,7 @@ pub fn render_v1_trap_timestamp(timestamp: u32, json_output: bool) -> String {
     format!("timestamp={timestamp}")
 }
 
-/// Renders a decoded notification event (output.py:render_notification_event).
+/// Renders a decoded notification event.
 #[must_use]
 pub fn render_notification_event(
     event: &NotificationEvent,
@@ -132,7 +132,7 @@ pub fn render_notification_event(
     lines.join("\n")
 }
 
-/// One `NAME = VALUE` line (output.py:_render_varbind_text).
+/// One `NAME = VALUE` line.
 fn render_varbind_text(varbind: &VarBind, numeric: bool) -> String {
     let name = if numeric {
         varbind.oid_str()
@@ -149,7 +149,7 @@ fn render_varbind_text(varbind: &VarBind, numeric: bool) -> String {
     format!("{name} = {value}")
 }
 
-/// The response JSON payload (output.py:_response_payload).
+/// The response JSON payload.
 fn response_payload(response: &Response) -> Value {
     json!({
         "request_id": response.request_id,
@@ -160,7 +160,7 @@ fn response_payload(response: &Response) -> Value {
     })
 }
 
-/// One varbind JSON payload (output.py:_varbind_payload).
+/// One varbind JSON payload.
 fn varbind_payload(varbind: &VarBind) -> Value {
     let mut payload: Map<String, Value> = Map::new();
     payload.insert("oid".to_string(), json!(varbind.oid_str()));
@@ -186,7 +186,7 @@ fn varbind_payload(varbind: &VarBind) -> Value {
     Value::Object(payload)
 }
 
-/// The notification event JSON payload (output.py:_notification_payload).
+/// The notification event JSON payload.
 fn notification_payload(event: &NotificationEvent) -> Value {
     let varbinds: Vec<_> = event.varbinds.iter().map(varbind_payload).collect();
     let member_bindings: Vec<_> = event
@@ -197,7 +197,7 @@ fn notification_payload(event: &NotificationEvent) -> Value {
     event.to_cli_json(varbinds, member_bindings)
 }
 
-/// One member-binding JSON payload (output.py:_member_binding_payload).
+/// One member-binding JSON payload.
 fn member_binding_payload(binding: &NotificationMemberBinding) -> Value {
     json!({
         "member": binding.symbolic(),
@@ -206,7 +206,7 @@ fn member_binding_payload(binding: &NotificationMemberBinding) -> Value {
 }
 
 /// The v1 Trap-PDU detail line, or `None` when no v1 field is present
-/// (output.py:_v1_trap_detail_line).
+///.
 fn v1_trap_detail_line(event: &NotificationEvent) -> Option<String> {
     let v1 = event.v1.as_ref()?;
     Some(format!(
@@ -220,7 +220,7 @@ fn v1_trap_detail_line(event: &NotificationEvent) -> Option<String> {
 }
 
 /// The `notification=… uptime=…` detail line, or `None` when neither is
-/// present (output.py:_notification_detail_line).
+/// present.
 fn notification_detail_line(event: &NotificationEvent, numeric: bool) -> Option<String> {
     let mut details: Vec<String> = Vec::new();
     if let Some(label) = notification_label(event, numeric) {
@@ -235,7 +235,7 @@ fn notification_detail_line(event: &NotificationEvent, numeric: bool) -> Option<
     Some(details.join(" "))
 }
 
-/// The notification label (output.py:_notification_label).
+/// The notification label.
 fn notification_label(event: &NotificationEvent, numeric: bool) -> Option<String> {
     if numeric {
         return event
@@ -651,7 +651,7 @@ mod tests {
         assert_eq!(varbind_payload(&raw)["display_value"], "7");
     }
 
-    /// The shared event fixture (test_cli_output.py's base event).
+    /// The shared event fixture.
     fn base_event() -> NotificationEvent {
         NotificationEvent {
             request_id: 8,

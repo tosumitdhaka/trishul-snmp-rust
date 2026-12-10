@@ -9,7 +9,7 @@ macro_rules! define_error_status {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(i32)]
         pub enum ErrorStatus {
-            $($variant = $code,)*
+            $(#[doc = concat!("SNMP error-status `", $label, "`.")] $variant = $code,)*
         }
 
         impl ErrorStatus {
@@ -222,4 +222,58 @@ pub struct Response {
     pub error_index: u32,
     /// The response varbinds.
     pub varbinds: Vec<VarBind>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_status_roundtrip_and_labels() {
+        for raw in 0..=18 {
+            let status = ErrorStatus::from_raw(raw).expect("defined status");
+            assert_eq!(status.as_raw(), raw);
+            assert_eq!(ErrorStatus::try_from(raw), Ok(status));
+            assert_eq!(status.to_string(), status.label());
+        }
+        assert_eq!(ErrorStatus::from_raw(-1), None);
+        assert_eq!(ErrorStatus::from_raw(19), None);
+        assert_eq!(ErrorStatus::try_from(99), Err(99));
+    }
+
+    #[test]
+    fn varbind_enrichment_allocates_lazily_and_exposes_accessors() {
+        let oid = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap();
+        let mut vb = VarBind::new(oid.clone(), SnmpValue::TimeTicks(42));
+        assert!(vb.enrichment.is_none());
+        assert!(vb.matched().is_none());
+        assert!(vb.display_name().is_none());
+        assert!(vb.display_value().is_none());
+        assert!(vb.enum_label().is_none());
+        assert!(vb.units().is_none());
+        assert_eq!(vb.oid_str(), "1.3.6.1.2.1.1.3.0");
+        assert_eq!(vb.value_type(), "timeticks");
+
+        let e = vb.enrichment_mut();
+        e.display_name = Some("SNMPv2-MIB::sysUpTime.0".to_string());
+        e.display_value = Some("42".to_string());
+        e.enum_label = Some("up".to_string());
+        e.units = Some("centiseconds".to_string());
+        e.matched = Some(OidMatch {
+            oid: oid.clone(),
+            module: "SNMPv2-MIB".to_string(),
+            symbol: "sysUpTime".to_string(),
+            matched_oid: Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3]).unwrap(),
+            suffix: vec![0],
+            class_name: Some("objecttype".to_string()),
+            object_type: Some("OBJECT-TYPE".to_string()),
+            nodetype: Some("scalar".to_string()),
+        });
+
+        assert_eq!(vb.display_name(), Some("SNMPv2-MIB::sysUpTime.0"));
+        assert_eq!(vb.display_value(), Some("42"));
+        assert_eq!(vb.enum_label(), Some("up"));
+        assert_eq!(vb.units(), Some("centiseconds"));
+        assert_eq!(vb.matched().unwrap().symbolic(), "SNMPv2-MIB::sysUpTime.0");
+    }
 }

@@ -1,4 +1,4 @@
-//! UsmModel facade: wrap/unwrap/prepare, recovery (← usm.py)
+//! UsmModel facade: wrap/unwrap/prepare, recovery
 
 pub mod auth;
 pub mod engine;
@@ -47,7 +47,7 @@ const TIME_WINDOW_SECONDS: u32 = 150;
 
 /// An auth key: either a passphrase to localize (RFC 3414 §2.6) or an
 /// already-localized key of exactly the protocol's digest length
-/// (usm.py:UsmUser.auth_key + auth_key_localized).
+///.
 ///
 /// `Debug` is redacted — key material never appears in formatted output
 /// (review NIT 9; see docs/architecture.md §8).
@@ -154,7 +154,7 @@ impl std::fmt::Debug for UsmUser {
 
 impl UsmUser {
     /// Validates key material at construction, mirroring the reference's
-    /// `__post_init__` (usm.py): a non-NONE auth protocol requires key
+    /// `__post_init__`: a non-NONE auth protocol requires key
     /// material, and a localized auth key must be exactly the digest length.
     pub fn new(
         username: String,
@@ -422,7 +422,7 @@ impl std::fmt::Debug for V3Config {
     }
 }
 
-/// The USM security model (usm.py:UsmModel; §5.4).
+/// The USM security model.
 ///
 /// Interior mutability: all engine state lives behind one `std::sync::Mutex`
 /// and every method takes `&self`. **Module rule**: no method holds the lock
@@ -509,7 +509,7 @@ impl UsmModel {
 
     // ── SecurityModel protocol ────────────────────────────────────────────
 
-    /// Encodes a PDU into an SNMPv3 USM message (usm.py:wrap_pdu).
+    /// Encodes a PDU into an SNMPv3 USM message.
     ///
     /// Locks `self.state` once to snapshot `(engine, msg_id, salt, compiled_keys)`,
     /// then performs all BER encoding and crypto outside the mutex.
@@ -569,11 +569,11 @@ impl UsmModel {
         Ok(raw)
     }
 
-    /// Validates an inbound datagram and extracts the PDU (usm.py:unwrap_message).
+    /// Validates an inbound datagram and extracts the PDU.
     ///
     /// Structurally invalid v3 datagrams, foreign users/engines, and encrypted
     /// messages with wrong keys map to [`UnwrapOutcome::NotForUs`] — never
-    /// [`UnwrapOutcome::Malformed`], which is community-codec-only (usm.py:
+    // [`UnwrapOutcome::Malformed`], which is community-codec-only (usm.py:
     /// 347–350, 382–389). HMAC failures map to [`UnwrapOutcome::AuthFailed`]
     /// (never swallowed); adopted engine-recovery reports map to
     /// [`UnwrapOutcome::EngineRecoveryPending`].
@@ -729,14 +729,14 @@ impl UsmModel {
     // ── listener/offline decode support (← notify/v3.py helpers) ─────────────
 
     /// The truncated-HMAC tag length for the configured auth protocol
-    /// (notify/v3.py:317–323 length check).
+    ///.
     #[must_use]
     pub fn auth_tag_len(&self) -> usize {
         auth_tag_length(self.user.auth_protocol())
     }
 
     /// Verifies the HMAC over a received datagram using the configured user's
-    /// key for `engine_id` (notify/v3.py `codec._verify_auth`). Key derivation
+    /// key for `engine_id`. Key derivation
     /// runs under the lock; the CPU-bound verification happens outside it.
     pub fn verify_auth(
         &self,
@@ -756,7 +756,7 @@ impl UsmModel {
     }
 
     /// Decrypts an inbound encryptedPDU for the message's authoritative engine
-    /// (notify/v3.py `codec._decrypt_scoped_pdu`). Negative boots/time on the
+    ///. Negative boots/time on the
     /// wire clamp to 0, matching `unwrap_message`.
     pub fn decrypt_scoped_pdu(
         &self,
@@ -789,7 +789,7 @@ impl UsmModel {
 
     /// Encrypts an outbound ScopedPDU under `engine`'s authority, returning
     /// `(priv_params, msg_data)` where `msg_data` is the encryptedPDU OCTET
-    /// STRING TLV (notify/v3.py `codec._encrypt_scoped_pdu`). Used by the
+    /// STRING TLV. Used by the
     /// listener's inform RESPONSE path.
     pub fn encrypt_scoped_pdu(
         &self,
@@ -821,7 +821,7 @@ impl UsmModel {
     }
 
     /// Splices the computed HMAC into a message whose auth placeholder is
-    /// already zero-filled (notify/v3.py `codec._stamp_auth`). Used by the
+    /// already zero-filled. Used by the
     /// inform RESPONSE path and loopback test fixtures.
     pub fn stamp_auth(&self, raw: &[u8], engine_id: &[u8]) -> Result<Vec<u8>, Error> {
         if !auth_enabled(self.user.auth_protocol()) {
@@ -866,7 +866,7 @@ impl UsmModel {
 
     /// Performs RFC 3414 engine discovery: sends a noAuthNoPriv probe with an
     /// empty engine_id and parses the REPORT response
-    /// (usm.py:prepare, _build_discovery_probe, _parse_discovery_response).
+    ///.
     ///
     /// The probe is built under the lock, which is released before awaiting
     /// the dispatcher (module rule).
@@ -954,7 +954,7 @@ impl UsmModel {
     }
 
     /// Adopts peer engine state from a usmStatsNotInTimeWindows REPORT and
-    /// returns whether a recovery was recorded (usm.py:_handle_inbound_report).
+    /// returns whether a recovery was recorded.
     fn handle_report(
         &self,
         pdu: &Pdu,
@@ -1032,7 +1032,7 @@ impl UsmModel {
         Ok(compiled)
     }
 
-    /// The localized HMAC key for `engine_id` (cached; usm.py:_hmac_key).
+    /// The localized HMAC key for `engine_id`.
     fn auth_key(
         &self,
         engine_id: &[u8],
@@ -1064,7 +1064,7 @@ impl UsmModel {
     }
 
     /// The localized privacy key for the configured protocol at its full key
-    /// length (usm.py:_priv_key). Passphrases are localized against `engine_id`
+    /// length. Passphrases are localized against `engine_id`
     /// using `state.ku_cache` and cached.
     fn priv_key(
         &self,
@@ -1114,7 +1114,7 @@ impl UsmModel {
 }
 
 /// Plain hash digest (RFC 3414 step 2 uses `H`, not HMAC).
-/// msgFlags per PDU class (usm.py:_msg_flags): reportable only for confirmed
+/// msgFlags per PDU class: reportable only for confirmed
 /// PDUs; traps and responses carry it cleared.
 fn msg_flags(kind: PduKind, auth: AuthProtocol, priv_protocol: PrivProtocol) -> u8 {
     let unconfirmed = kind == PduKind::SnmpV2Trap || kind == PduKind::Response;

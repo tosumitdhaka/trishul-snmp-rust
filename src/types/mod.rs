@@ -1,4 +1,4 @@
-//! Core value types: Oid, SnmpValue, VarBind/Response (← types.py)
+//! Core value types: Oid, SnmpValue, VarBind/Response
 
 pub mod oid;
 pub mod value;

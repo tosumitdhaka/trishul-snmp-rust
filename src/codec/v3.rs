@@ -1,4 +1,4 @@
-//! V3Message, UsmSecurityParameters, ScopedPdu, locate_auth_params() (← v3message.py)
+//! V3Message, UsmSecurityParameters, ScopedPdu, locate_auth_params()
 
 use crate::codec::pdu::{Pdu, decode_pdu_at, write_pdu};
 use crate::codec::types_codec::{decode_signed_content, write_signed_tlv};
@@ -6,8 +6,11 @@ use crate::codec::{BerWriter, expect_end, expect_tlv, expect_tlv_exact, skip_tlv
 use crate::error::ProtocolError;
 
 // msgFlags bits (RFC 3412 §7.1.9)
+/// SNMPv3 `msgFlags` authentication bit (RFC 3412).
 pub const MSG_FLAG_AUTH: u8 = 0x01;
+/// SNMPv3 `msgFlags` privacy/encryption bit (RFC 3412).
 pub const MSG_FLAG_PRIV: u8 = 0x02;
+/// SNMPv3 `msgFlags` reportable bit (RFC 3412).
 pub const MSG_FLAG_REPORTABLE: u8 = 0x04;
 
 const SEQUENCE_TAG: u8 = 0x30;
@@ -33,7 +36,7 @@ pub struct UsmSecurityParameters {
     pub priv_params: Vec<u8>,
 }
 
-/// Decoded SNMPv3 outer message (← v3message.py:V3MessageView).
+/// Decoded SNMPv3 outer message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct V3Message {
     /// Message id.
@@ -51,11 +54,11 @@ pub struct V3Message {
     pub msg_data_bytes: Vec<u8>,
     /// Byte offset within the full message where the auth_params *content*
     /// starts — the verifier zero-fills exactly `tag_len` bytes there before
-    /// recomputing the HMAC (usm.py:622–645).
+    /// recomputing the HMAC.
     pub auth_params_offset: usize,
 }
 
-/// Encodes a full SNMPv3 message (← v3message.py:encode_v3_message).
+/// Encodes a full SNMPv3 message.
 ///
 /// `msg_data_bytes` must be a ScopedPDU SEQUENCE when privacy is off, or an
 /// encryptedPDU OCTET STRING when the PRIV flag is set. The caller fills
@@ -167,7 +170,7 @@ fn encode_v3_message_with_auth_offset_inner(
 
 /// Decodes a full SNMPv3 outer message, deriving `auth_params_offset` from
 /// parser state so non-canonical BER length forms do not shift it
-/// (← v3message.py:decode_v3_message, v3message.py:113–120).
+///.
 pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
     let content = expect_tlv_exact(data, SEQUENCE_TAG, "SNMPv3 message SEQUENCE")?;
 
@@ -256,7 +259,7 @@ pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
     })
 }
 
-/// Encodes a ScopedPDU (← v3message.py:encode_scoped_pdu) in a single `BerWriter` buffer.
+/// Encodes a ScopedPDU in a single `BerWriter` buffer.
 pub fn encode_scoped_pdu(
     engine_id: &[u8],
     context_name: &[u8],
@@ -274,7 +277,7 @@ pub fn encode_scoped_pdu(
 }
 
 /// Decodes a ScopedPDU into `(engine_id, context_name, pdu)`
-/// (← v3message.py:decode_scoped_pdu). REPORT PDUs (0xA8) decode through the
+///. REPORT PDUs (0xA8) decode through the
 /// standard PDU codec (`PduKind::Report` is first-class here).
 pub fn decode_scoped_pdu(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Pdu), ProtocolError> {
     let content = expect_tlv_exact(data, SEQUENCE_TAG, "ScopedPDU SEQUENCE")?;
@@ -290,11 +293,11 @@ pub fn decode_scoped_pdu(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Pdu), Protoco
 /// Walks the fixed outer structure of a BER-encoded SNMPv3 message and returns
 /// the byte offset (within `data`) of the `msgAuthenticationParameters` OCTET
 /// STRING *content* — the position USM verification zero-fills before
-/// recomputing the HMAC (v3message.py:113–120, usm.py:622–645).
+/// recomputing the HMAC.
 ///
 /// Offsets are derived from parser state (`len(data) - len(content)`), never
 /// from re-encoded lengths, so non-canonical long-form BER length octets do
-/// not shift the result (test_v3_wire.py:302–327).
+/// not shift the result.
 pub fn locate_auth_params(data: &[u8]) -> Result<usize, ProtocolError> {
     locate_auth_params_span(data).map(|(offset, _)| offset)
 }
@@ -366,7 +369,7 @@ fn decode_header_data(
 }
 
 /// Decodes UsmSecurityParameters plus the byte offset (within `data`) of the
-/// auth_params *content* (← v3message.py:_decode_usm_params_with_offset).
+/// auth_params *content*.
 fn decode_usm_params_with_offset(
     data: &[u8],
 ) -> Result<(UsmSecurityParameters, usize), ProtocolError> {

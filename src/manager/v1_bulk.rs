@@ -108,3 +108,159 @@ fn error_response(
         varbinds: collected,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
+    use crate::codec::pdu::{Pdu, PduKind};
+    use crate::error::TransportError;
+    use crate::security::SecurityModel;
+    use crate::security::community::CommunityModel;
+    use crate::session::SnmpSession;
+    use crate::time::FastRng;
+    use crate::transport::dispatcher::RequestDispatcher;
+    use crate::transport::udp::UdpTransport;
+    use crate::types::oid::Oid;
+
+    type ReplyHandler = Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+    struct ScriptTransport {
+        handler: ReplyHandler,
+        queued: Mutex<VecDeque<Vec<u8>>>,
+    }
+
+    impl ScriptTransport {
+        fn new(handler: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                handler: Box::new(handler),
+                queued: Mutex::new(VecDeque::new()),
+            })
+        }
+    }
+
+    impl UdpTransport for ScriptTransport {
+        fn open(&self) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&self) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send(
+            &self,
+            data: &[u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+            let reply = (self.handler)(data);
+            self.queued.lock().unwrap().push_back(reply);
+            Box::pin(async { Ok(()) })
+        }
+        fn receive(
+            &self,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>> {
+            let next = self.queued.lock().unwrap().pop_front();
+            Box::pin(async move { next.ok_or(TransportError::Timeout) })
+        }
+    }
+
+    fn v1_manager(transport: Arc<ScriptTransport>) -> Manager {
+        let security = Arc::new(SecurityModel::Community(
+            CommunityModel::new(b"public".to_vec(), SnmpVersion::V1).unwrap(),
+        ));
+        let client: Arc<dyn UdpTransport> = transport;
+        let dispatcher = RequestDispatcher::new(
+            Arc::clone(&client),
+            Arc::clone(&security),
+            Duration::from_millis(50),
+            0,
+            Arc::new(FastRng),
+        )
+        .unwrap();
+        let session = SnmpSession::from_parts(
+            security,
+            client,
+            dispatcher,
+            #[cfg(feature = "mib")]
+            None,
+        );
+        Manager::from_session(session, SnmpVersion::V1)
+    }
+
+    #[tokio::test]
+    async fn v1_get_bulk_handles_non_repeaters_and_no_such_name() {
+        let transport = ScriptTransport::new(|req| {
+            let msg = decode_message(req).unwrap();
+            assert_eq!(msg.pdu.kind(), PduKind::GetNextRequest);
+            let req_oid = &msg.pdu.varbinds()[0].oid;
+            let (status, vb) = if req_oid.display() == "1.3.6.1.2.1.1.1" {
+                (
+                    0,
+                    VarBind::new(
+                        Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
+                        SnmpValue::Integer(1),
+                    ),
+                )
+            } else {
+                (2, VarBind::new(req_oid.clone(), SnmpValue::Null))
+            };
+            encode_message(&SnmpMessage {
+                version: SnmpVersion::V1,
+                community: b"public".to_vec(),
+                pdu: Pdu::response(
+                    msg.pdu.request_id(),
+                    status,
+                    if status == 0 { 0 } else { 1 },
+                    vec![vb],
+                ),
+            })
+            .unwrap()
+        });
+        let mgr = v1_manager(transport);
+        let resp = v1_get_bulk(&mgr, ["1.3.6.1.2.1.1.1", "1.3.6.1.2.1.9.9"], 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(resp.error_status, ErrorStatus::NoError);
+        assert_eq!(resp.varbinds.len(), 2);
+        assert_eq!(resp.varbinds[0].value, SnmpValue::Integer(1));
+        assert_eq!(resp.varbinds[1].value, SnmpValue::EndOfMibView);
+    }
+
+    #[tokio::test]
+    async fn v1_get_bulk_surfaces_non_no_such_name_error_with_collected() {
+        let transport = ScriptTransport::new(|req| {
+            let msg = decode_message(req).unwrap();
+            let req_oid = &msg.pdu.varbinds()[0].oid;
+            let (status, idx, vb) = if req_oid.display() == "1.3.6.1.2.1.1.1" {
+                (
+                    0,
+                    0,
+                    VarBind::new(
+                        Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
+                        SnmpValue::Integer(1),
+                    ),
+                )
+            } else {
+                (5, 1, VarBind::new(req_oid.clone(), SnmpValue::Null))
+            };
+            encode_message(&SnmpMessage {
+                version: SnmpVersion::V1,
+                community: b"public".to_vec(),
+                pdu: Pdu::response(msg.pdu.request_id(), status, idx, vec![vb]),
+            })
+            .unwrap()
+        });
+        let mgr = v1_manager(transport);
+        let resp = v1_get_bulk(&mgr, ["1.3.6.1.2.1.1.1", "1.3.6.1.2.1.1.2"], 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(resp.error_status, ErrorStatus::GenErr);
+        assert_eq!(resp.error_index, 1);
+        assert_eq!(resp.varbinds.len(), 1);
+    }
+}

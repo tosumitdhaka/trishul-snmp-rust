@@ -1,4 +1,4 @@
-//! Peer/local engine state, compiled keys, and shared Ku cache (← usm.py engine state region)
+//! Peer/local engine state, compiled keys, and shared Ku cache
 
 use crate::util::RwLockExt;
 use std::collections::{HashMap, VecDeque};
@@ -12,15 +12,15 @@ use crate::security::usm::kdf::{AuthProtocol, password_to_ku};
 use crate::security::usm::privacy::CompiledPrivCipher;
 
 /// Clamp an advanced engineTime to the signed BER INTEGER maximum
-/// (usm.py:_clamp_engine_time): RFC 3414 defines engineTime as a 32-bit
+///: RFC 3414 defines engineTime as a 32-bit
 /// counter, but the wire INTEGER is signed.
 const MAX_ENGINE_TIME: u32 = (1 << 31) - 1;
 
-/// Bounded-LRU capacity for localized-key derivations (usm.py:_KEY_CACHE_CAPACITY).
+/// Bounded-LRU capacity for localized-key derivations.
 const KEY_CACHE_CAPACITY: usize = 64;
 
 /// Explicit sender-authoritative engine state for outbound SNMPv3 traps
-/// (usm.py:UsmLocalEngine).
+///.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsmLocalEngine {
     /// Authoritative engine identifier.
@@ -69,10 +69,10 @@ impl std::fmt::Debug for KeyMaterial {
     }
 }
 
-/// Shared fleet-wide cache of engine-independent user keys (`Ku`), avoiding
-/// repeated 1 MiB RFC 3414 KDF computations across sessions sharing passphrases.
 type KuCacheMap = HashMap<(AuthProtocol, KeyMaterial), Zeroizing<Vec<u8>>>;
 
+/// Shared fleet-wide cache of engine-independent user keys (`Ku`), avoiding
+/// repeated 1 MiB RFC 3414 KDF computations across sessions sharing passphrases.
 #[derive(Clone, Default)]
 pub struct UsmKeyCache {
     inner: Arc<RwLock<KuCacheMap>>,
@@ -123,7 +123,7 @@ pub(crate) struct CompiledUsmKeys {
     pub(crate) priv_cipher: Option<CompiledPrivCipher>,
 }
 
-/// Bounded LRU of derived keys keyed by [`KeyMaterial`] (usm.py:_LocalizedKeyCache).
+/// Bounded LRU of derived keys keyed by [`KeyMaterial`].
 #[derive(Clone)]
 pub(crate) struct KeyCache {
     entries: HashMap<KeyMaterial, Zeroizing<Vec<u8>>>,
@@ -146,7 +146,7 @@ impl KeyCache {
         }
     }
 
-    /// Looks up a key, touching recency (real LRU, usm.py:154–158 `move_to_end`).
+    /// Looks up a key, touching recency.
     pub(crate) fn get(&mut self, key: &KeyMaterial) -> Option<Zeroizing<Vec<u8>>> {
         if !self.entries.contains_key(key) {
             return None;
@@ -194,10 +194,10 @@ pub(crate) struct UsmEngineState {
     pub(crate) peer_engine_time: u32,
     /// Monotonic anchor captured when authoritative state was adopted; lets
     /// `wrap_pdu` advance engineTime without a new discovery probe
-    /// (usm.py:_monotonic_ref).
+    ///.
     pub(crate) monotonic_ref: Option<Duration>,
     /// Monotonic anchor for the local authoritative engine (traps)
-    /// (usm.py:_local_engine_monotonic_ref).
+    ///.
     pub(crate) local_engine_anchor: Option<Duration>,
     /// The stashed recovery report awaiting `take_recovery`.
     pub(crate) recovery_report: Option<crate::error::EngineReport>,
@@ -206,12 +206,12 @@ pub(crate) struct UsmEngineState {
     /// Bounded LRU of localized auth keys keyed by `engine_id || password`.
     pub(crate) localized_cache: KeyCache,
     /// Bounded LRU of localized privacy keys keyed by `protocol || engine_id || password`
-    /// (usm.py:_localized_priv_cache).
+    ///.
     pub(crate) priv_key_cache: KeyCache,
     /// Pre-compiled HMAC + cipher templates for the current active engine.
     pub(crate) active_keys: Option<Arc<CompiledUsmKeys>>,
     /// First octet of the last CBC (3DES) salt, for the first-octet change
-    /// rule (usm.py:_fresh_cbc_salt).
+    /// rule.
     pub(crate) last_cbc_salt_first_octet: Option<u8>,
     /// Message id counter.
     pub(crate) msg_id_counter: u32,
@@ -233,7 +233,7 @@ impl UsmEngineState {
     }
 
     /// Record authoritative peer engine state and reset the time base
-    /// (usm.py:_adopt_engine_state). A changed engine id or a reboot
+    ///. A changed engine id or a reboot
     /// (boots change) invalidates the localized-key caches.
     pub(crate) fn adopt_engine_state(
         &mut self,
@@ -254,7 +254,7 @@ impl UsmEngineState {
     }
 
     /// Peer engine time now: discovery value plus elapsed monotonic time
-    /// (usm.py:_current_engine_time).
+    ///.
     #[inline]
     pub(crate) fn current_engine_time(&self, now: Duration) -> u32 {
         let base = u64::from(self.peer_engine_time);
@@ -267,7 +267,7 @@ impl UsmEngineState {
 }
 
 /// Advances a local engine's time by the elapsed monotonic time since the
-/// anchor (usm.py:_advance_local_engine), clamping to the signed-INTEGER max.
+/// anchor, clamping to the signed-INTEGER max.
 pub(crate) fn advance_local_engine(
     engine: &UsmLocalEngine,
     anchor: Option<Duration>,

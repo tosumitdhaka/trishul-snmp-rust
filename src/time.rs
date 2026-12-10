@@ -89,3 +89,41 @@ pub fn fill_fast_random(buf: &mut [u8]) {
         cell.set(x);
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_clock_monotonic_and_unix_are_sane() {
+        let clock = SystemClock;
+        let t1 = clock.monotonic();
+        let t2 = clock.monotonic();
+        assert!(t2 >= t1);
+        assert!(clock.unix() > 1_700_000_000);
+    }
+
+    #[test]
+    fn system_rng_fills_buffers_non_trivially() {
+        let rng = SystemRng;
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        rng.fill_bytes(&mut a);
+        rng.fill_bytes(&mut b);
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn fast_rng_handles_arbitrary_lengths_including_unaligned() {
+        let rng = FastRng;
+        let mut empty = [];
+        rng.fill_bytes(&mut empty);
+
+        let mut small = [0u8; 3];
+        let mut large = [0u8; 29];
+        rng.fill_bytes(&mut small);
+        rng.fill_bytes(&mut large);
+        assert_ne!(large, [0u8; 29]);
+    }
+}

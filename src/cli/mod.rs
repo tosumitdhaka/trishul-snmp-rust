@@ -1,4 +1,4 @@
-//! CLI entry point (← cli/main.py)
+//! CLI entry point
 //!
 //! Thin command layer over the library: parse (clap), validate
 //! (`common.rs`), run, render (`output.rs`). Exit codes follow the reference
@@ -369,7 +369,7 @@ fn handle_decode_notification(args: DecodeArgs) -> Result<i32, String> {
 // ── shared plumbing (the reference's `_manager_from_args` /
 // ── `_notifier_from_args` / `_run_response_command`) ────────────────────────
 
-/// The shared single-exchange command path (main.py:_run_response_command):
+/// The shared single-exchange command path:
 /// connect, run one operation, render, exit 0 on no_error else 1. The
 /// operation is a closure returning a pinned future borrowing the manager
 /// (HRTB) so `get`/`get_next`/`get_bulk` share one implementation without
@@ -421,7 +421,7 @@ async fn connect_live_manager(live: &LiveArgs) -> Result<Manager, String> {
     .await
 }
 
-/// Loads the optional bundle (main.py:load_bundle_from_args).
+/// Loads the optional bundle.
 fn load_optional_bundle(path: Option<&PathBuf>) -> Result<Option<MibBundle>, String> {
     match path {
         Some(path) => load_bundle(path).map(Some).map_err(cli_error),
@@ -429,7 +429,7 @@ fn load_optional_bundle(path: Option<&PathBuf>) -> Result<Option<MibBundle>, Str
     }
 }
 
-/// The shared manager connect path (main.py:_manager_from_args).
+/// The shared manager connect path.
 fn parse_timeout(timeout: f64) -> Result<Duration, String> {
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(format!(
@@ -505,7 +505,7 @@ async fn connect_manager(
     })
 }
 
-/// The shared notifier connect path (main.py:_notifier_from_args).
+/// The shared notifier connect path.
 async fn connect_notifier(
     security: &CliSecurity,
     host: &str,
@@ -568,7 +568,7 @@ fn cli_error(error: Error) -> String {
     }
 }
 
-/// Loads the decode-input bytes (main.py:_load_notification_bytes).
+/// Loads the decode-input bytes.
 fn load_notification_bytes(args: &DecodeArgs) -> Result<Vec<u8>, String> {
     if let Some(hex_input) = &args.hex_input {
         return common::parse_hex_bytes(hex_input);
