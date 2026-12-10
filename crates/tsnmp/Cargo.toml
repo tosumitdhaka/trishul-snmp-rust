@@ -1,16 +1,31 @@
 [package]
 name = "tsnmp"
-version = "0.1.1"
-edition = "2024"
-rust-version = "1.88"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Alias crate: tsnmp and trishul-snmp are the same Rust SNMP toolkit (manager v1/v2c/v3, notifications, responder, MIB, CLI)"
-repository = "https://github.com/tosumitdhaka/trishul-snmp-rust"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 readme = "README.md"
 keywords = ["snmp", "snmpv3", "network", "monitoring", "async"]
 categories = ["network-programming"]
 
+[features]
+default = ["v3", "mib", "cli"]
+v3 = ["trishul-snmp/v3"]
+mib = ["trishul-snmp/mib"]
+cli = ["trishul-snmp/cli"]
+serde = ["trishul-snmp/serde"]
+tracing = ["trishul-snmp/tracing"]
+
+[[bin]]
+name = "tsnmp"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [dependencies]
 # Path for local dev; crates.io resolves the version requirement when the
 # alias is published (the workflow publishes trishul-snmp first).
-trishul-snmp = { path = "../..", version = "0.1.1" }
+trishul-snmp = { path = "../..", version = "0.2.0", default-features = false }

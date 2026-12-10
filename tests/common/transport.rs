@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use trishul_snmp::codec::message::{SnmpMessage, decode_message, encode_message};
-use trishul_snmp::codec::pdu::{Pdu, PduKind};
+use trishul_snmp::codec::pdu::Pdu;
 use trishul_snmp::error::TransportError;
 use trishul_snmp::transport::udp::UdpTransport;
 use trishul_snmp::types::varbind::VarBind;
@@ -116,14 +116,7 @@ impl UdpTransport for FakeTransport {
 /// Builds a RESPONSE datagram echoing the request's version/community/id.
 pub fn reply_for(request: &[u8], varbinds: Vec<VarBind>) -> Option<Vec<u8>> {
     let message = decode_message(request).ok()?;
-    let pdu = Pdu {
-        kind: PduKind::Response,
-        request_id: message.pdu.request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds,
-        v1_trap: None,
-    };
+    let pdu = Pdu::response(message.pdu.request_id(), 0, 0, varbinds);
     encode_message(&SnmpMessage {
         version: message.version,
         community: message.community,
@@ -136,18 +129,11 @@ pub fn reply_for(request: &[u8], varbinds: Vec<VarBind>) -> Option<Vec<u8>> {
 /// tests; a request id of zero is never used by the dispatcher).
 pub fn reply_for_with_id(
     request: &[u8],
-    request_id: u32,
+    request_id: i32,
     varbinds: Vec<VarBind>,
 ) -> Option<Vec<u8>> {
     let message = decode_message(request).ok()?;
-    let pdu = Pdu {
-        kind: PduKind::Response,
-        request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds,
-        v1_trap: None,
-    };
+    let pdu = Pdu::response(request_id, 0, 0, varbinds);
     encode_message(&SnmpMessage {
         version: message.version,
         community: message.community,

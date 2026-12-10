@@ -102,17 +102,14 @@ mod tests {
     }
 
     fn get_pdu() -> crate::codec::pdu::Pdu {
-        crate::codec::pdu::Pdu {
-            kind: crate::codec::pdu::PduKind::GetRequest,
-            request_id: 7,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+        crate::codec::pdu::Pdu::standard(
+            crate::codec::pdu::StandardPduKind::GetRequest,
+            7,
+            vec![VarBind::new(
                 Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
                 SnmpValue::Null,
             )],
-            v1_trap: None,
-        }
+        )
     }
 
     fn wrapped(protocol: AuthProtocol) -> Vec<u8> {

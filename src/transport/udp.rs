@@ -136,7 +136,10 @@ impl UdpClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match guard.as_ref() {
             Some(socket) => Ok(f(socket)),
-            None => Err(TransportError::Io("UDP client is not open".to_string())),
+            None => Err(TransportError::io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "UDP client is not open",
+            ))),
         }
     }
 }
@@ -165,17 +168,12 @@ impl UdpTransport for UdpClient {
             }
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((self.host.as_str(), self.port))
                 .await
-                .map_err(|e| {
-                    TransportError::Io(format!(
-                        "Unable to resolve UDP target {}:{}: {e}",
-                        self.host, self.port
-                    ))
-                })?
+                .map_err(TransportError::io)?
                 .collect();
             if addrs.is_empty() {
-                return Err(TransportError::Io(format!(
-                    "Unable to resolve UDP target {}:{}",
-                    self.host, self.port
+                return Err(TransportError::io(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("Unable to resolve UDP target {}:{}", self.host, self.port),
                 )));
             }
 
@@ -186,8 +184,9 @@ impl UdpTransport for UdpClient {
                     Some(local) => {
                         if local.is_ipv4() != addr.is_ipv4() {
                             last_error.get_or_insert_with(|| {
-                                TransportError::Io(format!(
-                                    "Local bind address {local} does not match target family {addr}"
+                                TransportError::io(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!("Local bind address {local} does not match target family {addr}"),
                                 ))
                             });
                             continue;
@@ -207,18 +206,13 @@ impl UdpTransport for UdpClient {
                 let socket = match UdpSocket::bind(bind_addr).await {
                     Ok(socket) => socket,
                     Err(e) => {
-                        last_error = Some(TransportError::Io(format!(
-                            "Unable to create UDP socket on {bind_addr}: {e}"
-                        )));
+                        last_error = Some(TransportError::io(e));
                         continue;
                     }
                 };
                 configure_socket_buffers(&socket);
                 if let Err(e) = socket.connect(addr).await {
-                    last_error = Some(TransportError::Io(format!(
-                        "Unable to connect UDP socket to {}:{}: {e}",
-                        self.host, self.port
-                    )));
+                    last_error = Some(TransportError::io(e));
                     continue;
                 }
                 connected_socket = Some(socket);
@@ -227,9 +221,12 @@ impl UdpTransport for UdpClient {
 
             let socket = connected_socket.ok_or_else(|| {
                 last_error.unwrap_or_else(|| {
-                    TransportError::Io(format!(
-                        "Unable to connect UDP socket to {}:{}",
-                        self.host, self.port
+                    TransportError::io(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        format!(
+                            "Unable to connect UDP socket to {}:{}",
+                            self.host, self.port
+                        ),
                     ))
                 })
             })?;
@@ -260,10 +257,7 @@ impl UdpTransport for UdpClient {
         let data = data.to_vec();
         Box::pin(async move {
             let socket = self.with_socket(Arc::clone)?;
-            socket
-                .send(&data)
-                .await
-                .map_err(|e| TransportError::Io(format!("Failed to send UDP datagram: {e}")))?;
+            socket.send(&data).await.map_err(TransportError::io)?;
             Ok(())
         })
     }
@@ -278,9 +272,7 @@ impl UdpTransport for UdpClient {
             let (n, _peer) = match tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await {
                 Err(_elapsed) => return Err(TransportError::Timeout),
                 Ok(Err(e)) => {
-                    return Err(TransportError::Io(format!(
-                        "Failed to receive UDP datagram: {e}"
-                    )));
+                    return Err(TransportError::io(e));
                 }
                 Ok(Ok(result)) => result,
             };
@@ -311,7 +303,7 @@ pub struct UdpServer {
     rx: tokio::sync::Mutex<mpsc::Receiver<ReceivedDatagram>>,
     dropped: Arc<AtomicU64>,
     shutdown: tokio::sync::watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -331,15 +323,14 @@ impl UdpServer {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, TransportError> {
         if queue_capacity < 1 {
-            return Err(TransportError::Io(
-                "queue_capacity must be at least 1".to_string(),
-            ));
+            return Err(TransportError::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "queue_capacity must be at least 1",
+            )));
         }
-        let socket = UdpSocket::bind((host, port)).await.map_err(|e| {
-            TransportError::Io(format!(
-                "Unable to bind UDP server socket on {host}:{port}: {e}"
-            ))
-        })?;
+        let socket = UdpSocket::bind((host, port))
+            .await
+            .map_err(TransportError::io)?;
         configure_socket_buffers(&socket);
         let socket = Arc::new(socket);
         let (tx, rx) = mpsc::channel(queue_capacity);
@@ -379,7 +370,7 @@ impl UdpServer {
                                 .is_none_or(|l| now.saturating_sub(l) >= DROP_LOG_INTERVAL)
                             {
                                 last_drop_warning = Some(now);
-                                eprintln!(
+                                crate::log::warn!(
                                     "UDP receive queue is full (capacity {queue_capacity}); dropping inbound datagrams"
                                 );
                             }
@@ -393,7 +384,7 @@ impl UdpServer {
             rx: tokio::sync::Mutex::new(rx),
             dropped,
             shutdown: shutdown_tx,
-            task,
+            task: Some(task),
         })
     }
 
@@ -416,7 +407,7 @@ impl UdpServer {
         self.socket
             .send_to(data, addr)
             .await
-            .map_err(|e| TransportError::Io(format!("Failed to send UDP datagram: {e}")))?;
+            .map_err(TransportError::io)?;
         Ok(())
     }
 
@@ -425,12 +416,22 @@ impl UdpServer {
     pub async fn receive(&self) -> Option<ReceivedDatagram> {
         self.rx.lock().await.recv().await
     }
+
+    /// Gracefully stops the receive pump task and awaits its completion.
+    pub async fn close(mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
 }
 
 impl Drop for UdpServer {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -527,7 +528,7 @@ mod tests {
         );
         client.open().await.unwrap();
         let err = client.receive(Duration::from_millis(30)).await.unwrap_err();
-        assert_eq!(err, TransportError::Timeout);
+        assert!(matches!(err, TransportError::Timeout));
     }
 
     #[tokio::test]

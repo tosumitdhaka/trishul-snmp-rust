@@ -12,7 +12,7 @@ use crate::error::{Error, ProtocolError};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AuthProtocol {
     /// No authentication.
-    None_,
+    None,
     /// HMAC-MD5-96.
     Md5,
     /// HMAC-SHA-1-96.
@@ -33,7 +33,7 @@ impl AuthProtocol {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            Self::None_ => "NONE",
+            Self::None => "NONE",
             Self::Md5 => "MD5",
             Self::Sha1 => "SHA1",
             Self::Sha224 => "SHA224",
@@ -49,7 +49,7 @@ impl AuthProtocol {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PrivProtocol {
     /// No privacy.
-    None_,
+    None,
     /// AES-128-CFB (RFC 3826).
     Aes128,
     /// AES-192-CFB (Blumenthal derivation).
@@ -65,7 +65,7 @@ pub enum PrivProtocol {
 #[must_use]
 pub fn auth_localized_key_length(protocol: AuthProtocol) -> usize {
     match protocol {
-        AuthProtocol::None_ => 0,
+        AuthProtocol::None => 0,
         AuthProtocol::Md5 => 16,
         AuthProtocol::Sha1 => 20,
         AuthProtocol::Sha224 => 28,
@@ -79,7 +79,7 @@ pub fn auth_localized_key_length(protocol: AuthProtocol) -> usize {
 #[must_use]
 pub fn auth_tag_length(protocol: AuthProtocol) -> usize {
     match protocol {
-        AuthProtocol::None_ => 0,
+        AuthProtocol::None => 0,
         AuthProtocol::Md5 => 12,
         AuthProtocol::Sha1 => 12,
         AuthProtocol::Sha224 => 16,
@@ -92,17 +92,17 @@ pub fn auth_tag_length(protocol: AuthProtocol) -> usize {
 /// Whether the protocol authenticates.
 #[must_use]
 pub fn auth_enabled(protocol: AuthProtocol) -> bool {
-    protocol != AuthProtocol::None_
+    protocol != AuthProtocol::None
 }
 
 /// RFC 3414 §2.6 step 1: engine-independent user key Ku — hash *password*
 /// repeated into a 1 MiB buffer (usm.py:_password_to_ku).
 pub fn password_to_ku(password: &[u8], protocol: AuthProtocol) -> Zeroizing<Vec<u8>> {
-    if protocol == AuthProtocol::None_ {
+    if protocol == AuthProtocol::None {
         return Zeroizing::new(Vec::new());
     }
     let digest = match protocol {
-        AuthProtocol::None_ => Vec::new(),
+        AuthProtocol::None => Vec::new(),
         AuthProtocol::Md5 => stream_ku::<Md5>(password),
         AuthProtocol::Sha1 => stream_ku::<Sha1>(password),
         AuthProtocol::Sha224 => stream_ku::<Sha224>(password),
@@ -172,14 +172,14 @@ pub fn plain_digest(data: &[u8], protocol: AuthProtocol) -> Vec<u8> {
         AuthProtocol::Sha256 => digest_of::<sha2::Sha256>(data),
         AuthProtocol::Sha384 => digest_of::<sha2::Sha384>(data),
         AuthProtocol::Sha512 => digest_of::<sha2::Sha512>(data),
-        AuthProtocol::None_ => Vec::new(),
+        AuthProtocol::None => Vec::new(),
     }
 }
 
 /// The full HMAC digest over `msg` with the localized `key` (usm.py:_compute_auth_tag).
 pub fn hmac_digest(key: &[u8], msg: &[u8], protocol: AuthProtocol) -> Vec<u8> {
     match protocol {
-        AuthProtocol::None_ => Vec::new(),
+        AuthProtocol::None => Vec::new(),
         AuthProtocol::Md5 => hmac_of::<Md5>(key, msg),
         AuthProtocol::Sha1 => hmac_of::<Sha1>(key, msg),
         AuthProtocol::Sha224 => hmac_of::<Sha224>(key, msg),
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn localize_requires_auth_protocol() {
-        let err = localize_key(b"pw", &[1], AuthProtocol::None_).unwrap_err();
+        let err = localize_key(b"pw", &[1], AuthProtocol::None).unwrap_err();
         assert!(err.to_string().contains("Cannot localize key"));
     }
 

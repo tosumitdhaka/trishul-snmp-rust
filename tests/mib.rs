@@ -785,8 +785,8 @@ fn mibnode_symbolic_and_enrich_varbinds_without_bundle() {
     assert_eq!(nodes["status"].symbolic(), "APP-MIB::status");
 
     let enriched = enrich_varbinds(None, vec![vb(&[1, 3, 6, 1], SnmpValue::Integer(7))]);
-    assert_eq!(enriched[0].display_name, None);
-    assert_eq!(enriched[0].display_value.as_deref(), Some("7"));
+    assert_eq!(enriched[0].display_name(), None);
+    assert_eq!(enriched[0].display_value(), Some("7"));
 }
 
 #[test]
@@ -842,18 +842,15 @@ fn rendering_falls_back_for_unknown_oid_lookup_and_untranslated_oid_value() {
         vb(&[1, 3, 6, 1, 4, 1, 99999, 99, 0], SnmpValue::Integer(9)),
         vb(
             &[1, 3, 6, 1, 4, 1, 99999, 98, 0],
-            SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 4, 1, 99999, 200])),
+            SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 4, 1, 99999, 200]))),
         ),
     ];
 
     let enriched = enrich_varbinds(Some(&bundle), varbinds);
-    assert_eq!(enriched[0].display_name, None);
-    assert_eq!(enriched[0].display_value.as_deref(), Some("9"));
-    assert_eq!(enriched[1].display_name, None);
-    assert_eq!(
-        enriched[1].display_value.as_deref(),
-        Some("1.3.6.1.4.1.99999.200")
-    );
+    assert_eq!(enriched[0].display_name(), None);
+    assert_eq!(enriched[0].display_value(), Some("9"));
+    assert_eq!(enriched[1].display_name(), None);
+    assert_eq!(enriched[1].display_value(), Some("1.3.6.1.4.1.99999.200"));
 }
 
 #[test]
@@ -1270,7 +1267,7 @@ fn registry_lookup_metadata_absent_on_legacy_bundle() {
     assert!(metadata.is_some());
     let metadata = metadata.unwrap();
     assert_eq!(metadata.enums, None);
-    assert_eq!(metadata.units, None);
+    assert_eq!(metadata.units.as_deref(), None);
 }
 
 #[test]
@@ -1291,18 +1288,15 @@ fn enrich_varbinds_renders_enums_units_and_bits() {
         ],
     );
 
-    assert_eq!(enriched[0].display_value.as_deref(), Some("down(2)"));
-    assert_eq!(enriched[0].enum_label.as_deref(), Some("down"));
-    assert_eq!(enriched[0].units, None);
-    assert_eq!(
-        enriched[1].display_value.as_deref(),
-        Some("red(0) green(1)")
-    );
-    assert_eq!(enriched[1].enum_label, None);
-    assert_eq!(enriched[1].units, None);
-    assert_eq!(enriched[2].display_value.as_deref(), Some("7"));
-    assert_eq!(enriched[2].enum_label, None);
-    assert_eq!(enriched[2].units.as_deref(), Some("bits/second"));
+    assert_eq!(enriched[0].display_value(), Some("down(2)"));
+    assert_eq!(enriched[0].enum_label(), Some("down"));
+    assert_eq!(enriched[0].units(), None);
+    assert_eq!(enriched[1].display_value(), Some("red(0) green(1)"));
+    assert_eq!(enriched[1].enum_label(), None);
+    assert_eq!(enriched[1].units(), None);
+    assert_eq!(enriched[2].display_value(), Some("7"));
+    assert_eq!(enriched[2].enum_label(), None);
+    assert_eq!(enriched[2].units(), Some("bits/second"));
 }
 
 #[test]
@@ -1330,11 +1324,11 @@ fn enrich_varbinds_unmatched_enum_and_raw_octet_strings() {
         ],
     );
 
-    assert_eq!(enriched[0].display_value.as_deref(), Some("99"));
-    assert_eq!(enriched[0].enum_label, None);
-    assert_eq!(enriched[1].display_value.as_deref(), Some("00"));
-    assert_eq!(enriched[2].display_value.as_deref(), Some("hello"));
-    assert_eq!(enriched[3].display_value.as_deref(), Some("80"));
+    assert_eq!(enriched[0].display_value(), Some("99"));
+    assert_eq!(enriched[0].enum_label(), None);
+    assert_eq!(enriched[1].display_value(), Some("00"));
+    assert_eq!(enriched[2].display_value(), Some("hello"));
+    assert_eq!(enriched[3].display_value(), Some("80"));
 }
 
 #[test]
@@ -1371,7 +1365,7 @@ fn enrich_varbinds_bits_via_textual_convention() {
             SnmpValue::OctetString(vec![0x80]),
         )],
     );
-    assert_eq!(enriched[0].display_value.as_deref(), Some("red(0)"));
+    assert_eq!(enriched[0].display_value(), Some("red(0)"));
 }
 
 // ── rendering (test_rendering.py) ───────────────────────────────────────────
@@ -1389,10 +1383,10 @@ fn bundle_enrichment_renders_imported_enum_labels() {
     );
 
     assert_eq!(
-        enriched[0].display_name.as_deref(),
+        enriched[0].display_name(),
         Some("TEST-APP-MIB::adminStatus.0")
     );
-    assert_eq!(enriched[0].display_value.as_deref(), Some("up(1)"));
+    assert_eq!(enriched[0].display_value(), Some("up(1)"));
 }
 
 #[test]
@@ -1406,16 +1400,16 @@ fn bundle_enrichment_translates_object_identifier_values() {
         Some(&bundle),
         vec![vb(
             &[1, 3, 6, 1, 4, 1, 99999, 3, 0],
-            SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 4, 1, 99999, 2])),
+            SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 4, 1, 99999, 2]))),
         )],
     );
 
     assert_eq!(
-        enriched[0].display_name.as_deref(),
+        enriched[0].display_name(),
         Some("TEST-APP-MIB::peerReference.0")
     );
     assert_eq!(
-        enriched[0].display_value.as_deref(),
+        enriched[0].display_value(),
         Some("TEST-APP-MIB::peerTarget")
     );
 }
@@ -1462,11 +1456,8 @@ fn alias_bundle_prefers_parent_scalar_for_display_name() {
         vec![vb(&[1, 3, 6, 1, 2, 1, 1, 3, 0], SnmpValue::TimeTicks(123))],
     );
 
-    assert_eq!(
-        enriched[0].display_name.as_deref(),
-        Some("SNMPv2-MIB::sysUpTime.0")
-    );
-    assert_eq!(enriched[0].display_value.as_deref(), Some("123"));
+    assert_eq!(enriched[0].display_name(), Some("SNMPv2-MIB::sysUpTime.0"));
+    assert_eq!(enriched[0].display_value(), Some("123"));
 }
 
 // ── vendored bundles end-to-end (re-spec of test_mib_tsmi_e2e.py) ───────────
@@ -1539,34 +1530,19 @@ fn vendored_bundle_renders_enums() {
     );
 
     // ifOperStatus.1 == up(1); ifOperStatus.2 == down(2).
-    assert_eq!(
-        enriched[0].display_name.as_deref(),
-        Some("IF-MIB::ifOperStatus.1")
-    );
-    assert_eq!(enriched[0].display_value.as_deref(), Some("up(1)"));
-    assert_eq!(enriched[0].enum_label.as_deref(), Some("up"));
-    assert_eq!(enriched[1].display_value.as_deref(), Some("down(2)"));
-    assert_eq!(enriched[1].enum_label.as_deref(), Some("down"));
+    assert_eq!(enriched[0].display_name(), Some("IF-MIB::ifOperStatus.1"));
+    assert_eq!(enriched[0].display_value(), Some("up(1)"));
+    assert_eq!(enriched[0].enum_label(), Some("up"));
+    assert_eq!(enriched[1].display_value(), Some("down(2)"));
+    assert_eq!(enriched[1].enum_label(), Some("down"));
     // ifAdminStatus.1 == up(1) (the second enum object in IF-MIB).
-    assert_eq!(
-        enriched[2].display_name.as_deref(),
-        Some("IF-MIB::ifAdminStatus.1")
-    );
-    assert_eq!(enriched[2].display_value.as_deref(), Some("up(1)"));
+    assert_eq!(enriched[2].display_name(), Some("IF-MIB::ifAdminStatus.1"));
+    assert_eq!(enriched[2].display_value(), Some("up(1)"));
     // sysDescr.0 stays a raw octet string; unknown index keeps raw integer.
-    assert_eq!(
-        enriched[3].display_name.as_deref(),
-        Some("SNMPv2-MIB::sysDescr.0")
-    );
-    assert_eq!(
-        enriched[3].display_value.as_deref(),
-        Some("Linux test host")
-    );
-    assert_eq!(
-        enriched[4].display_name.as_deref(),
-        Some("IF-MIB::ifIndex.7")
-    );
-    assert_eq!(enriched[4].display_value.as_deref(), Some("7"));
+    assert_eq!(enriched[3].display_name(), Some("SNMPv2-MIB::sysDescr.0"));
+    assert_eq!(enriched[3].display_value(), Some("Linux test host"));
+    assert_eq!(enriched[4].display_name(), Some("IF-MIB::ifIndex.7"));
+    assert_eq!(enriched[4].display_value(), Some("7"));
 }
 
 #[test]
@@ -1587,15 +1563,12 @@ fn vendored_bundle_renders_bits_and_units() {
         ],
     );
 
-    assert_eq!(
-        enriched[0].display_name.as_deref(),
-        Some("TEST-E2E-MIB::status.0")
-    );
-    assert_eq!(enriched[0].display_value.as_deref(), Some("up(1)"));
-    assert_eq!(enriched[0].enum_label.as_deref(), Some("up"));
-    assert_eq!(enriched[1].display_value.as_deref(), Some("7"));
-    assert_eq!(enriched[1].units.as_deref(), Some("bits/second"));
-    assert_eq!(enriched[2].display_value.as_deref(), Some("red(0)"));
+    assert_eq!(enriched[0].display_name(), Some("TEST-E2E-MIB::status.0"));
+    assert_eq!(enriched[0].display_value(), Some("up(1)"));
+    assert_eq!(enriched[0].enum_label(), Some("up"));
+    assert_eq!(enriched[1].display_value(), Some("7"));
+    assert_eq!(enriched[1].units(), Some("bits/second"));
+    assert_eq!(enriched[2].display_value(), Some("red(0)"));
 }
 
 #[test]
@@ -1606,7 +1579,7 @@ fn vendored_bundle_lookup_metadata() {
     let metadata = metadata.expect("ifOperStatus resolves");
     assert_eq!(metadata.syntax.as_deref(), Some("INTEGER"));
     assert!(metadata.enums.is_some());
-    assert_eq!(metadata.units, None);
+    assert_eq!(metadata.units.as_deref(), None);
 
     // Ipv6Address textual convention resolves through the imports graph.
     let ipv6 = bundle.resolve_type("IF-MIB", "Ipv6Address");
@@ -1650,7 +1623,6 @@ async fn manager_with_bundle(port: u16, bundle: &MibBundle) -> trishul_snmp::man
             host: "127.0.0.1".to_string(),
             port,
             community: "public".to_string(),
-            bundle: Some(std::sync::Arc::new(bundle.clone())),
             timeout: std::time::Duration::from_millis(300),
             retries: 0,
             ..Default::default()
@@ -1658,6 +1630,7 @@ async fn manager_with_bundle(port: u16, bundle: &MibBundle) -> trishul_snmp::man
     )
     .await
     .unwrap()
+    .with_bundle(bundle.clone())
 }
 
 #[tokio::test]
@@ -1675,10 +1648,10 @@ async fn manager_get_resolves_symbolic_targets_and_enriches_with_bundle() {
     let response = manager.get(vec!["IF-MIB::ifDescr.1"]).await.unwrap();
     assert_eq!(response.error_status, ErrorStatus::NoError);
     assert_eq!(
-        response.varbinds[0].display_name.as_deref(),
+        response.varbinds[0].display_name(),
         Some("IF-MIB::ifDescr.1")
     );
-    assert_eq!(response.varbinds[0].display_value.as_deref(), Some("eth0"));
+    assert_eq!(response.varbinds[0].display_value(), Some("eth0"));
     agent.stop();
 }
 
@@ -1703,6 +1676,7 @@ async fn manager_walk_and_bulkwalk_resolve_symbolic_root_and_enrich() {
             WalkOptions {
                 bulk: false,
                 max_repetitions: 10,
+                ..Default::default()
             },
         )
         .await
@@ -1713,6 +1687,7 @@ async fn manager_walk_and_bulkwalk_resolve_symbolic_root_and_enrich() {
             WalkOptions {
                 bulk: true,
                 max_repetitions: 10,
+                ..Default::default()
             },
         )
         .await
@@ -1727,14 +1702,14 @@ async fn manager_walk_and_bulkwalk_resolve_symbolic_root_and_enrich() {
     assert_eq!(
         next_walked
             .iter()
-            .map(|vb| vb.display_name.as_deref().unwrap())
+            .map(|vb| vb.display_name().unwrap())
             .collect::<Vec<_>>(),
         expected
     );
     assert_eq!(
         bulk_walked
             .iter()
-            .map(|vb| vb.display_name.as_deref().unwrap())
+            .map(|vb| vb.display_name().unwrap())
             .collect::<Vec<_>>(),
         expected
     );

@@ -1,19 +1,29 @@
-//! Error, UnwrapOutcome, EngineReport (← errors.py)
+//! Crate error taxonomy (`Error`, `ProtocolError`, `TransportError`, etc.).
 
-use crate::codec::pdu::Pdu;
+use std::fmt;
+use std::sync::Arc;
+
 use crate::types::oid::InvalidOid;
 use crate::types::varbind::ErrorStatus;
 
-/// A malformed or unsupported wire-data failure (← `errors.py:ProtocolError`).
+/// A malformed or unsupported wire-data failure.
 ///
 /// Carries the byte offset into the input where decoding failed when known.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("protocol error at offset {offset:?}: {message}")]
 pub struct ProtocolError {
     /// Byte offset into the input where the failure was detected.
     pub offset: Option<usize>,
     /// Human-readable failure description.
     pub message: String,
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.offset {
+            Some(offset) => write!(f, "protocol error at offset {offset}: {}", self.message),
+            None => write!(f, "protocol error: {}", self.message),
+        }
+    }
 }
 
 impl ProtocolError {
@@ -36,24 +46,38 @@ impl ProtocolError {
     }
 }
 
-/// A socket or network transport failure (← `errors.py:TransportError`).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// A socket or network transport failure.
+#[non_exhaustive]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum TransportError {
-    /// An I/O or resolution failure.
+    /// An I/O or resolution failure, preserving the underlying `std::io::Error`
+    /// as `Error::source()` while keeping `TransportError: Clone`.
     #[error("transport failure: {0}")]
-    Io(String),
-    /// A receive timed out (← `RequestTimeoutError`, added: the §6 taxonomy's
-    /// `Error::Timeout` is the post-retry surface; the per-receive timeout is
-    /// carried here so the retry loop can distinguish it from other failures).
+    Io(#[source] Arc<std::io::Error>),
+    /// A receive timed out.
     #[error("SNMP request timed out waiting for a response")]
     Timeout,
 }
 
-/// A bundled-MIB load or validation failure (← `errors.py:BundleError`).
+impl TransportError {
+    /// Wraps an `std::io::Error` into `TransportError::Io`.
+    #[must_use]
+    pub fn io(err: std::io::Error) -> Self {
+        Self::Io(Arc::new(err))
+    }
+}
+
+impl From<std::io::Error> for TransportError {
+    fn from(err: std::io::Error) -> Self {
+        Self::io(err)
+    }
+}
+
+/// A bundled-MIB load or validation failure.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BundleError {
-    /// A module or bundle artifact is structurally invalid, with its path
-    /// (← `errors.py:BundleValidationError`).
+    /// A module or bundle artifact is structurally invalid, with its path.
     #[error("bundle validation failed: {message} (path: {path})")]
     Validation { path: String, message: String },
     /// The bundle could not be loaded.
@@ -61,27 +85,26 @@ pub enum BundleError {
     Load(String),
 }
 
-/// Symbolic or numeric translation failure (← `errors.py:TranslationError`).
+/// Symbolic or numeric translation failure.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TranslationError {
-    /// A base-class translation failure with a free-form message
-    /// (← `errors.py:TranslationError`, e.g. "Translation target cannot be
-    /// empty").
+    /// A base-class translation failure with a free-form message.
     #[error("{0}")]
     Message(String),
-    /// An OID string or path is malformed (← `InvalidOidError`).
+    /// An OID string or path is malformed.
     #[error("invalid OID: {0}")]
     InvalidOid(#[from] InvalidOid),
-    /// A symbolic identifier cannot be resolved (← `UnknownSymbolError`).
+    /// A symbolic identifier cannot be resolved.
     #[error("unknown symbol: {0}")]
     UnknownSymbol(String),
-    /// A numeric OID cannot be resolved (← `UnknownOidError`).
+    /// A numeric OID cannot be resolved.
     #[error("unknown OID: {0}")]
     UnknownOid(String),
 }
 
-/// A usmStatsNotInTimeWindows REPORT's raw bytes plus the adopted peer engine
-/// state (← `errors.py:EngineRecoveryReportError`).
+/// A `usmStatsNotInTimeWindows` REPORT's raw bytes plus the adopted peer engine
+/// state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineReport {
     /// The raw REPORT message bytes.
@@ -94,24 +117,9 @@ pub struct EngineReport {
     pub engine_time: u32,
 }
 
-/// Typed outcome of `unwrap_message`, replacing `Option` + exception selection
-/// (← usm.py:341–391, community.py:41–47).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnwrapOutcome {
-    /// The message decoded and passed security checks.
-    Ok(Pdu),
-    /// Wrong community/user/engine: silently skip.
-    NotForUs,
-    /// Structurally malformed; listeners count and drop, dispatchers skip.
-    Malformed(ProtocolError),
-    /// HMAC mismatch; surfaces, never swallowed as `NotForUs`.
-    AuthFailed,
-    /// usmStatsNotInTimeWindows REPORT; the model already adopted the state.
-    EngineRecoveryPending,
-}
-
-/// Top-level crate error (docs/architecture.md §6, ← errors.py).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Top-level crate error.
+#[non_exhaustive]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     /// Malformed or unsupported wire data; carries a byte offset.
     #[error(transparent)]
@@ -121,15 +129,15 @@ pub enum Error {
     Transport(#[from] TransportError),
     /// Retries exhausted.
     #[error("request timed out after {attempts} attempt(s)")]
-    Timeout { attempts: u8 },
+    Timeout { attempts: u32 },
     /// HMAC mismatch; `Debug` never contains key material.
     #[error("authentication failed")]
     Authentication,
-    /// Engine-recovery REPORT pending adoption (see `UnwrapOutcome`).
+    /// Engine-recovery REPORT pending adoption.
     #[error("engine recovery pending")]
     EngineRecovery(EngineReport),
     /// A walk terminated early on an error response.
-    #[error("walk aborted: {status:?} at index {index}")]
+    #[error("walk aborted: {} at index {index}", status.label())]
     WalkAborted { status: ErrorStatus, index: u32 },
     /// Bundle loading or validation failure.
     #[error(transparent)]
@@ -137,7 +145,7 @@ pub enum Error {
     /// Symbolic or numeric translation failure.
     #[error(transparent)]
     Translation(#[from] TranslationError),
-    /// Constructor validation failure.
+    /// Constructor or argument validation failure.
     #[error("invalid input: {0}")]
     InvalidInput(String),
 }

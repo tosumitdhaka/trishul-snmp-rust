@@ -319,14 +319,19 @@ pub fn parse_snmp_value(value: &str, bundle: Option<&MibBundle>) -> Result<SnmpV
         return Err(format!("Value must use TYPE:VALUE form: {value}"));
     }
     match normalized_type.as_str() {
-        "int" | "integer" => Ok(SnmpValue::Integer(parse_int(raw_value, "integer")?)),
+        "int" | "integer" => {
+            let v = parse_int(raw_value, "integer")?;
+            let v32 = i32::try_from(v)
+                .map_err(|_| format!("Integer out of 32-bit range: {raw_value}"))?;
+            Ok(SnmpValue::Integer(v32))
+        }
         // The reference encodes the raw (untrimmed) payload for str/string.
         "str" | "string" => Ok(SnmpValue::OctetString(raw_value.as_bytes().to_vec())),
         "hex" => Ok(SnmpValue::OctetString(parse_hex_bytes(raw_value)?)),
-        "oid" => Ok(SnmpValue::ObjectIdentifier(resolve_oid_target(
+        "oid" => Ok(SnmpValue::ObjectIdentifier(Box::new(resolve_oid_target(
             raw_value.trim(),
             bundle,
-        )?)),
+        )?))),
         "ip" | "ip-address" => {
             let addr = Ipv4Addr::from_str(raw_value.trim())
                 .map_err(|_| format!("Invalid IP address: {value}"))?;
@@ -402,7 +407,7 @@ fn parse_v3_user(usm: &UsmArgs) -> Result<UsmUser, String> {
     let auth_key = resolve_secret(&usm.auth_key, &usm.auth_key_env, "auth")?;
     let priv_key = resolve_secret(&usm.priv_key, &usm.priv_key_env, "priv")?;
 
-    if auth_protocol == AuthProtocol::None_ {
+    if auth_protocol == AuthProtocol::None {
         if auth_key.is_some() {
             return Err(
                 "--auth-key and --auth-key-env require --auth-protocol to be md5, sha1, sha224, sha256, sha384, or sha512"
@@ -413,7 +418,7 @@ fn parse_v3_user(usm: &UsmArgs) -> Result<UsmUser, String> {
         return Err("SNMPv3 auth requires exactly one of --auth-key or --auth-key-env".to_string());
     }
 
-    if priv_protocol == PrivProtocol::None_ {
+    if priv_protocol == PrivProtocol::None {
         if priv_key.is_some() {
             return Err(
                 "--priv-key and --priv-key-env require --priv-protocol to be aes128, aes192, aes256, or 3des-ede"
@@ -421,7 +426,7 @@ fn parse_v3_user(usm: &UsmArgs) -> Result<UsmUser, String> {
             );
         }
     } else {
-        if auth_protocol == AuthProtocol::None_ {
+        if auth_protocol == AuthProtocol::None {
             return Err("--priv-protocol requires --auth-protocol to be enabled".to_string());
         }
         if priv_key.is_none() {
@@ -434,9 +439,9 @@ fn parse_v3_user(usm: &UsmArgs) -> Result<UsmUser, String> {
     UsmUser::new(
         username,
         auth_protocol,
-        AuthKey::Passphrase(auth_key.unwrap_or_default()),
+        AuthKey::passphrase(auth_key.unwrap_or_default()),
         priv_protocol,
-        PrivKey::Passphrase(priv_key.unwrap_or_default()),
+        PrivKey::passphrase(priv_key.unwrap_or_default()),
     )
     .map_err(|e| e.to_string())
 }
@@ -628,7 +633,7 @@ fn parse_non_negative_u64(value: &str, field: &str) -> Result<u64, String> {
 
 fn parse_auth_protocol(value: &str) -> Result<AuthProtocol, String> {
     match value {
-        "none" => Ok(AuthProtocol::None_),
+        "none" => Ok(AuthProtocol::None),
         "md5" => Ok(AuthProtocol::Md5),
         "sha1" => Ok(AuthProtocol::Sha1),
         "sha224" => Ok(AuthProtocol::Sha224),
@@ -641,7 +646,7 @@ fn parse_auth_protocol(value: &str) -> Result<AuthProtocol, String> {
 
 fn parse_priv_protocol(value: &str) -> Result<PrivProtocol, String> {
     match value {
-        "none" => Ok(PrivProtocol::None_),
+        "none" => Ok(PrivProtocol::None),
         "des" => Err(
             "DES-CBC privacy is unavailable: tsnmp locks DES-CBC out; use aes128, aes192, aes256, or 3des-ede"
                 .to_string(),
@@ -726,9 +731,9 @@ mod tests {
                 context_name,
                 local_engine,
             } => {
-                assert_eq!(user.username, "alice");
-                assert_eq!(user.auth_protocol, AuthProtocol::None_);
-                assert_eq!(user.priv_protocol, PrivProtocol::None_);
+                assert_eq!(user.username(), "alice");
+                assert_eq!(user.auth_protocol(), AuthProtocol::None);
+                assert_eq!(user.priv_protocol(), PrivProtocol::None);
                 assert_eq!(context_name, b"alerts");
                 assert!(local_engine.is_none());
             }
@@ -756,10 +761,16 @@ mod tests {
             parse_cli_security(&security, "", false, false, &LocalEngineArgs::default()).unwrap();
         match parsed {
             CliSecurity::V3 { user, .. } => {
-                assert_eq!(user.auth_protocol, AuthProtocol::Sha256);
-                assert_eq!(user.auth_key, AuthKey::Passphrase(b"auth-secret".to_vec()));
-                assert_eq!(user.priv_protocol, PrivProtocol::Aes128);
-                assert_eq!(user.priv_key, PrivKey::Passphrase(b"priv-secret".to_vec()));
+                assert_eq!(user.auth_protocol(), AuthProtocol::Sha256);
+                assert_eq!(
+                    user.auth_key(),
+                    &AuthKey::passphrase(b"auth-secret".to_vec())
+                );
+                assert_eq!(user.priv_protocol(), PrivProtocol::Aes128);
+                assert_eq!(
+                    user.priv_key(),
+                    &PrivKey::passphrase(b"priv-secret".to_vec())
+                );
             }
             CliSecurity::Community { .. } => panic!("expected v3 security"),
         }
@@ -981,7 +992,7 @@ mod tests {
         let parsed = parse_listener_cli_security("3", &communities, &usm, &local_engine).unwrap();
         match parsed {
             ListenerCliSecurity::V3 { user, local_engine } => {
-                assert_eq!(user.username, "alice");
+                assert_eq!(user.username(), "alice");
                 assert_eq!(local_engine.engine_id, vec![0x80, 0x00, 0x01, 0x02, 0x03]);
             }
             ListenerCliSecurity::Community { .. } => panic!("expected v3 listener"),
@@ -1022,9 +1033,9 @@ mod tests {
         let user = parse_decode_notification_user("3", &usm)
             .unwrap()
             .expect("v3 user");
-        assert_eq!(user.username, "alice");
-        assert_eq!(user.auth_protocol, AuthProtocol::Md5);
-        assert_eq!(user.auth_key, AuthKey::Passphrase(b"secret".to_vec()));
+        assert_eq!(user.username(), "alice");
+        assert_eq!(user.auth_protocol(), AuthProtocol::Md5);
+        assert_eq!(user.auth_key(), &AuthKey::passphrase(b"secret".to_vec()));
     }
 
     #[test]
@@ -1193,7 +1204,7 @@ mod tests {
         );
         assert_eq!(
             parse_snmp_value("oid:1.3.6.1.2.1", None).unwrap(),
-            SnmpValue::ObjectIdentifier(Oid::from_arcs(&[1, 3, 6, 1, 2, 1]).unwrap())
+            SnmpValue::ObjectIdentifier(Box::new(Oid::from_arcs(&[1, 3, 6, 1, 2, 1]).unwrap()))
         );
     }
 
@@ -1246,7 +1257,7 @@ mod tests {
                 parse_cli_security(&security, "", false, false, &LocalEngineArgs::default())
                     .unwrap();
             match parsed {
-                CliSecurity::V3 { user, .. } => assert_eq!(user.auth_protocol, protocol),
+                CliSecurity::V3 { user, .. } => assert_eq!(user.auth_protocol(), protocol),
                 CliSecurity::Community { .. } => panic!("expected v3 security"),
             }
         }
@@ -1270,7 +1281,7 @@ mod tests {
                 parse_cli_security(&security, "", false, false, &LocalEngineArgs::default())
                     .unwrap();
             match parsed {
-                CliSecurity::V3 { user, .. } => assert_eq!(user.priv_protocol, protocol),
+                CliSecurity::V3 { user, .. } => assert_eq!(user.priv_protocol(), protocol),
                 CliSecurity::Community { .. } => panic!("expected v3 security"),
             }
         }

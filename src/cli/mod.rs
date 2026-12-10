@@ -18,7 +18,6 @@ use std::future::Future;
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -42,10 +41,10 @@ use crate::manager::walk::WalkOptions;
 use crate::mib::MibBundle;
 use crate::mib::loader::load_bundle;
 use crate::notify::event::decode_notification;
-use crate::notify::listener::{ListenerConfig, NotificationListener, V3NotificationListener};
-use crate::notify::sender::{Notifier, V1TrapSpec};
+use crate::notify::listener::{ListenerAuth, ListenerConfig, NotificationListener};
+use crate::notify::sender::{Notifier, NotifierConfig, V1TrapSpec};
 use crate::security::usm::V3Config;
-use crate::time::{SystemClock, SystemRng};
+
 use crate::types::varbind::ErrorStatus;
 
 /// Runs the CLI and returns the process exit code.
@@ -136,10 +135,9 @@ async fn handle_walk(args: WalkArgs) -> Result<i32, String> {
         bundle,
     )
     .await?;
-    let opts = WalkOptions {
-        bulk: !args.no_bulk,
-        max_repetitions: args.max_repetitions,
-    };
+    let opts = WalkOptions::default()
+        .with_bulk(!args.no_bulk)
+        .with_max_repetitions(args.max_repetitions);
     let varbinds = manager
         .walk(args.root.as_str(), opts)
         .await
@@ -169,10 +167,9 @@ async fn handle_bulk_walk(args: BulkWalkArgs) -> Result<i32, String> {
         bundle,
     )
     .await?;
-    let opts = WalkOptions {
-        bulk: true,
-        max_repetitions: args.max_repetitions,
-    };
+    let opts = WalkOptions::default()
+        .with_bulk(true)
+        .with_max_repetitions(args.max_repetitions);
     let varbinds = manager
         .bulkwalk(args.root.as_str(), opts)
         .await
@@ -192,7 +189,7 @@ async fn handle_trap(args: TrapArgs) -> Result<i32, String> {
         &args.v1_trap,
     )?;
     let bundle = load_optional_bundle(args.notifier.bundle.as_ref())?;
-    let varbinds = parse_notification_varbinds(&args.notifier.varbinds, bundle.as_deref())?;
+    let varbinds = parse_notification_varbinds(&args.notifier.varbinds, bundle.as_ref())?;
     let security = parse_cli_security(
         &args.notifier.security,
         &args.notifier.context_name,
@@ -229,7 +226,8 @@ async fn handle_trap(args: TrapArgs) -> Result<i32, String> {
                 )
             })?;
         let spec = V1TrapSpec {
-            enterprise: crate::target::Target::from(enterprise.as_str()),
+            enterprise: crate::target::Target::try_from(enterprise.as_str())
+                .map_err(|e| cli_error(e.into()))?,
             agent_addr,
             generic_trap: args.v1_trap.generic_trap.unwrap_or(6),
             specific_trap: args.v1_trap.specific_trap.unwrap_or(0),
@@ -270,7 +268,7 @@ async fn handle_inform(args: InformArgs) -> Result<i32, String> {
         return Err("inform requires a notification OID target".to_string());
     };
     let bundle = load_optional_bundle(args.notifier.bundle.as_ref())?;
-    let varbinds = parse_notification_varbinds(&args.notifier.varbinds, bundle.as_deref())?;
+    let varbinds = parse_notification_varbinds(&args.notifier.varbinds, bundle.as_ref())?;
     let security = parse_cli_security(
         &args.notifier.security,
         &args.notifier.context_name,
@@ -316,52 +314,38 @@ async fn handle_listen(args: ListenArgs) -> Result<i32, String> {
     let remaining = args.count as usize;
     let mut received = 0usize;
 
-    let base_config = ListenerConfig {
-        host: args.host.clone(),
-        port: args.port,
-        bundle,
-        ..Default::default()
-    };
-    match security {
+    let mut config = match security {
         ListenerCliSecurity::Community { communities } => {
-            let listener = NotificationListener::bind(ListenerConfig {
-                communities: communities
-                    .map(|list| list.into_iter().map(|c| c.into_bytes()).collect()),
-                ..base_config
-            })
-            .await
-            .map_err(cli_error)?;
-            if args.port == 0 {
-                eprintln!("listening on {}", listener.local_addr());
-                let _ = std::io::stderr().flush();
+            let mut cfg = ListenerConfig::v2c(&args.host, args.port);
+            if let Some(list) = communities {
+                cfg.auth = ListenerAuth::V2c {
+                    communities: Some(list.into_iter().map(|c| c.into_bytes()).collect()),
+                };
             }
-            listen_loop(
-                || listener.recv(),
-                remaining,
-                &mut received,
-                args.json,
-                args.numeric,
-            )
-            .await?;
+            cfg
         }
         ListenerCliSecurity::V3 { user, local_engine } => {
-            let listener = V3NotificationListener::bind(base_config, user, local_engine)
-                .await
-                .map_err(cli_error)?;
-            if args.port == 0 {
-                eprintln!("listening on {}", listener.local_addr());
-                let _ = std::io::stderr().flush();
-            }
-            listen_loop(
-                || listener.recv(),
-                remaining,
-                &mut received,
-                args.json,
-                args.numeric,
-            )
-            .await?;
+            ListenerConfig::v3(&args.host, args.port, user, local_engine)
         }
+    };
+    if let Some(bundle) = bundle {
+        config = config.with_bundle(bundle);
     }
+    let listener = NotificationListener::bind(config)
+        .await
+        .map_err(cli_error)?;
+    if args.port == 0 {
+        eprintln!("listening on {}", listener.local_addr());
+        let _ = std::io::stderr().flush();
+    }
+    listen_loop(
+        || listener.recv(),
+        remaining,
+        &mut received,
+        args.json,
+        args.numeric,
+    )
+    .await?;
     Ok(0)
 }
 
@@ -404,7 +388,7 @@ fn handle_decode_notification(args: DecodeArgs) -> Result<i32, String> {
     let user = parse_decode_notification_user(&args.snmp_version, &args.usm)?;
     let data = load_notification_bytes(&args)?;
     let event =
-        decode_notification(&data, None, user.as_ref(), bundle.as_deref()).map_err(cli_error)?;
+        decode_notification(&data, None, user.as_ref(), bundle.as_ref()).map_err(cli_error)?;
     println!(
         "{}",
         render_notification_event(&event, args.json, args.numeric, false)
@@ -447,8 +431,10 @@ where
     .await?;
     let target_refs: Vec<crate::target::Target> = targets
         .iter()
-        .map(|target| crate::target::Target::from(target.as_str()))
-        .collect();
+        .map(|target| {
+            crate::target::Target::try_from(target.as_str()).map_err(|e| cli_error(e.into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let response = operation(&manager, target_refs).await.map_err(cli_error)?;
     println!("{}", render_response(&response, live.json, live.numeric));
     Ok(if response.error_status == ErrorStatus::NoError {
@@ -465,9 +451,9 @@ type BoxResponse<'a> = std::pin::Pin<
 >;
 
 /// Loads the optional bundle (main.py:load_bundle_from_args).
-fn load_optional_bundle(path: Option<&PathBuf>) -> Result<Option<Arc<MibBundle>>, String> {
+fn load_optional_bundle(path: Option<&PathBuf>) -> Result<Option<MibBundle>, String> {
     match path {
-        Some(path) => load_bundle(path).map(Arc::new).map(Some).map_err(cli_error),
+        Some(path) => load_bundle(path).map(Some).map_err(cli_error),
         None => Ok(None),
     }
 }
@@ -489,45 +475,41 @@ async fn connect_manager(
     port: u16,
     timeout: f64,
     retries: u32,
-    bundle: Option<Arc<MibBundle>>,
+    bundle: Option<MibBundle>,
 ) -> Result<Manager, String> {
     let timeout = parse_timeout(timeout)?;
-    match security {
+    let manager = match security {
         CliSecurity::Community { community, version } => {
-            let config = crate::security::community::CommunityConfig {
-                host: host.to_string(),
-                port,
-                community: community.clone(),
-                bundle,
-                timeout,
-                retries,
-                rng: Arc::new(SystemRng),
-            };
+            let config = crate::security::community::CommunityConfig::new(host, community)
+                .with_port(port)
+                .with_timeout(timeout)
+                .with_retries(retries);
             if version == "1" {
-                Manager::connect_v1(config).await.map_err(cli_error)
+                Manager::connect_v1(config).await.map_err(cli_error)?
             } else {
-                Manager::connect_v2c(config).await.map_err(cli_error)
+                Manager::connect_v2c(config).await.map_err(cli_error)?
             }
         }
         CliSecurity::V3 {
             user,
             context_name,
             local_engine,
-        } => Manager::connect_v3(V3Config {
-            host: host.to_string(),
-            port,
-            user: user.clone(),
-            context_name: context_name.clone(),
-            local_engine: local_engine.clone(),
-            bundle,
-            timeout,
-            retries,
-            clock: Arc::new(SystemClock),
-            rng: Arc::new(SystemRng),
-        })
-        .await
-        .map_err(cli_error),
-    }
+        } => {
+            let mut config = V3Config::new(host, user.clone())
+                .with_port(port)
+                .with_context_name(context_name.clone())
+                .with_timeout(timeout)
+                .with_retries(retries);
+            if let Some(engine) = local_engine {
+                config = config.with_local_engine(engine.clone());
+            }
+            Manager::connect_v3(config).await.map_err(cli_error)?
+        }
+    };
+    Ok(match bundle {
+        Some(b) => manager.with_bundle(b),
+        None => manager,
+    })
 }
 
 /// The shared notifier connect path (main.py:_notifier_from_args).
@@ -537,45 +519,41 @@ async fn connect_notifier(
     port: u16,
     timeout: f64,
     retries: u32,
-    bundle: Option<Arc<MibBundle>>,
+    bundle: Option<MibBundle>,
 ) -> Result<Notifier, String> {
     let timeout = parse_timeout(timeout)?;
-    match security {
+    let notifier = match security {
         CliSecurity::Community { community, version } => {
-            let config = crate::security::community::CommunityConfig {
-                host: host.to_string(),
-                port,
-                community: community.clone(),
-                bundle,
-                timeout,
-                retries,
-                rng: Arc::new(SystemRng),
-            };
+            let config = NotifierConfig::new(host, community)
+                .with_port(port)
+                .with_timeout(timeout)
+                .with_retries(retries);
             if version == "1" {
-                Notifier::connect_v1(config).await.map_err(cli_error)
+                Notifier::connect_v1(config).await.map_err(cli_error)?
             } else {
-                Notifier::connect_v2c(config).await.map_err(cli_error)
+                Notifier::connect_v2c(config).await.map_err(cli_error)?
             }
         }
         CliSecurity::V3 {
             user,
             context_name,
             local_engine,
-        } => Notifier::connect_v3(V3Config {
-            host: host.to_string(),
-            port,
-            user: user.clone(),
-            context_name: context_name.clone(),
-            local_engine: local_engine.clone(),
-            bundle,
-            timeout,
-            retries,
-            clock: Arc::new(SystemClock),
-            rng: Arc::new(SystemRng),
-        })
-        .await
-        .map_err(cli_error),
-    }
+        } => {
+            let mut config = V3Config::new(host, user.clone())
+                .with_port(port)
+                .with_context_name(context_name.clone())
+                .with_timeout(timeout)
+                .with_retries(retries);
+            if let Some(engine) = local_engine {
+                config = config.with_local_engine(engine.clone());
+            }
+            Notifier::connect_v3(config).await.map_err(cli_error)?
+        }
+    };
+    Ok(match bundle {
+        Some(b) => notifier.with_bundle(b),
+        None => notifier,
+    })
 }
 
 /// Maps library errors to the user-facing message. `WalkAborted` is rewrapped

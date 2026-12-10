@@ -1,33 +1,28 @@
-//! V1 GETBULK→GETNEXT downgrade (← client.py:229–308)
+//! V1 GETBULK→GETNEXT downgrade
 
 use crate::error::Error;
 use crate::manager::Manager;
-use crate::target::{Target, normalize_targets};
+use crate::target::IntoTarget;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::{ErrorStatus, Response, VarBind};
 
 /// Implements GETBULK semantics for v1 managers by downgrading to repeated
-/// GETNEXT requests (← client.py:V1Manager.get_bulk, client.py:229–308).
-///
-/// - the first `non_repeaters` OIDs are fetched once each;
-/// - the remaining OIDs are fetched `max_repetitions` times, interleaved in
-///   repetition-major order (column-major: one GETNEXT per column per round);
-/// - a `noSuchName` from the v1 agent contributes an `EndOfMibView` slot and
-///   retires that column;
-/// - any other error status aborts the composite and returns the failing
-///   response's status/index with the varbinds collected so far.
+/// GETNEXT requests.
 pub(crate) async fn v1_get_bulk(
     manager: &Manager,
-    targets: impl IntoIterator<Item = impl Into<Target>>,
+    targets: impl IntoIterator<Item = impl IntoTarget>,
     non_repeaters: u32,
     max_repetitions: u32,
 ) -> Result<Response, Error> {
-    let targets: Vec<Target> = targets.into_iter().map(Into::into).collect();
-    let oids = normalize_targets(&targets, manager.session.bundle.as_deref())?;
+    let mut parsed = Vec::new();
+    for t in targets {
+        parsed.push(t.try_into_target()?);
+    }
+    let oids = manager.session.resolve_targets(&parsed)?;
     let split = (non_repeaters as usize).min(oids.len());
 
     let mut collected: Vec<VarBind> = Vec::new();
-    let mut last_request_id: u32 = 0;
+    let mut last_request_id: i32 = 0;
 
     // Non-repeater columns: single GETNEXT each.
     for oid in &oids[..split] {
@@ -101,7 +96,7 @@ pub(crate) async fn v1_get_bulk(
 }
 
 fn error_response(
-    request_id: u32,
+    request_id: i32,
     status: ErrorStatus,
     index: u32,
     collected: Vec<VarBind>,

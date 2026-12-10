@@ -1,28 +1,52 @@
-//! SecurityModel enum (← model.py)
+//! SecurityModel enum and UnwrapOutcome
 
 pub mod community;
+#[cfg(feature = "v3")]
 pub mod usm;
+
+use std::future::Future;
+use std::pin::Pin;
 
 use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::Pdu;
-use crate::error::{EngineReport, Error, UnwrapOutcome};
+use crate::error::{EngineReport, Error, ProtocolError};
 use crate::security::community::CommunityModel;
+#[cfg(feature = "v3")]
 use crate::security::usm::UsmModel;
-use crate::transport::dispatcher::RequestDispatcher;
 
-/// The security layer behind the dispatcher's send/receive loop
-/// (← model.py:SecurityModel protocol; §5.4).
-///
-/// `wrap_pdu` serializes an outbound PDU into the authenticated datagram;
-/// `unwrap_message` validates an inbound datagram and reports
-/// [`UnwrapOutcome`]. USM lands in Phase 3.
+/// Typed outcome of `unwrap_message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnwrapOutcome {
+    /// The message decoded and passed security checks.
+    Ok(Pdu),
+    /// Wrong community/user/engine: silently skip.
+    NotForUs,
+    /// Structurally malformed; listeners count and drop, dispatchers skip.
+    Malformed(ProtocolError),
+    /// HMAC mismatch; surfaces, never swallowed as `NotForUs`.
+    AuthFailed,
+    /// `usmStatsNotInTimeWindows` REPORT; the model already adopted the state.
+    EngineRecoveryPending,
+}
+
+/// Narrow transport seam for security-layer pre-session exchanges (such as USM
+/// engine discovery), keeping `security` independent of `transport`.
+#[allow(dead_code)]
+pub(crate) trait RawExchange: Send + Sync {
+    fn send_raw_and_receive<'a>(
+        &'a self,
+        datagram: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send + 'a>>;
+}
+
+/// The security layer behind the dispatcher's send/receive loop.
 #[derive(Clone)]
-#[allow(clippy::large_enum_variant)] // Usm carries a Mutex<UsmEngineState>; the arms are a plain 2-way dispatch
 pub enum SecurityModel {
-    /// Community-based security for v1/v2c (← community.py).
+    /// Community-based security for v1/v2c.
     Community(CommunityModel),
-    /// USM security for v3 (← usm.py).
-    Usm(UsmModel),
+    /// USM security for v3.
+    #[cfg(feature = "v3")]
+    Usm(Box<UsmModel>),
 }
 
 impl SecurityModel {
@@ -30,6 +54,7 @@ impl SecurityModel {
     pub fn wrap_pdu(&self, pdu: &Pdu) -> Result<Vec<u8>, Error> {
         match self {
             SecurityModel::Community(model) => model.wrap_pdu(pdu),
+            #[cfg(feature = "v3")]
             SecurityModel::Usm(model) => model.wrap_pdu(pdu),
         }
     }
@@ -38,16 +63,19 @@ impl SecurityModel {
     pub fn unwrap_message(&self, data: &[u8]) -> UnwrapOutcome {
         match self {
             SecurityModel::Community(model) => model.unwrap_message(data),
+            #[cfg(feature = "v3")]
             SecurityModel::Usm(model) => model.unwrap_message(data),
         }
     }
 
     /// Prepares the security layer: USM performs RFC 3414 discovery;
     /// community is a no-op.
-    pub async fn prepare(&self, dispatcher: &RequestDispatcher) -> Result<(), Error> {
+    #[allow(unused_variables)]
+    pub(crate) async fn prepare(&self, exchange: &dyn RawExchange) -> Result<(), Error> {
         match self {
             SecurityModel::Community(_) => Ok(()),
-            SecurityModel::Usm(model) => model.prepare(dispatcher).await,
+            #[cfg(feature = "v3")]
+            SecurityModel::Usm(model) => model.prepare(exchange).await,
         }
     }
 
@@ -56,6 +84,7 @@ impl SecurityModel {
     pub fn take_recovery(&self) -> Option<EngineReport> {
         match self {
             SecurityModel::Community(_) => None,
+            #[cfg(feature = "v3")]
             SecurityModel::Usm(model) => model.take_recovery(),
         }
     }
@@ -65,6 +94,7 @@ impl SecurityModel {
     pub fn version(&self) -> SnmpVersion {
         match self {
             SecurityModel::Community(model) => model.version(),
+            #[cfg(feature = "v3")]
             SecurityModel::Usm(model) => model.version(),
         }
     }
@@ -73,5 +103,12 @@ impl SecurityModel {
 impl From<CommunityModel> for SecurityModel {
     fn from(model: CommunityModel) -> Self {
         SecurityModel::Community(model)
+    }
+}
+
+#[cfg(feature = "v3")]
+impl From<UsmModel> for SecurityModel {
+    fn from(model: UsmModel) -> Self {
+        SecurityModel::Usm(Box::new(model))
     }
 }

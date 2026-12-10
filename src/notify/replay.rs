@@ -97,12 +97,12 @@ pub enum V3ReceiveVerdict {
 /// Maps a non-`Accept` verdict onto the shared drop taxonomy
 /// (notify/v3.py:110–118).
 #[must_use]
-pub fn drop_reason_from_verdict(verdict: V3ReceiveVerdict) -> DropReason {
+pub fn drop_reason_from_verdict(verdict: V3ReceiveVerdict) -> Option<DropReason> {
     match verdict {
-        V3ReceiveVerdict::EngineBootsReplay => DropReason::EngineBootsReplay,
-        V3ReceiveVerdict::OutsideTimeWindow => DropReason::OutsideTimeWindow,
-        V3ReceiveVerdict::DuplicateSalt => DropReason::DuplicateSalt,
-        V3ReceiveVerdict::Accept => panic!("ACCEPT is not a drop reason"),
+        V3ReceiveVerdict::Accept => None,
+        V3ReceiveVerdict::EngineBootsReplay => Some(DropReason::EngineBootsReplay),
+        V3ReceiveVerdict::OutsideTimeWindow => Some(DropReason::OutsideTimeWindow),
+        V3ReceiveVerdict::DuplicateSalt => Some(DropReason::DuplicateSalt),
     }
 }
 
@@ -905,16 +905,23 @@ mod tests {
 
     #[test]
     fn verdict_reason_labels_match_reference() {
+        assert_eq!(drop_reason_from_verdict(V3ReceiveVerdict::Accept), None);
         assert_eq!(
-            drop_reason_from_verdict(V3ReceiveVerdict::EngineBootsReplay).as_str(),
+            drop_reason_from_verdict(V3ReceiveVerdict::EngineBootsReplay)
+                .unwrap()
+                .as_str(),
             "engine-boots-replay"
         );
         assert_eq!(
-            drop_reason_from_verdict(V3ReceiveVerdict::OutsideTimeWindow).as_str(),
+            drop_reason_from_verdict(V3ReceiveVerdict::OutsideTimeWindow)
+                .unwrap()
+                .as_str(),
             "outside-time-window"
         );
         assert_eq!(
-            drop_reason_from_verdict(V3ReceiveVerdict::DuplicateSalt).as_str(),
+            drop_reason_from_verdict(V3ReceiveVerdict::DuplicateSalt)
+                .unwrap()
+                .as_str(),
             "duplicate-salt"
         );
         for (reason, label) in [

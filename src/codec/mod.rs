@@ -1,4 +1,4 @@
-//! rasn DER-mode config + remainder shim (← ber.py; see docs/architecture.md §5.3a)
+//! rasn DER-mode config + remainder shim
 
 use rasn::de::Decode;
 
@@ -7,11 +7,11 @@ use crate::types::value::SnmpValue;
 
 pub mod message;
 pub mod pdu;
+pub(crate) mod types_codec;
+#[cfg(feature = "v3")]
 pub mod v3;
-pub mod validate;
 
-/// Encodes a BER length field (← ber.py:8–15). `usize` cannot be negative,
-/// so the reference's negative rejection is unrepresentable.
+/// Encodes a BER length field.
 pub(crate) fn encode_length(length: usize) -> Result<Vec<u8>, ProtocolError> {
     if length < 0x80 {
         return Ok(vec![length as u8]);
@@ -28,9 +28,8 @@ pub(crate) fn encode_length(length: usize) -> Result<Vec<u8>, ProtocolError> {
     Ok(out)
 }
 
-/// Decodes a BER length field (← ber.py:18–33). Indefinite form (0x80) and
-/// truncated long-form payloads are rejected; non-canonical (long-form for a
-/// short value) octets are accepted — required by test_v3_wire.py:302–327.
+/// Decodes a BER length field. Indefinite form (0x80), 0xFF, and
+/// truncated long-form payloads are rejected.
 pub(crate) fn decode_length(data: &[u8], offset: usize) -> Result<(usize, usize), ProtocolError> {
     if offset >= data.len() {
         return Err(ProtocolError::new("BER length is truncated"));
@@ -63,8 +62,7 @@ pub(crate) fn decode_length(data: &[u8], offset: usize) -> Result<(usize, usize)
     Ok((value, end))
 }
 
-/// Decodes a BER TLV (single-octet tag), returning `(tag, content, end)`
-/// (← ber.py:36–50).
+#[allow(dead_code)]
 pub(crate) fn encode_tlv(tag: u8, content: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     let mut tlv = vec![tag];
     tlv.extend(encode_length(content.len())?);
@@ -72,6 +70,7 @@ pub(crate) fn encode_tlv(tag: u8, content: &[u8]) -> Result<Vec<u8>, ProtocolErr
     Ok(tlv)
 }
 
+/// Decodes a BER TLV (single-octet tag), returning `(tag, content, end)`.
 pub(crate) fn decode_tlv(data: &[u8], offset: usize) -> Result<(u8, &[u8], usize), ProtocolError> {
     if offset >= data.len() {
         return Err(ProtocolError::new("BER tag is truncated"));
@@ -85,7 +84,8 @@ pub(crate) fn decode_tlv(data: &[u8], offset: usize) -> Result<(u8, &[u8], usize
     Ok((tag, &data[content_offset..end], end))
 }
 
-/// Requires `offset` to point at the end of `data` (← ber.py:53–56).
+/// Requires `offset` to point at the end of `data`.
+#[allow(dead_code)]
 pub(crate) fn expect_end(data: &[u8], offset: usize) -> Result<(), ProtocolError> {
     if offset != data.len() {
         return Err(ProtocolError::new("Unexpected trailing BER content"));
@@ -94,12 +94,6 @@ pub(crate) fn expect_end(data: &[u8], offset: usize) -> Result<(), ProtocolError
 }
 
 /// Decodes `T` under rasn's DER decoder options, rejecting trailing content.
-///
-/// DER mode (docs/architecture.md §5.3a item 1) rejects indefinite lengths and
-/// constructed OCTET STRINGs — both accepted by rasn's BER mode and both
-/// rejected by the reference. The remainder shim (item 2) matches the
-/// reference's `expect_end` top-level check (ber.py:53–56), which
-/// `der::decode` alone does not provide.
 pub(crate) fn decode_der<T: Decode>(data: &[u8]) -> Result<T, ProtocolError> {
     let mut decoder = rasn::ber::de::Decoder::new(data, rasn::ber::de::DecoderOptions::der());
     let value = T::decode(&mut decoder)
@@ -111,20 +105,14 @@ pub(crate) fn decode_der<T: Decode>(data: &[u8]) -> Result<T, ProtocolError> {
     Ok(value)
 }
 
-/// Encodes a bare `SnmpValue` to its BER TLV (← asn1.py:encode_value).
+/// Encodes a bare `SnmpValue` to its BER TLV.
 pub fn encode_value(value: &SnmpValue) -> Result<Vec<u8>, ProtocolError> {
     rasn::ber::encode(value).map_err(|e| ProtocolError::new(e.to_string()))
 }
 
-/// Decodes a bare BER-encoded `SnmpValue`, applying the asn1.py:132–182
-/// strictness rules and rejecting trailing content (← asn1.py:decode_value).
-///
-/// The TLV framing is read with this module's own helpers rather than a rasn
-/// `Any` decode: the reference's `decode_tlv` treats the first octet as the
-/// complete tag (SNMP has no long-form tags), whereas rasn's identifier parser
-/// would consume continuation octets for high-bit tags.
+/// Decodes a bare BER-encoded `SnmpValue`, rejecting trailing content.
 pub fn decode_value(data: &[u8]) -> Result<SnmpValue, ProtocolError> {
-    crate::types::value::decode_value_tlv(data)
+    types_codec::decode_value_tlv(data)
 }
 
 #[cfg(test)]
@@ -133,7 +121,6 @@ mod tests {
 
     #[test]
     fn encode_length_supports_short_and_long_forms() {
-        // The reference's negative rejection is unrepresentable with usize.
         assert_eq!(encode_length(0).unwrap(), vec![0x00]);
         assert_eq!(encode_length(127).unwrap(), vec![0x7F]);
         assert_eq!(encode_length(128).unwrap(), vec![0x81, 0x80]);
@@ -192,7 +179,6 @@ mod tests {
 
     #[test]
     fn decode_tlv_rejects_length_claim_beyond_payload() {
-        // Long-form length claims 16 content bytes but only 1 is present.
         let err = decode_tlv(&[0x04, 0x83, 0x00, 0x00, 0x10, 0xAA], 0).unwrap_err();
         assert_eq!(err.message, "BER content is truncated");
     }

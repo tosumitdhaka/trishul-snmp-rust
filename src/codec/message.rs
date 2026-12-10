@@ -98,7 +98,7 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
     match version {
         SnmpVersion::V1 => {
             if matches!(
-                pdu.kind,
+                pdu.kind(),
                 crate::codec::pdu::PduKind::GetBulkRequest
                     | crate::codec::pdu::PduKind::InformRequest
                     | crate::codec::pdu::PduKind::SnmpV2Trap
@@ -106,10 +106,10 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
             ) {
                 return Err(ProtocolError::new(format!(
                     "PDU {:?} is not valid in SNMPv1",
-                    pdu.kind
+                    pdu.kind()
                 )));
             }
-            for vb in &pdu.varbinds {
+            for vb in pdu.varbinds() {
                 if matches!(
                     vb.value,
                     crate::types::value::SnmpValue::Counter64(_)
@@ -125,7 +125,7 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
             }
         }
         SnmpVersion::V2c => {
-            if pdu.kind == crate::codec::pdu::PduKind::Trap {
+            if pdu.kind() == crate::codec::pdu::PduKind::Trap {
                 return Err(ProtocolError::new(
                     "SNMPv1 Trap-PDU (0xA4) is not valid in SNMPv2c",
                 ));

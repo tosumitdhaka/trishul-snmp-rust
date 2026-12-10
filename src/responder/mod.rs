@@ -15,25 +15,32 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "v3")]
 use std::time::Duration;
 
 use tokio::sync::watch;
 
 use crate::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
 use crate::codec::pdu::{Pdu, PduKind};
+#[cfg(feature = "v3")]
 use crate::codec::v3::{MSG_FLAG_REPORTABLE, V3Message, decode_scoped_pdu};
 use crate::error::Error;
+#[cfg(feature = "mib")]
 use crate::mib::MibBundle;
-use crate::notify::listener::{community_allowed, peek_message_version, run_isolated_with_panic};
-use crate::notify::v3_path::{
+#[cfg(feature = "v3")]
+use crate::security::usm::engine::advance_local_engine;
+#[cfg(feature = "v3")]
+use crate::security::usm::kdf::auth_enabled;
+#[cfg(feature = "v3")]
+use crate::security::usm::{UsmLocalEngine, UsmModel, UsmUser};
+#[cfg(feature = "v3")]
+use crate::server_support::v3::{
     UsmStatsCounters, V3DecodedDatagram, V3ResponseContext, decode_v3_auth_priv,
     encode_discovery_report_with_count, encode_not_in_time_windows_report,
     encode_unknown_engine_id_report, encode_v3_response, is_discovery_probe,
 };
-use crate::security::usm::engine::advance_local_engine;
-use crate::security::usm::kdf::auth_enabled;
-use crate::security::usm::{UsmLocalEngine, UsmModel, UsmUser};
-use crate::target::Target;
+use crate::server_support::{community_allowed, peek_message_version, run_isolated_with_panic};
+use crate::target::IntoTarget;
 use crate::time::{Clock, Rng, SystemClock, SystemRng};
 use crate::transport::udp::{ReceivedDatagram, UdpServer};
 use crate::types::oid::Oid;
@@ -58,9 +65,28 @@ const DEFAULT_MAX_RESPONSE_BYTES: usize = 65535;
 /// The RFC 3414 §3.2 step-8 time-window half-width: a request's
 /// msgAuthoritativeEngineTime must be within ±150 s of the local
 /// snmpEngineTime (the listener's replay window, notify/replay.rs:14).
+#[cfg(feature = "v3")]
 const TIME_WINDOW_SECONDS: u32 = 150;
 /// Capacity of the recent-panic message drain (oldest dropped).
 const RECENT_PANICS_CAP: usize = 32;
+
+/// Lookup backend for [`SnmpResponder`].
+pub enum ResponderBackend {
+    /// Built-in mutable in-memory object store seeded with `objects`.
+    InMemory(Vec<ObjectInput>),
+    /// Caller-supplied lookup source.
+    Custom(Arc<dyn ResponderSource>),
+}
+
+/// SNMPv3 credentials and authoritative local engine for [`SnmpResponder`].
+#[cfg(feature = "v3")]
+#[derive(Clone, Debug)]
+pub struct V3ResponderCredentials {
+    /// Authorized USM user.
+    pub user: UsmUser,
+    /// Authoritative local engine state.
+    pub local_engine: UsmLocalEngine,
+}
 
 /// Responder configuration (§5.7).
 pub struct ResponderConfig {
@@ -70,13 +96,11 @@ pub struct ResponderConfig {
     pub port: u16,
     /// Community allow-list for v1/v2c; `None` allows every community.
     pub communities: Option<Vec<Vec<u8>>>,
-    /// A custom lookup source; mutually exclusive with `objects`
-    /// (server.py:59–60).
-    pub source: Option<Arc<dyn ResponderSource>>,
-    /// Object seeds for the default in-memory source.
-    pub objects: Vec<ObjectInput>,
+    /// Lookup backend (in-memory store or custom source).
+    pub backend: ResponderBackend,
     /// MIB bundle resolving symbolic `objects`/`set_object` targets.
-    pub bundle: Option<Arc<MibBundle>>,
+    #[cfg(feature = "mib")]
+    pub bundle: Option<MibBundle>,
     /// GETBULK repetition cap (server.py:33; a huge wire value never drives
     /// more than this).
     pub max_bulk_repetitions: u32,
@@ -92,7 +116,90 @@ pub struct ResponderConfig {
     /// Optional v3 user + authoritative local engine. When present the
     /// responder answers SNMPv3 requests for `user` (including RFC 3414
     /// discovery REPORTs); v3 datagrams are dropped otherwise.
-    pub v3: Option<(UsmUser, UsmLocalEngine)>,
+    #[cfg(feature = "v3")]
+    pub v3: Option<V3ResponderCredentials>,
+}
+
+impl ResponderConfig {
+    /// Creates an in-memory responder configuration bound to `host:port`.
+    #[must_use]
+    pub fn in_memory(host: impl Into<String>, port: u16, objects: Vec<ObjectInput>) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            backend: ResponderBackend::InMemory(objects),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a custom-source responder configuration bound to `host:port`.
+    #[must_use]
+    pub fn custom(host: impl Into<String>, port: u16, source: Arc<dyn ResponderSource>) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            backend: ResponderBackend::Custom(source),
+            ..Self::default()
+        }
+    }
+
+    /// Restricts v1/v2c requests to `communities`.
+    #[must_use]
+    pub fn with_communities(mut self, communities: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        self.communities = Some(communities.into_iter().collect());
+        self
+    }
+
+    /// Attaches a MIB bundle for symbolic `objects` / `set_object` resolution.
+    #[cfg(feature = "mib")]
+    #[must_use]
+    pub fn with_bundle(mut self, bundle: MibBundle) -> Self {
+        self.bundle = Some(bundle);
+        self
+    }
+
+    /// Enables SNMPv3 USM answering with `user` and `local_engine`.
+    #[cfg(feature = "v3")]
+    #[must_use]
+    pub fn with_v3(mut self, user: UsmUser, local_engine: UsmLocalEngine) -> Self {
+        self.v3 = Some(V3ResponderCredentials { user, local_engine });
+        self
+    }
+
+    /// Sets the GETBULK repetition cap.
+    #[must_use]
+    pub fn with_max_bulk_repetitions(mut self, max_bulk_repetitions: u32) -> Self {
+        self.max_bulk_repetitions = max_bulk_repetitions;
+        self
+    }
+
+    /// Sets the maximum encoded response size in bytes.
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Sets the clock seam.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Sets the randomness seam.
+    #[must_use]
+    pub fn with_rng(mut self, rng: Arc<dyn Rng>) -> Self {
+        self.rng = rng;
+        self
+    }
+
+    /// Sets the UDP receive queue capacity.
+    #[must_use]
+    pub fn with_queue_capacity(mut self, queue_capacity: usize) -> Self {
+        self.queue_capacity = queue_capacity;
+        self
+    }
 }
 
 impl Default for ResponderConfig {
@@ -101,14 +208,15 @@ impl Default for ResponderConfig {
             host: "0.0.0.0".to_string(),
             port: 161,
             communities: None,
-            source: None,
-            objects: Vec::new(),
+            backend: ResponderBackend::InMemory(Vec::new()),
+            #[cfg(feature = "mib")]
             bundle: None,
             max_bulk_repetitions: DEFAULT_MAX_BULK_REPETITIONS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             clock: Arc::new(SystemClock),
             rng: Arc::new(SystemRng),
             queue_capacity: 1024,
+            #[cfg(feature = "v3")]
             v3: None,
         }
     }
@@ -125,6 +233,7 @@ enum DatagramOutcome {
 /// v3 answer state: the configured user, a persistent [`UsmModel`] codec
 /// (localized-key caches survive across datagrams), and the responder's own
 /// authoritative engine.
+#[cfg(feature = "v3")]
 struct V3Responder {
     user: UsmUser,
     codec: UsmModel,
@@ -134,6 +243,7 @@ struct V3Responder {
     clock: Arc<dyn Clock>,
 }
 
+#[cfg(feature = "v3")]
 impl V3Responder {
     /// The monotonic-advanced authoritative engine state (handles boots rollover).
     fn effective_engine(&self) -> UsmLocalEngine {
@@ -160,6 +270,7 @@ pub struct SnmpResponder {
     communities: Option<Vec<Vec<u8>>>,
     max_bulk_repetitions: u32,
     max_response_bytes: usize,
+    #[cfg(feature = "v3")]
     v3: Option<V3Responder>,
     cancel: watch::Sender<bool>,
     _cancel_rx: watch::Receiver<bool>,
@@ -176,11 +287,6 @@ impl SnmpResponder {
     /// Binds the responder socket (port 0 = ephemeral) and validates the
     /// config (server.py:47–75 constructor validation).
     pub async fn bind(config: ResponderConfig) -> Result<Self, Error> {
-        if config.source.is_some() && !config.objects.is_empty() {
-            return Err(Error::InvalidInput(
-                "objects cannot be used when source is provided".to_string(),
-            ));
-        }
         if config.max_response_bytes < 1 {
             return Err(Error::InvalidInput(
                 "max_response_bytes must be at least 1".to_string(),
@@ -197,17 +303,22 @@ impl SnmpResponder {
             .map_err(Error::Transport)?,
         );
         let local_addr = server.local_addr();
-        let (source, in_memory) = match config.source {
-            Some(source) => (source, None),
-            None => {
-                let in_memory = Arc::new(InMemoryObjectSource::new(config.bundle, config.objects)?);
+        let (source, in_memory) = match config.backend {
+            ResponderBackend::Custom(source) => (source, None),
+            ResponderBackend::InMemory(objects) => {
+                let in_memory = Arc::new(InMemoryObjectSource::new(
+                    #[cfg(feature = "mib")]
+                    config.bundle,
+                    objects,
+                )?);
                 let source: Arc<dyn ResponderSource> = in_memory.clone();
                 (source, Some(in_memory))
             }
         };
-        let v3 = config.v3.map(|(user, local_engine)| {
+        #[cfg(feature = "v3")]
+        let v3 = config.v3.map(|creds| {
             let codec = UsmModel::new(
-                user.clone(),
+                creds.user.clone(),
                 Vec::new(),
                 None,
                 Arc::clone(&config.clock),
@@ -215,9 +326,9 @@ impl SnmpResponder {
             );
             let anchor = config.clock.monotonic();
             V3Responder {
-                user,
+                user: creds.user,
                 codec,
-                local_engine,
+                local_engine: creds.local_engine,
                 counters: UsmStatsCounters::default(),
                 anchor,
                 clock: Arc::clone(&config.clock),
@@ -234,6 +345,7 @@ impl SnmpResponder {
                 .map(|list| list.iter().filter(|c| !c.is_empty()).cloned().collect()),
             max_bulk_repetitions: config.max_bulk_repetitions,
             max_response_bytes: config.max_response_bytes,
+            #[cfg(feature = "v3")]
             v3,
             cancel,
             _cancel_rx: cancel_rx,
@@ -291,7 +403,7 @@ impl SnmpResponder {
     }
 
     /// Sets an object on the default in-memory source (server.py:157–159).
-    pub fn set_object(&self, target: impl Into<Target>, value: ObjectValue) -> Result<Oid, Error> {
+    pub fn set_object(&self, target: impl IntoTarget, value: ObjectValue) -> Result<Oid, Error> {
         self.require_in_memory()?.set_object(target, value)
     }
 
@@ -302,7 +414,7 @@ impl SnmpResponder {
     }
 
     /// Deletes an object from the default in-memory source.
-    pub fn delete_object(&self, target: impl Into<Target>) -> Result<bool, Error> {
+    pub fn delete_object(&self, target: impl IntoTarget) -> Result<bool, Error> {
         self.require_in_memory()?.delete_object(target)
     }
 
@@ -349,7 +461,7 @@ impl SnmpResponder {
                 datagram = self.server.receive() => {
                     let Some(datagram) = datagram else { break; };
                     let (outcome, panic_text) =
-                        run_isolated_with_panic(|| Ok(self.handle_datagram(&datagram)));
+                        run_isolated_with_panic("responder", || Ok(self.handle_datagram(&datagram)));
                     match outcome {
                         Ok(DatagramOutcome::Respond(bytes)) => {
                             self.server
@@ -377,7 +489,7 @@ impl SnmpResponder {
                                 }
                                 recent.push_back(text);
                             }
-                            eprintln!("responder: {error}");
+                            crate::log::warn!("responder: {error}");
                         }
                     }
                 }
@@ -402,6 +514,7 @@ impl SnmpResponder {
     /// the reply bytes are sent by the serve loop.
     fn handle_datagram(&self, datagram: &ReceivedDatagram) -> DatagramOutcome {
         match peek_message_version(&datagram.data) {
+            #[cfg(feature = "v3")]
             Ok(3) => self.handle_v3(datagram),
             Ok(version) if version == 0 || version == 1 => self.handle_community(datagram),
             _ => DatagramOutcome::Dropped,
@@ -426,7 +539,7 @@ impl SnmpResponder {
         let version = message.version;
         let community = message.community.clone();
         let encoded = match self.encode_response(
-            message.pdu.kind,
+            message.pdu.kind(),
             response_pdu,
             self.max_response_bytes,
             |pdu| {
@@ -447,6 +560,7 @@ impl SnmpResponder {
     /// The v3 path: discovery probes get a REPORT advertising the local
     /// engine; requests are auth-verified, priv-decrypted, window-checked,
     /// answered, and re-stamped under the local engine's authority.
+    #[cfg(feature = "v3")]
     fn handle_v3(&self, datagram: &ReceivedDatagram) -> DatagramOutcome {
         let Some(v3) = &self.v3 else {
             return DatagramOutcome::Dropped;
@@ -473,7 +587,7 @@ impl SnmpResponder {
             if decoded.view.msg_flags & MSG_FLAG_REPORTABLE != 0 {
                 let count = v3.counters.next_unknown_engine_ids();
                 let (ctx_eid, ctx_name, req_id) = decode_scoped_pdu(&decoded.view.msg_data_bytes)
-                    .map(|(e, c, p)| (e, c, p.request_id))
+                    .map(|(e, c, p)| (e, c, p.request_id()))
                     .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0));
                 return match encode_unknown_engine_id_report(
                     &decoded.view,
@@ -503,7 +617,7 @@ impl SnmpResponder {
         // RFC 3414 §3.2 step 8: an authenticated request outside the local
         // engine's time window is unconditionally rejected; only reportable
         // messages receive a usmStatsNotInTimeWindows REPORT (at authNoPriv).
-        if auth_enabled(v3.user.auth_protocol)
+        if auth_enabled(v3.user.auth_protocol())
             && !in_time_window(&decoded.view, &effective_engine, engine_time)
         {
             if decoded.view.msg_flags & MSG_FLAG_REPORTABLE != 0 {
@@ -514,7 +628,7 @@ impl SnmpResponder {
                         context_engine_id: &context_engine_id,
                         context_name: &context_name,
                     },
-                    pdu.request_id,
+                    pdu.request_id(),
                     &v3.user,
                     &effective_engine,
                     &v3.codec,
@@ -534,7 +648,7 @@ impl SnmpResponder {
         let effective_max_bytes = usize::try_from(decoded.view.msg_max_size)
             .map(|peer_max| self.max_response_bytes.min(peer_max))
             .unwrap_or(self.max_response_bytes);
-        let encoded = self.encode_response(pdu.kind, response_pdu, effective_max_bytes, |pdu| {
+        let encoded = self.encode_response(pdu.kind(), response_pdu, effective_max_bytes, |pdu| {
             encode_v3_response(
                 &V3ResponseContext {
                     view: &decoded.view,
@@ -561,13 +675,13 @@ impl SnmpResponder {
     /// semantics: `noSuchName` instead of v2 exception values, `readOnly`
     /// instead of `notWritable`.
     fn build_response_pdu(&self, request_pdu: &Pdu, v1: bool) -> Option<Pdu> {
-        let (varbinds, error_status, error_index) = match request_pdu.kind {
+        let req_varbinds = request_pdu.varbinds();
+        let (varbinds, error_status, error_index) = match request_pdu.kind() {
             PduKind::GetRequest => {
                 if v1 {
-                    v1_get_varbinds(self.source.as_ref(), &request_pdu.varbinds)
+                    v1_get_varbinds(self.source.as_ref(), req_varbinds)
                 } else {
-                    let varbinds = request_pdu
-                        .varbinds
+                    let varbinds = req_varbinds
                         .iter()
                         .map(|varbind| {
                             let value = self.lookup_get_value(&varbind.oid);
@@ -579,10 +693,9 @@ impl SnmpResponder {
             }
             PduKind::GetNextRequest => {
                 if v1 {
-                    v1_get_next_varbinds(self.source.as_ref(), &request_pdu.varbinds)
+                    v1_get_next_varbinds(self.source.as_ref(), req_varbinds)
                 } else {
-                    let varbinds = request_pdu
-                        .varbinds
+                    let varbinds = req_varbinds
                         .iter()
                         .map(|varbind| self.lookup_next_varbind(&varbind.oid))
                         .collect();
@@ -600,18 +713,14 @@ impl SnmpResponder {
                     return None;
                 }
                 let varbinds = self.build_bulk_varbinds(
-                    &request_pdu.varbinds,
+                    req_varbinds,
                     request_pdu.non_repeaters(),
                     request_pdu.max_repetitions(),
                 );
                 (varbinds, 0, 0)
             }
             PduKind::SetRequest => {
-                let error_index = if request_pdu.varbinds.is_empty() {
-                    0
-                } else {
-                    1
-                };
+                let error_index = if req_varbinds.is_empty() { 0 } else { 1 };
                 let status = if v1 {
                     // RFC 1157 has no notWritable (17); readOnly (4) is the
                     // v1 read-only rejection (§8).
@@ -619,18 +728,16 @@ impl SnmpResponder {
                 } else {
                     ErrorStatus::NotWritable.as_raw()
                 };
-                (request_pdu.varbinds.clone(), status, error_index)
+                (req_varbinds.to_vec(), status, error_index)
             }
             _ => return None,
         };
-        Some(Pdu {
-            kind: PduKind::Response,
-            request_id: request_pdu.request_id,
+        Some(Pdu::response(
+            request_pdu.request_id(),
             error_status,
             error_index,
             varbinds,
-            v1_trap: None,
-        })
+        ))
     }
 
     /// RFC 3416 §4.2.1 exact lookup distinguishing `noSuchInstance` vs `noSuchObject`.
@@ -727,14 +834,12 @@ impl SnmpResponder {
             return Ok(encoded);
         }
         if request_kind != PduKind::GetBulkRequest {
-            let too_big = Pdu {
-                kind: PduKind::Response,
-                request_id: response.request_id,
-                error_status: ErrorStatus::TooBig.as_raw(),
-                error_index: 0,
-                varbinds: Vec::new(),
-                v1_trap: None,
-            };
+            let too_big = Pdu::response(
+                response.request_id(),
+                ErrorStatus::TooBig.as_raw(),
+                0,
+                Vec::new(),
+            );
             let too_big_encoded = encode(&too_big)?;
             if too_big_encoded.len() <= max_bytes {
                 return Ok(too_big_encoded);
@@ -745,12 +850,12 @@ impl SnmpResponder {
         }
         let mut pdu = response;
         loop {
-            if pdu.varbinds.is_empty() {
+            if pdu.varbinds().is_empty() {
                 // An empty PDU is the smallest valid truncation.
                 return encode(&pdu);
             }
-            let keep = pdu.varbinds.len() / 2;
-            pdu.varbinds.truncate(keep);
+            let keep = pdu.varbinds().len() / 2;
+            pdu.varbinds_mut().truncate(keep);
             let encoded = encode(&pdu)?;
             if encoded.len() <= max_bytes {
                 return Ok(encoded);
@@ -769,6 +874,7 @@ impl Drop for SnmpResponder {
 /// Whether a request's authoritative engine state is inside the local
 /// engine's RFC 3414 §3.2 step-8 time window: same boots, and the
 /// msgAuthoritativeEngineTime within ±150 s of the local snmpEngineTime.
+#[cfg(feature = "v3")]
 fn in_time_window(view: &V3Message, local_engine: &UsmLocalEngine, local_time: u32) -> bool {
     let Ok(boots) = u32::try_from(view.usm_params.engine_boots) else {
         return false;
@@ -847,15 +953,14 @@ mod tests {
             Some(SnmpValue::Integer(7))
         });
         let responder = Arc::new(
-            SnmpResponder::bind(ResponderConfig {
-                host: "127.0.0.1".to_string(),
-                port: 0,
-                source: Some(Arc::new(CallbackObjectSource::new(
-                    exact,
-                    Arc::new(|_oid: &Oid| None),
-                ))),
-                ..Default::default()
-            })
+            SnmpResponder::bind(ResponderConfig::custom(
+                "127.0.0.1",
+                0,
+                Arc::new(CallbackObjectSource::new(
+                    move |oid: &Oid| exact(oid),
+                    |_oid: &Oid| None,
+                )),
+            ))
             .await
             .expect("bind test responder"),
         );
@@ -870,14 +975,11 @@ mod tests {
             encode_message(&SnmpMessage {
                 version: SnmpVersion::V2c,
                 community: b"public".to_vec(),
-                pdu: Pdu {
-                    kind: PduKind::GetRequest,
-                    request_id: 1,
-                    error_status: 0,
-                    error_index: 0,
-                    varbinds: vec![VarBind::new(oid.clone(), SnmpValue::Null)],
-                    v1_trap: None,
-                },
+                pdu: Pdu::standard(
+                    crate::codec::pdu::StandardPduKind::GetRequest,
+                    1,
+                    vec![VarBind::new(oid.clone(), SnmpValue::Null)],
+                ),
             })
             .expect("request encodes")
         };
@@ -917,24 +1019,11 @@ mod tests {
         })
         .await
         .expect("bind test responder");
-        let unencodable = Pdu {
-            kind: PduKind::Response,
-            request_id: 1,
-            error_status: 0,
-            error_index: 0,
-            varbinds: Vec::new(),
-            v1_trap: Some(crate::codec::pdu::V1TrapFields {
-                enterprise: Oid::from_arcs(&[1, 3, 6]).expect("valid OID"),
-                agent_addr: std::net::Ipv4Addr::LOCALHOST,
-                generic_trap: 0,
-                specific_trap: 0,
-                timestamp: 0,
-            }),
-        };
+        let unencodable = Pdu::response(1, 0, 0, Vec::new());
         let err = responder
             .encode_response(PduKind::GetRequest, unencodable, 65535, |pdu| {
                 encode_message(&SnmpMessage {
-                    version: SnmpVersion::V2c,
+                    version: SnmpVersion::V3,
                     community: b"public".to_vec(),
                     pdu: pdu.clone(),
                 })
@@ -942,7 +1031,7 @@ mod tests {
             })
             .expect_err("an unencodable response must surface as an error");
         assert!(
-            err.to_string().contains("v1_trap"),
+            err.to_string().contains("SnmpMessage"),
             "encode failure surfaced: {err}"
         );
     }
@@ -959,35 +1048,31 @@ mod tests {
         encode_message(&SnmpMessage {
             version: SnmpVersion::V2c,
             community: b"public".to_vec(),
-            pdu: Pdu {
-                kind: PduKind::GetRequest,
-                request_id: 1,
-                error_status: 0,
-                error_index: 0,
-                varbinds: vec![VarBind::new(oid.clone(), SnmpValue::Null)],
-                v1_trap: None,
-            },
+            pdu: Pdu::standard(
+                crate::codec::pdu::StandardPduKind::GetRequest,
+                1,
+                vec![VarBind::new(oid.clone(), SnmpValue::Null)],
+            ),
         })
         .expect("request encodes")
     }
 
     async fn panic_seam(panic_count: u32) -> PanicSeam {
         let responder = Arc::new(
-            SnmpResponder::bind(ResponderConfig {
-                host: "127.0.0.1".to_string(),
-                port: 0,
-                source: Some(Arc::new(CallbackObjectSource::new(
-                    Arc::new(move |oid: &Oid| {
+            SnmpResponder::bind(ResponderConfig::custom(
+                "127.0.0.1",
+                0,
+                Arc::new(CallbackObjectSource::new(
+                    move |oid: &Oid| {
                         let last = oid.arcs().last().copied().unwrap_or(0);
                         if (100..100 + panic_count).contains(&last) {
                             panic!("injected panic {}", last - 100);
                         }
                         Some(SnmpValue::Integer(7))
-                    }),
-                    Arc::new(|_oid: &Oid| None),
-                ))),
-                ..Default::default()
-            })
+                    },
+                    |_oid: &Oid| None,
+                )),
+            ))
             .await
             .expect("bind test responder"),
         );

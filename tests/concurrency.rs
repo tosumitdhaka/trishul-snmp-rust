@@ -17,7 +17,9 @@ use trishul_snmp::manager::Manager;
 use trishul_snmp::manager::walk::WalkOptions;
 use trishul_snmp::notify::listener::{ListenerConfig, NotificationListener};
 use trishul_snmp::notify::sender::Notifier;
-use trishul_snmp::responder::{ObjectInput, ObjectValue, ResponderConfig, SnmpResponder};
+use trishul_snmp::responder::{
+    ObjectInput, ObjectValue, ResponderBackend, ResponderConfig, SnmpResponder,
+};
 use trishul_snmp::security::community::CommunityConfig;
 use trishul_snmp::security::usm::kdf::{AuthProtocol, PrivProtocol};
 use trishul_snmp::security::usm::{AuthKey, PrivKey, UsmUser, V3Config};
@@ -31,7 +33,7 @@ async fn concurrent_36_tasks_share_single_v2c_manager_with_reordering() {
     for i in 1..=36u32 {
         objects.push((
             oid(&[1, 3, 6, 1, 4, 1, 9999, i]),
-            SnmpValue::Integer(i64::from(i) * 10),
+            SnmpValue::Integer(i as i32 * 10),
         ));
     }
     let (agent, port) = FakeAgent::spawn_configured(
@@ -53,7 +55,6 @@ async fn concurrent_36_tasks_share_single_v2c_manager_with_reordering() {
             host: "127.0.0.1".to_string(),
             port,
             community: "public".to_string(),
-            bundle: None,
             timeout: Duration::from_secs(2),
             retries: 1,
             rng: Arc::new(FastRng),
@@ -69,16 +70,19 @@ async fn concurrent_36_tasks_share_single_v2c_manager_with_reordering() {
             let target = format!("1.3.6.1.4.1.9999.{i}");
             let resp = mgr.get(vec![target.as_str()]).await.unwrap();
             assert_eq!(resp.error_status, ErrorStatus::NoError);
-            assert_eq!(
-                resp.varbinds[0].value,
-                SnmpValue::Integer(i64::from(i) * 10)
-            );
+            assert_eq!(resp.varbinds[0].value, SnmpValue::Integer(i as i32 * 10));
         }));
     }
     for h in handles {
         h.await.unwrap();
     }
-    assert!(manager.session.dispatcher.issued_request_ids().is_empty());
+    assert!(
+        manager
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty()
+    );
     agent.stop();
 }
 
@@ -87,9 +91,9 @@ async fn concurrent_32_tasks_share_single_v3_manager() {
     let user = UsmUser::new(
         "concuser".to_string(),
         AuthProtocol::Sha256,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
         PrivProtocol::Aes128,
-        PrivKey::Passphrase(b"privpassword12345".to_vec()),
+        PrivKey::passphrase(b"privpassword12345".to_vec()),
     )
     .unwrap();
     let engine_id = vec![0x80, 0x00, 0x1f, 0x88, 0x80, 1, 2, 3, 4];
@@ -97,7 +101,7 @@ async fn concurrent_32_tasks_share_single_v3_manager() {
     for i in 1..=32u32 {
         objects.push((
             oid(&[1, 3, 6, 1, 4, 1, 8888, i]),
-            SnmpValue::Integer(i64::from(i) * 100),
+            SnmpValue::Integer(i as i32 * 100),
         ));
     }
     let agent_model = Arc::new(usm_agent_model(user.clone(), engine_id.clone(), 1, 500));
@@ -127,7 +131,6 @@ async fn concurrent_32_tasks_share_single_v3_manager() {
             user,
             context_name: Vec::new(),
             local_engine: None,
-            bundle: None,
             timeout: Duration::from_secs(2),
             retries: 1,
             clock: Arc::new(SystemClock),
@@ -144,16 +147,19 @@ async fn concurrent_32_tasks_share_single_v3_manager() {
             let target = format!("1.3.6.1.4.1.8888.{i}");
             let resp = mgr.get(vec![target.as_str()]).await.unwrap();
             assert_eq!(resp.error_status, ErrorStatus::NoError);
-            assert_eq!(
-                resp.varbinds[0].value,
-                SnmpValue::Integer(i64::from(i) * 100)
-            );
+            assert_eq!(resp.varbinds[0].value, SnmpValue::Integer(i as i32 * 100));
         }));
     }
     for h in handles {
         h.await.unwrap();
     }
-    assert!(manager.session.dispatcher.issued_request_ids().is_empty());
+    assert!(
+        manager
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty()
+    );
     agent.stop();
 }
 
@@ -163,7 +169,7 @@ async fn sixteen_managers_poll_single_snmp_responder() {
         .map(|i| {
             (
                 oid(&[1, 3, 6, 1, 4, 1, 7777, i]).into(),
-                ObjectValue::Static(SnmpValue::Integer(i64::from(i))),
+                ObjectValue::Static(SnmpValue::Integer(i as i32)),
             )
         })
         .collect();
@@ -171,7 +177,7 @@ async fn sixteen_managers_poll_single_snmp_responder() {
         SnmpResponder::bind(ResponderConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            objects,
+            backend: ResponderBackend::InMemory(objects),
             ..Default::default()
         })
         .await
@@ -190,7 +196,6 @@ async fn sixteen_managers_poll_single_snmp_responder() {
                 host: "127.0.0.1".to_string(),
                 port,
                 community: "public".to_string(),
-                bundle: None,
                 timeout: Duration::from_secs(2),
                 retries: 1,
                 rng: Arc::new(SystemRng),
@@ -202,16 +207,14 @@ async fn sixteen_managers_poll_single_snmp_responder() {
                 .get(vec![format!("1.3.6.1.4.1.7777.{oid_idx}").as_str()])
                 .await
                 .unwrap();
-            assert_eq!(
-                resp.varbinds[0].value,
-                SnmpValue::Integer(i64::from(oid_idx))
-            );
+            assert_eq!(resp.varbinds[0].value, SnmpValue::Integer(oid_idx as i32));
             let walked = mgr
                 .walk(
                     "1.3.6.1.4.1.7777",
                     WalkOptions {
                         bulk: true,
                         max_repetitions: 5,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -229,13 +232,13 @@ async fn sixteen_managers_poll_single_snmp_responder() {
 
 #[tokio::test]
 async fn retry_preserves_request_id_without_early_release_under_drop() {
-    let seen_ids = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    let seen_ids = Arc::new(std::sync::Mutex::new(Vec::<i32>::new()));
     let attempts = Arc::new(AtomicUsize::new(0));
     let logic: common::agent::PduLogic = Arc::new({
         let seen_ids = Arc::clone(&seen_ids);
         let attempts = Arc::clone(&attempts);
         move |pdu| {
-            seen_ids.lock().unwrap().push(pdu.request_id);
+            seen_ids.lock().unwrap().push(pdu.request_id());
             attempts.fetch_add(1, Ordering::SeqCst);
             common::agent::AgentReply::ok(vec![common::vb(
                 &[1, 3, 6, 1, 2, 1, 1, 3, 0],
@@ -260,7 +263,6 @@ async fn retry_preserves_request_id_without_early_release_under_drop() {
         host: "127.0.0.1".to_string(),
         port,
         community: "public".to_string(),
-        bundle: None,
         timeout: Duration::from_millis(50),
         retries: 2,
         rng: Arc::new(SystemRng),
@@ -273,7 +275,13 @@ async fn retry_preserves_request_id_without_early_release_under_drop() {
     let r2 = manager.get(vec!["1.3.6.1.2.1.1.3.0"]).await.unwrap();
     assert_eq!(r1.varbinds[0].value, SnmpValue::TimeTicks(99));
     assert_eq!(r2.varbinds[0].value, SnmpValue::TimeTicks(99));
-    assert!(manager.session.dispatcher.issued_request_ids().is_empty());
+    assert!(
+        manager
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty()
+    );
     agent.stop();
 }
 
@@ -285,7 +293,6 @@ async fn cancellation_id_leak_stress_test() {
             host: "127.0.0.1".to_string(),
             port,
             community: "public".to_string(),
-            bundle: None,
             timeout: Duration::from_secs(30),
             retries: 1,
             rng: Arc::new(SystemRng),
@@ -294,11 +301,10 @@ async fn cancellation_id_leak_stress_test() {
         .unwrap(),
     );
     let notifier = Arc::new(
-        Notifier::connect_v2c(CommunityConfig {
+        Notifier::connect_v2c(trishul_snmp::notify::V2cNotifierConfig {
             host: "127.0.0.1".to_string(),
             port,
             community: "public".to_string(),
-            bundle: None,
             timeout: Duration::from_secs(30),
             retries: 1,
             rng: Arc::new(SystemRng),
@@ -324,11 +330,19 @@ async fn cancellation_id_leak_stress_test() {
         let _ = h.await;
     }
     assert!(
-        manager.session.dispatcher.issued_request_ids().is_empty(),
+        manager
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty(),
         "manager leaked request_ids after cancellation"
     );
     assert!(
-        notifier.session.dispatcher.issued_request_ids().is_empty(),
+        notifier
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty(),
         "notifier leaked request_ids after cancellation"
     );
     agent.stop();
@@ -361,11 +375,10 @@ async fn notification_listener_and_responder_teardown_never_hang() {
     .await
     .unwrap();
     let addr = listener.local_addr();
-    let notifier = Notifier::connect_v2c(CommunityConfig {
+    let notifier = Notifier::connect_v2c(trishul_snmp::notify::V2cNotifierConfig {
         host: "127.0.0.1".to_string(),
         port: addr.port(),
         community: "public".to_string(),
-        bundle: None,
         timeout: Duration::from_secs(1),
         retries: 0,
         rng: Arc::new(SystemRng),
@@ -391,15 +404,14 @@ async fn notification_listener_and_responder_teardown_never_hang() {
 
 #[tokio::test]
 async fn ipv6_loopback_manager_responder_and_listener_roundtrip() {
-    let Ok(responder) = SnmpResponder::bind(ResponderConfig {
-        host: "::1".to_string(),
-        port: 0,
-        objects: vec![(
+    let Ok(responder) = SnmpResponder::bind(ResponderConfig::in_memory(
+        "::1",
+        0,
+        vec![(
             oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).into(),
             ObjectValue::Static(SnmpValue::TimeTicks(4242)),
         )],
-        ..Default::default()
-    })
+    ))
     .await
     else {
         return; // IPv6 loopback disabled in kernel
@@ -417,7 +429,6 @@ async fn ipv6_loopback_manager_responder_and_listener_roundtrip() {
         host: "::1".to_string(),
         port,
         community: "public".to_string(),
-        bundle: None,
         timeout: Duration::from_secs(1),
         retries: 0,
         rng: Arc::new(SystemRng),
@@ -439,11 +450,10 @@ async fn ipv6_loopback_manager_responder_and_listener_roundtrip() {
     .await
     .unwrap();
     let lport = listener.local_addr().port();
-    let notifier = Notifier::connect_v2c(CommunityConfig {
+    let notifier = Notifier::connect_v2c(trishul_snmp::notify::V2cNotifierConfig {
         host: "::1".to_string(),
         port: lport,
         community: "public".to_string(),
-        bundle: None,
         timeout: Duration::from_secs(1),
         retries: 0,
         rng: Arc::new(SystemRng),

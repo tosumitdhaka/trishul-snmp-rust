@@ -38,18 +38,16 @@ pub async fn spawn(config: ResponderConfig) -> (Arc<SnmpResponder>, u16) {
 /// The standard loopback config: ephemeral port, optional community
 /// allow-list, optional object seeds.
 pub fn config(communities: Option<&[&str]>, objects: Vec<ObjectInput>) -> ResponderConfig {
-    ResponderConfig {
-        host: "127.0.0.1".to_string(),
-        port: 0,
-        communities: communities.map(|list| list.iter().map(|s| s.as_bytes().to_vec()).collect()),
-        objects,
-        ..Default::default()
+    let mut cfg = ResponderConfig::in_memory("127.0.0.1", 0, objects);
+    if let Some(list) = communities {
+        cfg = cfg.with_communities(list.iter().map(|s| s.as_bytes().to_vec()));
     }
+    cfg
 }
 
 /// A static object seed.
 pub fn object(arcs: &[u32], value: SnmpValue) -> ObjectInput {
-    (Target::from(arcs), ObjectValue::Static(value))
+    (Target::Numeric(oid(arcs)), ObjectValue::Static(value))
 }
 
 /// A rule object seed.
@@ -57,7 +55,10 @@ pub fn rule_object(
     arcs: &[u32],
     rule: impl trishul_snmp::responder::SimulationRule + 'static,
 ) -> ObjectInput {
-    (Target::from(arcs), ObjectValue::Rule(Box::new(rule)))
+    (
+        Target::Numeric(oid(arcs)),
+        ObjectValue::Rule(Box::new(rule)),
+    )
 }
 
 /// A v3-auth user (authNoPriv).
@@ -65,9 +66,9 @@ pub fn v3_auth_user(username: &str) -> UsmUser {
     UsmUser::new(
         username.to_string(),
         AuthProtocol::Sha256,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
-        PrivProtocol::None_,
-        PrivKey::Passphrase(Vec::new()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
+        PrivProtocol::None,
+        PrivKey::passphrase(Vec::new()),
     )
     .expect("valid v3 user")
 }
@@ -77,9 +78,9 @@ pub fn v3_priv_user(username: &str) -> UsmUser {
     UsmUser::new(
         username.to_string(),
         AuthProtocol::Sha256,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
         PrivProtocol::Aes128,
-        PrivKey::Passphrase(b"privpassword12345".to_vec()),
+        PrivKey::passphrase(b"privpassword12345".to_vec()),
     )
     .expect("valid v3 user")
 }
@@ -94,7 +95,7 @@ pub fn local_engine(engine_time: u32) -> UsmLocalEngine {
 }
 
 /// A GET request PDU.
-pub fn get_pdu(request_id: u32, arcs: &[u32]) -> Pdu {
+pub fn get_pdu(request_id: i32, arcs: &[u32]) -> Pdu {
     request_pdu(
         PduKind::GetRequest,
         request_id,
@@ -105,7 +106,7 @@ pub fn get_pdu(request_id: u32, arcs: &[u32]) -> Pdu {
 }
 
 /// A GETNEXT request PDU.
-pub fn get_next_pdu(request_id: u32, arcs: &[u32]) -> Pdu {
+pub fn get_next_pdu(request_id: i32, arcs: &[u32]) -> Pdu {
     request_pdu(
         PduKind::GetNextRequest,
         request_id,
@@ -118,7 +119,7 @@ pub fn get_next_pdu(request_id: u32, arcs: &[u32]) -> Pdu {
 /// A GETBULK request PDU (`error_status`/`error_index` double as
 /// non-repeaters/max-repetitions).
 pub fn get_bulk_pdu(
-    request_id: u32,
+    request_id: i32,
     non_repeaters: i32,
     max_repetitions: i32,
     arcs: &[u32],
@@ -134,7 +135,7 @@ pub fn get_bulk_pdu(
 
 /// A multi-varbind GETBULK request PDU.
 pub fn get_bulk_pdu_multi(
-    request_id: u32,
+    request_id: i32,
     non_repeaters: i32,
     max_repetitions: i32,
     arcs: &[&[u32]],
@@ -151,7 +152,7 @@ pub fn get_bulk_pdu_multi(
 }
 
 /// A SET request PDU carrying one varbind with `value`.
-pub fn set_pdu(request_id: u32, arcs: &[u32], value: SnmpValue) -> Pdu {
+pub fn set_pdu(request_id: i32, arcs: &[u32], value: SnmpValue) -> Pdu {
     request_pdu(
         PduKind::SetRequest,
         request_id,
@@ -163,19 +164,12 @@ pub fn set_pdu(request_id: u32, arcs: &[u32], value: SnmpValue) -> Pdu {
 
 fn request_pdu(
     kind: PduKind,
-    request_id: u32,
+    request_id: i32,
     error_status: i32,
     error_index: i32,
     varbinds: Vec<VarBind>,
 ) -> Pdu {
-    Pdu {
-        kind,
-        request_id,
-        error_status,
-        error_index,
-        varbinds,
-        v1_trap: None,
-    }
+    Pdu::from_kind(kind, request_id, error_status, error_index, varbinds).unwrap()
 }
 
 /// Encodes a v1/v2c request message.

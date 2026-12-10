@@ -17,7 +17,7 @@ use common::agent::{build_recovery_report, usm_agent_model};
 use common::transport::{FakeTransport, upcast};
 
 use trishul_snmp::codec::message::SnmpVersion;
-use trishul_snmp::codec::pdu::{Pdu, PduKind};
+use trishul_snmp::codec::pdu::Pdu;
 use trishul_snmp::error::Error;
 use trishul_snmp::manager::Manager;
 use trishul_snmp::manager::walk::WalkOptions;
@@ -43,10 +43,10 @@ fn user(username: &str) -> UsmUser {
     // conformance suite exercises against snmpd.
     UsmUser::new(
         username.to_string(),
-        AuthProtocol::None_,
-        AuthKey::Passphrase(Vec::new()),
-        PrivProtocol::None_,
-        PrivKey::Passphrase(Vec::new()),
+        AuthProtocol::None,
+        AuthKey::passphrase(Vec::new()),
+        PrivProtocol::None,
+        PrivKey::passphrase(Vec::new()),
     )
     .unwrap()
 }
@@ -69,7 +69,7 @@ fn discovered_model(username: &str) -> UsmModel {
 /// session internals swap).
 fn manager_over(transport: Arc<FakeTransport>) -> Manager {
     let model = discovered_model("simulator");
-    let security = Arc::new(SecurityModel::Usm(model));
+    let security = Arc::new(SecurityModel::Usm(Box::new(model)));
     let dispatcher = RequestDispatcher::new(
         upcast(Arc::clone(&transport)),
         Arc::clone(&security),
@@ -79,10 +79,7 @@ fn manager_over(transport: Arc<FakeTransport>) -> Manager {
     )
     .unwrap();
     let session = SnmpSession::from_parts(security, upcast(transport), dispatcher, None);
-    Manager {
-        session,
-        version: SnmpVersion::V3,
-    }
+    Manager::from_session(session, SnmpVersion::V3)
 }
 
 /// The agent-side model wrapping responses (peer = its own engine).
@@ -100,17 +97,15 @@ fn v3_response_for(request: &[u8], model: &UsmModel) -> Vec<u8> {
     let view = trishul_snmp::codec::v3::decode_v3_message(request).unwrap();
     let (_eid, _ctx, pdu) =
         trishul_snmp::codec::v3::decode_scoped_pdu(&view.msg_data_bytes).unwrap();
-    let response = Pdu {
-        kind: PduKind::Response,
-        request_id: pdu.request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![VarBind::new(
+    let response = Pdu::response(
+        pdu.request_id(),
+        0,
+        0,
+        vec![VarBind::new(
             Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
             SnmpValue::Null,
         )],
-        v1_trap: None,
-    };
+    );
     model.wrap_pdu(&response).unwrap()
 }
 
@@ -142,14 +137,14 @@ async fn manager_retries_once_after_recovery_report() {
     let retried_view = trishul_snmp::codec::v3::decode_v3_message(&retried).unwrap();
     let (_eid, _ctx, retried_pdu) =
         trishul_snmp::codec::v3::decode_scoped_pdu(&retried_view.msg_data_bytes).unwrap();
-    assert_eq!(response.request_id, retried_pdu.request_id);
+    assert_eq!(response.request_id, retried_pdu.request_id());
     assert_eq!(
         sent.load(std::sync::atomic::Ordering::SeqCst),
         2,
         "one retry"
     );
     // The adopted report state replaced the stale discovery state.
-    let model = match &*manager.session.security {
+    let model = match &**manager.session().security() {
         SecurityModel::Usm(model) => model,
         _ => unreachable!(),
     };
@@ -163,17 +158,14 @@ async fn manager_recovery_report_without_adoption_is_swallowed() {
     // it is skipped like any other stray datagram, and the request times out.
     let transport = FakeTransport::new(|_request| {
         // A REPORT with a non-recovery varbind.
-        let report = Pdu {
-            kind: PduKind::Report,
-            request_id: 1,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+        let report = Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::Report,
+            1,
+            vec![VarBind::new(
                 Oid::from_arcs(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 3, 0]).unwrap(),
                 SnmpValue::Counter32(1),
             )],
-            v1_trap: None,
-        };
+        );
         let scoped = trishul_snmp::codec::v3::encode_scoped_pdu(&ENGINE_ID, b"", &report).unwrap();
         let usm = trishul_snmp::codec::v3::UsmSecurityParameters {
             engine_id: ENGINE_ID.to_vec(),
@@ -199,17 +191,14 @@ fn build_recovery_report_for(
     username: &[u8],
 ) -> Vec<u8> {
     let view = trishul_snmp::codec::v3::decode_v3_message(request).unwrap();
-    let report = Pdu {
-        kind: PduKind::Report,
-        request_id: 1,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![VarBind::new(
+    let report = Pdu::standard(
+        trishul_snmp::codec::pdu::StandardPduKind::Report,
+        1,
+        vec![VarBind::new(
             Oid::from_arcs(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0]).unwrap(),
             SnmpValue::Counter32(1),
         )],
-        v1_trap: None,
-    };
+    );
     let scoped = trishul_snmp::codec::v3::encode_scoped_pdu(engine_id, b"", &report).unwrap();
     let usm = trishul_snmp::codec::v3::UsmSecurityParameters {
         engine_id: engine_id.to_vec(),
@@ -241,7 +230,7 @@ async fn manager_second_report_on_retry_propagates() {
     assert!(matches!(err, Error::EngineRecovery(_)), "got {err:?}");
     assert_eq!(transport.sent_count(), 2, "exactly one retry");
     // The residual flag was cleared; a later stray datagram cannot loop.
-    let model = match &*manager.session.security {
+    let model = match &**manager.session().security() {
         SecurityModel::Usm(model) => model,
         _ => unreachable!(),
     };
@@ -302,7 +291,7 @@ fn v3_next_response_for(request: &[u8], model: &UsmModel, objects: &[(Oid, SnmpV
     let (_eid, _ctx, pdu) =
         trishul_snmp::codec::v3::decode_scoped_pdu(&view.msg_data_bytes).unwrap();
     let requested = pdu
-        .varbinds
+        .varbinds()
         .first()
         .map(|v| v.oid.clone())
         .unwrap_or_else(|| Oid::from_arcs(&[0, 0]).unwrap());
@@ -310,21 +299,14 @@ fn v3_next_response_for(request: &[u8], model: &UsmModel, objects: &[(Oid, SnmpV
         Some((oid, value)) => VarBind::new(oid.clone(), value.clone()),
         None => VarBind::new(requested, SnmpValue::EndOfMibView),
     };
-    let response = Pdu {
-        kind: PduKind::Response,
-        request_id: pdu.request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![varbind],
-        v1_trap: None,
-    };
+    let response = Pdu::response(pdu.request_id(), 0, 0, vec![varbind]);
     model.wrap_pdu(&response).unwrap()
 }
 
 /// A v3 notifier built over an in-memory transport (peer state discovered).
 fn notifier_over(transport: Arc<FakeTransport>) -> Notifier {
     let model = discovered_model("simulator");
-    let security = Arc::new(SecurityModel::Usm(model));
+    let security = Arc::new(SecurityModel::Usm(Box::new(model)));
     let dispatcher = RequestDispatcher::new(
         upcast(Arc::clone(&transport)),
         Arc::clone(&security),
@@ -334,10 +316,7 @@ fn notifier_over(transport: Arc<FakeTransport>) -> Notifier {
     )
     .unwrap();
     let session = SnmpSession::from_parts(security, upcast(transport), dispatcher, None);
-    Notifier {
-        session,
-        version: SnmpVersion::V3,
-    }
+    Notifier::from_session(session, SnmpVersion::V3)
 }
 
 #[tokio::test]
@@ -376,7 +355,7 @@ async fn walk_recovers_from_report_and_continues() {
             requested
                 .lock()
                 .unwrap()
-                .push(pdu.varbinds[0].oid.display());
+                .push(pdu.varbinds()[0].oid.display());
             if sends.load(Ordering::SeqCst) == 1 {
                 vec![report.clone()]
             } else {
@@ -424,7 +403,7 @@ async fn v3notifier_send_inform_retries_immediately_on_report_error() {
     let agent = agent_model();
     let report = build_recovery_report(&ENGINE_ID, 2, 100, b"simulator");
     let sends = Arc::new(AtomicUsize::new(0));
-    let request_ids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let request_ids: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
     let transport = FakeTransport::new({
         let agent = Arc::clone(&agent);
         let report = report.clone();
@@ -435,7 +414,7 @@ async fn v3notifier_send_inform_retries_immediately_on_report_error() {
             let view = trishul_snmp::codec::v3::decode_v3_message(request).unwrap();
             let (_eid, _ctx, pdu) =
                 trishul_snmp::codec::v3::decode_scoped_pdu(&view.msg_data_bytes).unwrap();
-            request_ids.lock().unwrap().push(pdu.request_id);
+            request_ids.lock().unwrap().push(pdu.request_id());
             if sends.load(Ordering::SeqCst) == 1 {
                 vec![report.clone()]
             } else {
@@ -504,7 +483,7 @@ async fn v3notifier_send_inform_second_report_clears_flag_and_propagates() {
     assert!(matches!(err, Error::EngineRecovery(_)), "got {err:?}");
     assert_eq!(sends.load(Ordering::SeqCst), 2);
     // The retry path cleared the residual flag.
-    assert!(notifier.session.security.take_recovery().is_none());
+    assert!(notifier.session().security().take_recovery().is_none());
 }
 
 #[tokio::test]

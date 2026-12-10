@@ -1,27 +1,28 @@
-//! ResponderSource trait, InMemory, Callback (← sources.py)
-//!
-//! The responder's data sources. The `BTreeMap<Oid, ObjectValue>` store
-//! replaces the reference's dict + sorted list + `bisect`/`insort`
-//! (sources.py:54–96): `range()` gives lexicographic `lookup_next` directly
-//! (§5.7).
+//! ResponderSource trait, InMemoryObjectSource, CallbackObjectSource.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "mib")]
 use std::net::Ipv4Addr;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
-use crate::error::{Error, TranslationError};
+use crate::error::Error;
+#[cfg(feature = "mib")]
+use crate::error::TranslationError;
+#[cfg(feature = "mib")]
 use crate::mib::MibBundle;
+use crate::responder::rules::SimulationRule;
+#[cfg(feature = "mib")]
 use crate::responder::rules::{
-    CounterRule, CounterValueType, RandomNumericRule, RandomValueType, SimulationRule, UptimeRule,
+    CounterRule, CounterValueType, RandomNumericRule, RandomValueType, UptimeRule,
 };
-use crate::target::{Target, normalize_target};
+use crate::target::{IntoTarget, Target};
+#[cfg(feature = "mib")]
 use crate::time::{Clock, Rng};
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 
-/// One stored object: a literal value or a dynamic rule (← sources.py:21;
-/// §5.7 `ObjectValue`).
+/// One stored object: a literal value or a dynamic rule.
 pub enum ObjectValue {
     /// A fixed value.
     Static(SnmpValue),
@@ -30,7 +31,6 @@ pub enum ObjectValue {
 }
 
 impl ObjectValue {
-    /// The current value of this stored object (sources.py:58–75).
     fn value(&self) -> SnmpValue {
         match self {
             Self::Static(value) => value.clone(),
@@ -39,11 +39,10 @@ impl ObjectValue {
     }
 }
 
-/// `(target, value-or-rule)` input pair (← sources.py:22 `ObjectInput`).
+/// `(target, value-or-rule)` input pair.
 pub type ObjectInput = (Target, ObjectValue);
 
-/// Protocol for read-only responder lookup sources (← sources.py:34–41;
-/// §5.7).
+/// Protocol for read-only responder lookup sources.
 pub trait ResponderSource: Send + Sync {
     /// Return the exact value for `oid`, or `None` when missing.
     fn lookup_exact(&self, oid: &Oid) -> Option<SnmpValue>;
@@ -52,21 +51,21 @@ pub trait ResponderSource: Send + Sync {
     fn lookup_next(&self, oid: &Oid) -> Option<(Oid, SnmpValue)>;
 }
 
-/// Mutable in-memory object source for responder and simulator use
-/// (← sources.py:44–133).
-///
-/// Mutators take `&self` (a `Mutex` guards the map) so the source stays
-/// usable behind `Arc<dyn ResponderSource>` while the responder serves.
+/// Mutable in-memory object source for responder and simulator use.
 pub struct InMemoryObjectSource {
-    bundle: Option<Arc<MibBundle>>,
+    #[cfg(feature = "mib")]
+    bundle: Option<MibBundle>,
     objects: Mutex<BTreeMap<Oid, ObjectValue>>,
 }
 
 impl InMemoryObjectSource {
-    /// Creates a source seeded with `objects` (symbolic targets resolve
-    /// against `bundle`; ← sources.py:47–56).
-    pub fn new(bundle: Option<Arc<MibBundle>>, objects: Vec<ObjectInput>) -> Result<Self, Error> {
+    /// Creates a source seeded with `objects`.
+    pub fn new(
+        #[cfg(feature = "mib")] bundle: Option<MibBundle>,
+        objects: Vec<ObjectInput>,
+    ) -> Result<Self, Error> {
         let source = Self {
+            #[cfg(feature = "mib")]
             bundle,
             objects: Mutex::new(BTreeMap::new()),
         };
@@ -74,10 +73,26 @@ impl InMemoryObjectSource {
         Ok(source)
     }
 
-    /// Insert or replace an object value or rule and return its normalized
-    /// OID (← sources.py:77–83).
-    pub fn set_object(&self, target: impl Into<Target>, value: ObjectValue) -> Result<Oid, Error> {
-        let oid = normalize_target(&target.into(), self.bundle.as_deref())?;
+    fn resolve(&self, target: &Target) -> Result<Oid, Error> {
+        #[cfg(feature = "mib")]
+        {
+            crate::mib::normalize_target(target, self.bundle.as_ref())
+        }
+        #[cfg(not(feature = "mib"))]
+        {
+            match target {
+                Target::Numeric(oid) => Ok(oid.clone()),
+                Target::Symbolic { .. } => Err(Error::InvalidInput(format!(
+                    "symbolic target '{target}' requires the `mib` feature"
+                ))),
+            }
+        }
+    }
+
+    /// Insert or replace an object value or rule and return its normalized OID.
+    pub fn set_object(&self, target: impl IntoTarget, value: ObjectValue) -> Result<Oid, Error> {
+        let target = target.try_into_target()?;
+        let oid = self.resolve(&target)?;
         self.objects
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -85,7 +100,7 @@ impl InMemoryObjectSource {
         Ok(oid)
     }
 
-    /// Insert or replace multiple object values or rules (← sources.py:85–87).
+    /// Insert or replace multiple object values or rules.
     pub fn set_objects(&self, objects: Vec<ObjectInput>) -> Result<Vec<Oid>, Error> {
         objects
             .into_iter()
@@ -93,9 +108,10 @@ impl InMemoryObjectSource {
             .collect()
     }
 
-    /// Delete an object value when present (← sources.py:89–96).
-    pub fn delete_object(&self, target: impl Into<Target>) -> Result<bool, Error> {
-        let oid = normalize_target(&target.into(), self.bundle.as_deref())?;
+    /// Delete an object value when present.
+    pub fn delete_object(&self, target: impl IntoTarget) -> Result<bool, Error> {
+        let target = target.try_into_target()?;
+        let oid = self.resolve(&target)?;
         Ok(self
             .objects
             .lock()
@@ -104,7 +120,7 @@ impl InMemoryObjectSource {
             .is_some())
     }
 
-    /// Remove all stored objects (← sources.py:98–101).
+    /// Remove all stored objects.
     pub fn clear(&self) {
         self.objects
             .lock()
@@ -112,7 +128,7 @@ impl InMemoryObjectSource {
             .clear();
     }
 
-    /// Stored OIDs in lexicographic order (← sources.py:103–106).
+    /// Stored OIDs in lexicographic order.
     #[must_use]
     pub fn oids(&self) -> Vec<Oid> {
         self.objects
@@ -124,18 +140,16 @@ impl InMemoryObjectSource {
     }
 
     /// The bundle used to resolve symbolic `set_object` targets.
+    #[cfg(feature = "mib")]
     #[must_use]
-    pub fn bundle(&self) -> Option<&Arc<MibBundle>> {
+    pub fn bundle(&self) -> Option<&MibBundle> {
         self.bundle.as_ref()
     }
 
-    /// Generate a populated source from bundle objects with sensible default
-    /// values (← sources.py:108–130).
-    ///
-    /// `clock`/`rng` feed the default simulation rules (UptimeRule,
-    /// CounterRule, RandomNumericRule).
+    /// Generate a populated source from bundle objects with sensible default values.
+    #[cfg(feature = "mib")]
     pub fn from_bundle(
-        bundle: Arc<MibBundle>,
+        bundle: MibBundle,
         max_instances: u32,
         include_deprecated: bool,
         clock: Arc<dyn Clock>,
@@ -199,33 +213,32 @@ impl ResponderSource for InMemoryObjectSource {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         objects
-            .range((Bound::Excluded(oid), Bound::Unbounded))
+            .range::<Oid, _>((Bound::Excluded(oid), Bound::Unbounded))
             .next()
             .map(|(next_oid, value)| (next_oid.clone(), value.value()))
     }
 }
 
-/// Callback-backed responder source for dynamic simulation
-/// (← sources.py:163–181).
+/// Callback-backed responder source for dynamic simulation.
 pub struct CallbackObjectSource {
     exact_lookup: Arc<ExactLookup>,
     next_lookup: Arc<NextLookup>,
 }
 
-/// The exact-lookup callback shape (← sources.py:24 `ExactLookup`).
 type ExactLookup = dyn Fn(&Oid) -> Option<SnmpValue> + Send + Sync;
-
-/// The next-lookup callback shape (← sources.py:25 `NextLookup`).
 type NextLookup = dyn Fn(&Oid) -> Option<(Oid, SnmpValue)> + Send + Sync;
 
 impl CallbackObjectSource {
-    /// Creates a source delegating both lookups to the callbacks
-    /// (← sources.py:166–172).
+    /// Creates a source delegating both lookups to the closures.
     #[must_use]
-    pub fn new(exact_lookup: Arc<ExactLookup>, next_lookup: Arc<NextLookup>) -> Self {
+    pub fn new<E, N>(exact_lookup: E, next_lookup: N) -> Self
+    where
+        E: Fn(&Oid) -> Option<SnmpValue> + Send + Sync + 'static,
+        N: Fn(&Oid) -> Option<(Oid, SnmpValue)> + Send + Sync + 'static,
+    {
         Self {
-            exact_lookup,
-            next_lookup,
+            exact_lookup: Arc::new(exact_lookup),
+            next_lookup: Arc::new(next_lookup),
         }
     }
 }
@@ -240,7 +253,7 @@ impl ResponderSource for CallbackObjectSource {
     }
 }
 
-/// The default value for a bundle object's syntax (← sources.py:136–160).
+#[cfg(feature = "mib")]
 fn default_value(
     syntax: Option<&str>,
     instance: u32,
@@ -271,7 +284,9 @@ fn default_value(
         }
         "IpAddress" => ObjectValue::Static(SnmpValue::IpAddress(Ipv4Addr::UNSPECIFIED)),
         "Integer32" | "Integer" | "InterfaceIndex" | "TruthValue" | "RowStatus" | "StorageType"
-        | "ColumnStatus" => ObjectValue::Static(SnmpValue::Integer(i64::from(instance))),
+        | "ColumnStatus" => ObjectValue::Static(SnmpValue::Integer(
+            i32::try_from(instance).unwrap_or(i32::MAX),
+        )),
         _ => ObjectValue::Static(SnmpValue::OctetString(Vec::new())),
     }
 }

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crate::error::{Error, TranslationError};
 use crate::mib::registry::{NodeValueMetadata, RegistryInner};
 use crate::mib::render::enrich_varbinds;
-use crate::target::Target;
+use crate::target::{Target, is_numeric_oid_text};
 use crate::types::oid::Oid;
 use crate::types::varbind::{OidMatch, VarBind};
 
@@ -97,11 +97,6 @@ impl MibBundle {
                 symbol,
                 suffix,
             } => {
-                if module.is_empty() {
-                    return Err(Error::Translation(TranslationError::UnknownSymbol(
-                        format!("Unrecognized target format: {symbol}"),
-                    )));
-                }
                 let mut arcs = self.inner.resolve_node_oid(module, symbol)?.arcs().to_vec();
                 arcs.extend(suffix.iter().copied());
                 Oid::from_arcs(&arcs)
@@ -177,12 +172,33 @@ impl MibBundle {
     }
 }
 
-/// True when every dotted segment is a non-negative digit run
-/// (registry.py:103–106).
-fn is_numeric_oid_text(text: &str) -> bool {
-    let stripped = text.trim_start_matches('.');
-    !stripped.is_empty()
-        && stripped
-            .split('.')
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+/// Resolves a single target to a numeric OID.
+pub fn normalize_target(target: &Target, bundle: Option<&MibBundle>) -> Result<Oid, Error> {
+    match target {
+        Target::Numeric(oid) => Ok(oid.clone()),
+        Target::Symbolic { module, symbol, .. } => {
+            let Some(bundle) = bundle else {
+                return Err(Error::Translation(TranslationError::UnknownSymbol(
+                    format!("Symbolic target requires a loaded bundle: {module}::{symbol}"),
+                )));
+            };
+            bundle.resolve(target)
+        }
+    }
+}
+
+/// Resolves a list of targets to numeric OIDs.
+pub fn normalize_targets(
+    targets: &[Target],
+    bundle: Option<&MibBundle>,
+) -> Result<Vec<Oid>, Error> {
+    if targets.is_empty() {
+        return Err(Error::InvalidInput(
+            "At least one target is required".to_string(),
+        ));
+    }
+    targets
+        .iter()
+        .map(|target| normalize_target(target, bundle))
+        .collect()
 }

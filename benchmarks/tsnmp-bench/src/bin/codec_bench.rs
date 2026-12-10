@@ -12,8 +12,13 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 fn main() {
-    let data = unhex("302702010104067075626c6963a01a0202044d020100020100300e300c06082b060102010103000500");
-    assert!(decode_message(&data).is_ok(), "decode failed: {e:?}", e = decode_message(&data).unwrap_err());
+    let data =
+        unhex("302702010104067075626c6963a01a0202044d020100020100300e300c06082b060102010103000500");
+    assert!(
+        decode_message(&data).is_ok(),
+        "decode failed: {e:?}",
+        e = decode_message(&data).unwrap_err()
+    );
 
     let n = 50_000;
     for _ in 0..1_000 {
@@ -26,5 +31,8 @@ fn main() {
         black_box(&m);
     }
     let dt = t0.elapsed().as_secs_f64();
-    println!("rust-codec: {n} decodes in {dt:.3}s -> {:.3} us/decode", dt * 1e6 / n as f64);
+    println!(
+        "rust-codec: {n} decodes in {dt:.3}s -> {:.3} us/decode",
+        dt * 1e6 / n as f64
+    );
 }

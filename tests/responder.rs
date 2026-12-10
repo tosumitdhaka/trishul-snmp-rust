@@ -39,15 +39,15 @@ use common::responder::{
 use trishul_snmp::codec::message::{SnmpVersion, decode_message};
 use trishul_snmp::codec::pdu::{Pdu, PduKind};
 use trishul_snmp::codec::v3::{decode_scoped_pdu, decode_v3_message};
-use trishul_snmp::error::UnwrapOutcome;
 use trishul_snmp::manager::Manager;
 use trishul_snmp::manager::walk::WalkOptions;
 use trishul_snmp::mib::load_bundle;
 use trishul_snmp::responder::{
     CallbackObjectSource, CounterRule, CounterValueType, InMemoryObjectSource, ObjectValue,
-    RandomNumericRule, RandomValueType, ResponderSource, SimulationRule, SnmpResponder,
-    TimestampRule, TimestampValueType, UptimeRule,
+    RandomNumericRule, RandomValueType, ResponderBackend, ResponderSource, SimulationRule,
+    SnmpResponder, TimestampRule, TimestampValueType, UptimeRule, V3ResponderCredentials,
 };
+use trishul_snmp::security::UnwrapOutcome;
 use trishul_snmp::security::usm::UsmModel;
 use trishul_snmp::security::usm::V3Config;
 use trishul_snmp::time::{Clock, Rng, SystemClock, SystemRng};
@@ -154,9 +154,9 @@ fn bundle_from_payload(
     dir: &TempDir,
     name: &str,
     payload: &serde_json::Value,
-) -> Arc<trishul_snmp::mib::MibBundle> {
+) -> trishul_snmp::mib::MibBundle {
     write_json(&dir.path().join(format!("{name}.json")), payload);
-    Arc::new(load_bundle(dir.path().join(format!("{name}.json"))).expect("bundle loads"))
+    load_bundle(dir.path().join(format!("{name}.json"))).expect("bundle loads")
 }
 
 /// Spawns a serve loop for the responder (stopped via `close`).
@@ -551,11 +551,11 @@ fn in_memory_source_supports_symbolic_targets_and_order() {
     let inserted = source
         .set_objects(vec![
             (
-                "IF-MIB::ifIndex.1".into(),
+                "IF-MIB::ifIndex.1".parse().unwrap(),
                 ObjectValue::Static(SnmpValue::Integer(1)),
             ),
             (
-                "IF-MIB::ifDescr.1".into(),
+                "IF-MIB::ifDescr.1".parse().unwrap(),
                 ObjectValue::Static(SnmpValue::OctetString(b"eth0".to_vec())),
             ),
         ])
@@ -596,14 +596,14 @@ fn in_memory_source_supports_symbolic_targets_and_order() {
 fn callback_source_delegates() {
     let seen: Arc<Mutex<Vec<(&'static str, Oid)>>> = Arc::new(Mutex::new(Vec::new()));
     let source = CallbackObjectSource::new(
-        Arc::new({
+        {
             let seen = Arc::clone(&seen);
             move |queried: &Oid| {
                 seen.lock().unwrap().push(("exact", queried.clone()));
                 Some(SnmpValue::Integer(7))
             }
-        }),
-        Arc::new({
+        },
+        {
             let seen = Arc::clone(&seen);
             move |queried: &Oid| {
                 seen.lock().unwrap().push(("next", queried.clone()));
@@ -612,7 +612,7 @@ fn callback_source_delegates() {
                     SnmpValue::OctetString(b"eth0".to_vec()),
                 ))
             }
-        }),
+        },
     );
     assert_eq!(
         source.lookup_exact(&oid(&[1, 3, 6, 1])),
@@ -679,13 +679,13 @@ async fn responder_serves_manager_reads() {
         host: "127.0.0.1".to_string(),
         port,
         community: "public".to_string(),
-        bundle: Some(bundle),
         timeout: Duration::from_millis(500),
         retries: 0,
         rng: rng(),
     })
     .await
-    .expect("connect v2c manager");
+    .expect("connect v2c manager")
+    .with_bundle(bundle);
 
     let get_response = manager.get(vec!["IF-MIB::ifDescr.1"]).await.unwrap();
     let next_response = manager.get_next(vec!["IF-MIB::ifTable"]).await.unwrap();
@@ -699,23 +699,20 @@ async fn responder_serves_manager_reads() {
     assert_eq!(handled, 4);
     assert_eq!(get_response.error_status, ErrorStatus::NoError);
     assert_eq!(
-        get_response.varbinds[0].display_name.as_deref(),
+        get_response.varbinds[0].display_name(),
         Some("IF-MIB::ifDescr.1")
     );
-    assert_eq!(
-        get_response.varbinds[0].display_value.as_deref(),
-        Some("eth0")
-    );
+    assert_eq!(get_response.varbinds[0].display_value(), Some("eth0"));
     let names: Vec<&str> = next_response
         .varbinds
         .iter()
-        .map(|v| v.display_name.as_deref().unwrap_or(""))
+        .map(|v| v.display_name().unwrap_or(""))
         .collect();
     assert_eq!(names, vec!["IF-MIB::ifIndex.1"]);
     let bulk_names: Vec<&str> = bulk_response
         .varbinds
         .iter()
-        .map(|v| v.display_name.as_deref().unwrap_or(""))
+        .map(|v| v.display_name().unwrap_or(""))
         .collect();
     assert_eq!(
         bulk_names,
@@ -727,7 +724,7 @@ async fn responder_serves_manager_reads() {
     );
     assert_eq!(missing_response.varbinds[0].value, SnmpValue::NoSuchObject);
     assert_eq!(
-        missing_response.varbinds[0].display_value.as_deref(),
+        missing_response.varbinds[0].display_value(),
         Some("noSuchObject")
     );
 }
@@ -737,24 +734,24 @@ async fn responder_serves_symbolic_walk() {
     let dir = TempDir::new("responder-if-mib");
     let bundle = bundle_from_payload(&dir, "IF-MIB", &if_mib_payload(false));
     let mut cfg = config(Some(&["public"]), vec![]);
-    cfg.bundle = Some(Arc::clone(&bundle));
+    cfg.bundle = Some(bundle.clone());
     let (responder, port) = spawn(cfg).await;
     responder
         .set_objects(vec![
             (
-                "IF-MIB::ifIndex.1".into(),
+                "IF-MIB::ifIndex.1".parse().unwrap(),
                 ObjectValue::Static(SnmpValue::Integer(1)),
             ),
             (
-                "IF-MIB::ifIndex.2".into(),
+                "IF-MIB::ifIndex.2".parse().unwrap(),
                 ObjectValue::Static(SnmpValue::Integer(2)),
             ),
             (
-                "IF-MIB::ifDescr.1".into(),
+                "IF-MIB::ifDescr.1".parse().unwrap(),
                 ObjectValue::Static(SnmpValue::OctetString(b"eth0".to_vec())),
             ),
             (
-                "IF-MIB::ifDescr.2".into(),
+                "IF-MIB::ifDescr.2".parse().unwrap(),
                 ObjectValue::Static(SnmpValue::OctetString(b"eth1".to_vec())),
             ),
         ])
@@ -767,13 +764,13 @@ async fn responder_serves_symbolic_walk() {
         host: "127.0.0.1".to_string(),
         port,
         community: "public".to_string(),
-        bundle: Some(bundle),
         timeout: Duration::from_millis(500),
         retries: 0,
         rng: rng(),
     })
     .await
-    .expect("connect v2c manager");
+    .expect("connect v2c manager")
+    .with_bundle(bundle);
     let walked = manager
         .walk("IF-MIB::ifTable", WalkOptions::default())
         .await
@@ -783,7 +780,7 @@ async fn responder_serves_symbolic_walk() {
     assert_eq!(handled, 1, "one GETBULK answers the whole walk");
     let names: Vec<&str> = walked
         .iter()
-        .map(|v| v.display_name.as_deref().unwrap_or(""))
+        .map(|v| v.display_name().unwrap_or(""))
         .collect();
     assert_eq!(
         names,
@@ -796,7 +793,7 @@ async fn responder_serves_symbolic_walk() {
     );
     let values: Vec<&str> = walked
         .iter()
-        .map(|v| v.display_value.as_deref().unwrap_or(""))
+        .map(|v| v.display_value().unwrap_or(""))
         .collect();
     assert_eq!(values, vec!["1", "2", "eth0", "eth1"]);
 }
@@ -836,7 +833,7 @@ async fn responder_supports_callback_source() {
         ),
     ]));
     let source = CallbackObjectSource::new(
-        Arc::new({
+        {
             let objects = Arc::clone(&objects);
             move |oid: &Oid| {
                 objects
@@ -846,8 +843,8 @@ async fn responder_supports_callback_source() {
                     .find(|(known, _)| known == oid)
                     .map(|(_, v)| v.clone())
             }
-        }),
-        Arc::new({
+        },
+        {
             let objects = Arc::clone(&objects);
             move |oid: &Oid| {
                 objects
@@ -857,10 +854,10 @@ async fn responder_supports_callback_source() {
                     .find(|(known, _)| known > oid)
                     .map(|(known, v)| (known.clone(), v.clone()))
             }
-        }),
+        },
     );
     let mut cfg = config(Some(&["public"]), vec![]);
-    cfg.source = Some(Arc::new(source));
+    cfg.backend = ResponderBackend::Custom(Arc::new(source));
     let (responder, port) = spawn(cfg).await;
     let serve = tokio::spawn({
         let responder = Arc::clone(&responder);
@@ -883,32 +880,10 @@ async fn responder_supports_callback_source() {
 }
 
 #[tokio::test]
-async fn responder_rejects_object_seed_with_custom_source() {
-    let source = CallbackObjectSource::new(Arc::new(|_: &Oid| None), Arc::new(|_: &Oid| None));
-    let mut cfg = config(
-        None,
-        vec![object(
-            &[1, 3, 6, 1, 2, 1, 1, 3, 0],
-            SnmpValue::TimeTicks(1),
-        )],
-    );
-    cfg.source = Some(Arc::new(source));
-    let err = match SnmpResponder::bind(cfg).await {
-        Err(err) => err,
-        Ok(_) => panic!("objects + source must be rejected"),
-    };
-    assert!(
-        err.to_string()
-            .contains("objects cannot be used when source is provided"),
-        "{err}"
-    );
-}
-
-#[tokio::test]
 async fn responder_rejects_in_memory_only_mutators_with_custom_source() {
-    let source = CallbackObjectSource::new(Arc::new(|_: &Oid| None), Arc::new(|_: &Oid| None));
+    let source = CallbackObjectSource::new(|_: &Oid| None, |_: &Oid| None);
     let mut cfg = config(None, vec![]);
-    cfg.source = Some(Arc::new(source));
+    cfg.backend = ResponderBackend::Custom(Arc::new(source));
     let (responder, _port) = spawn(cfg).await;
     let err = responder
         .set_object(
@@ -963,18 +938,7 @@ async fn responder_skips_invalid_and_unsupported_messages() {
     let serve = start_serve(&responder);
 
     assert!(exchange(&responder, b"not-snmp").await.is_none());
-    let unsupported = message(
-        SnmpVersion::V2c,
-        "public",
-        Pdu {
-            kind: PduKind::Response,
-            request_id: 8,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![],
-            v1_trap: None,
-        },
-    );
+    let unsupported = message(SnmpVersion::V2c, "public", Pdu::response(8, 0, 0, vec![]));
     assert!(exchange(&responder, &unsupported).await.is_none());
     let valid = message(
         SnmpVersion::V2c,
@@ -985,9 +949,9 @@ async fn responder_skips_invalid_and_unsupported_messages() {
         .await
         .expect("valid GET answered");
     let response = decode_message(&reply).unwrap();
-    assert_eq!(response.pdu.kind, PduKind::Response);
-    assert_eq!(response.pdu.request_id, 7);
-    assert_eq!(response.pdu.varbinds[0].value, SnmpValue::TimeTicks(9));
+    assert_eq!(response.pdu.kind(), PduKind::Response);
+    assert_eq!(response.pdu.request_id(), 7);
+    assert_eq!(response.pdu.varbinds()[0].value, SnmpValue::TimeTicks(9));
 
     responder.close();
     serve.await.unwrap();
@@ -1017,10 +981,13 @@ async fn responder_set_and_bulk_edge_cases() {
         .await
         .expect("SET answered");
     let response = decode_message(&reply).unwrap();
-    assert_eq!(response.pdu.kind, PduKind::Response);
-    assert_eq!(response.pdu.error_status, ErrorStatus::NotWritable.as_raw());
-    assert_eq!(response.pdu.error_index, 1);
-    assert_eq!(response.pdu.varbinds.len(), 1, "varbinds echoed");
+    assert_eq!(response.pdu.kind(), PduKind::Response);
+    assert_eq!(
+        response.pdu.error_status(),
+        ErrorStatus::NotWritable.as_raw()
+    );
+    assert_eq!(response.pdu.error_index(), 1);
+    assert_eq!(response.pdu.varbinds().len(), 1, "varbinds echoed");
 
     // GETBULK with negative non-repeaters and zero repetitions: empty list.
     let bulk_bytes = message(
@@ -1038,7 +1005,7 @@ async fn responder_set_and_bulk_edge_cases() {
         .expect("GETBULK answered");
     let response = decode_message(&reply).unwrap();
     assert!(
-        response.pdu.varbinds.is_empty(),
+        response.pdu.varbinds().is_empty(),
         "zero repetitions, empty response"
     );
 
@@ -1048,8 +1015,8 @@ async fn responder_set_and_bulk_edge_cases() {
         .await
         .expect("GETNEXT answered");
     let response = decode_message(&reply).unwrap();
-    assert_eq!(response.pdu.varbinds[0].oid, oid(&[1, 3, 6, 99]));
-    assert_eq!(response.pdu.varbinds[0].value, SnmpValue::EndOfMibView);
+    assert_eq!(response.pdu.varbinds()[0].oid, oid(&[1, 3, 6, 99]));
+    assert_eq!(response.pdu.varbinds()[0].value, SnmpValue::EndOfMibView);
 
     responder.close();
     serve.await.unwrap();
@@ -1101,15 +1068,15 @@ async fn responder_answers_v1_requests() {
         .expect("v1 GET answered");
     let response = decode_message(&reply).unwrap();
     assert_eq!(response.version, SnmpVersion::V1);
-    assert_eq!(response.pdu.request_id, 7);
-    assert_eq!(response.pdu.varbinds[0].value, SnmpValue::TimeTicks(9));
+    assert_eq!(response.pdu.request_id(), 7);
+    assert_eq!(response.pdu.varbinds()[0].value, SnmpValue::TimeTicks(9));
 
     let reply = exchange(&responder, &v2c_get)
         .await
         .expect("v2c GET answered");
     let response = decode_message(&reply).unwrap();
     assert_eq!(response.version, SnmpVersion::V2c);
-    assert_eq!(response.pdu.request_id, 8);
+    assert_eq!(response.pdu.request_id(), 8);
 
     responder.close();
     serve.await.unwrap();
@@ -1137,8 +1104,8 @@ async fn getbulk_freezes_exhausted_repeater_columns() {
     let response = decode_message(&reply).unwrap();
     // A missing OID with a huge repetition count yields exactly one
     // endOfMibView for the exhausted column instead of 100000 of them.
-    assert_eq!(response.pdu.varbinds.len(), 1);
-    assert_eq!(response.pdu.varbinds[0].value, SnmpValue::EndOfMibView);
+    assert_eq!(response.pdu.varbinds().len(), 1);
+    assert_eq!(response.pdu.varbinds()[0].value, SnmpValue::EndOfMibView);
     responder.close();
     serve.await.unwrap();
 }
@@ -1166,13 +1133,13 @@ async fn getbulk_stops_exhausted_column_but_continues_others() {
     let response = decode_message(&reply).unwrap();
     let end_of_mib: Vec<&VarBind> = response
         .pdu
-        .varbinds
+        .varbinds()
         .iter()
         .filter(|v| v.value == SnmpValue::EndOfMibView)
         .collect();
     let live: Vec<&VarBind> = response
         .pdu
-        .varbinds
+        .varbinds()
         .iter()
         .filter(|v| v.value != SnmpValue::EndOfMibView)
         .collect();
@@ -1187,7 +1154,7 @@ async fn getbulk_stops_exhausted_column_but_continues_others() {
             oid(&[1, 3, 6, 1, 2, 1, 1, 5, 0])
         ]
     );
-    assert_eq!(response.pdu.varbinds.len(), 6);
+    assert_eq!(response.pdu.varbinds().len(), 6);
     responder.close();
     serve.await.unwrap();
 }
@@ -1216,7 +1183,7 @@ async fn getbulk_max_repetitions_is_clamped() {
         .expect("GETBULK answered");
     let response = decode_message(&reply).unwrap();
     // The wire-requested count never drives more than the configured cap.
-    assert_eq!(response.pdu.varbinds.len(), 2);
+    assert_eq!(response.pdu.varbinds().len(), 2);
     responder.close();
     serve.await.unwrap();
 }
@@ -1247,8 +1214,8 @@ async fn getbulk_response_truncated_to_max_response_bytes() {
     // RFC 3416 GETBULK truncation: trailing varbinds are dropped until the
     // encoded response fits; the response is never answered with tooBig.
     assert!(encoded.len() <= 600, "encoded {} bytes", encoded.len());
-    assert!(!response.pdu.varbinds.is_empty());
-    assert!(response.pdu.varbinds.len() < 100);
+    assert!(!response.pdu.varbinds().is_empty());
+    assert!(response.pdu.varbinds().len() < 100);
     responder.close();
     serve.await.unwrap();
 }
@@ -1267,7 +1234,10 @@ async fn responder_recovers_from_bad_datagram() {
             SnmpValue::TimeTicks(9),
         )],
     );
-    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(1000),
+    });
     let (responder, _port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1291,8 +1261,8 @@ async fn responder_recovers_from_bad_datagram() {
         .expect("valid request answered");
     match model.unwrap_message(&reply) {
         UnwrapOutcome::Ok(pdu) => {
-            assert_eq!(pdu.request_id, 8);
-            assert_eq!(pdu.varbinds[0].value, SnmpValue::TimeTicks(9));
+            assert_eq!(pdu.request_id(), 8);
+            assert_eq!(pdu.varbinds()[0].value, SnmpValue::TimeTicks(9));
         }
         other => panic!("expected Ok response, got {other:?}"),
     }
@@ -1338,6 +1308,7 @@ async fn v1_manager_roundtrip() {
             WalkOptions {
                 bulk: false,
                 max_repetitions: 10,
+                ..Default::default()
             },
         )
         .await
@@ -1384,9 +1355,12 @@ async fn v1_getnext_past_end_is_no_such_name() {
         .expect("v1 GETNEXT answered");
     let response = decode_message(&reply).unwrap();
     assert_eq!(response.version, SnmpVersion::V1);
-    assert_eq!(response.pdu.error_status, ErrorStatus::NoSuchName.as_raw());
-    assert_eq!(response.pdu.error_index, 1);
-    assert_eq!(response.pdu.varbinds.len(), 1, "request varbinds echoed");
+    assert_eq!(
+        response.pdu.error_status(),
+        ErrorStatus::NoSuchName.as_raw()
+    );
+    assert_eq!(response.pdu.error_index(), 1);
+    assert_eq!(response.pdu.varbinds().len(), 1, "request varbinds echoed");
     responder.close();
     serve.await.unwrap();
 }
@@ -1411,9 +1385,9 @@ async fn v1_set_is_read_only() {
     );
     let reply = exchange(&responder, &bytes).await.expect("v1 SET answered");
     let response = decode_message(&reply).unwrap();
-    assert_eq!(response.pdu.kind, PduKind::Response);
-    assert_eq!(response.pdu.error_status, ErrorStatus::ReadOnly.as_raw());
-    assert_eq!(response.pdu.error_index, 1);
+    assert_eq!(response.pdu.kind(), PduKind::Response);
+    assert_eq!(response.pdu.error_status(), ErrorStatus::ReadOnly.as_raw());
+    assert_eq!(response.pdu.error_index(), 1);
     responder.close();
     serve.await.unwrap();
 }
@@ -1424,7 +1398,10 @@ async fn v1_set_is_read_only() {
 async fn v3_discovery_probe_reports_engine() {
     let user = v3_auth_user("simulator");
     let mut cfg = config(None, vec![]);
-    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(1000),
+    });
     let (responder, _port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1439,8 +1416,8 @@ async fn v3_discovery_probe_reports_engine() {
     assert_eq!(view.usm_params.engine_boots, 1);
     assert!(view.usm_params.username.is_empty());
     let (_engine_id, _context, pdu) = decode_scoped_pdu(&view.msg_data_bytes).unwrap();
-    assert_eq!(pdu.kind, PduKind::Report);
-    assert_eq!(pdu.varbinds[0].value, SnmpValue::Counter32(1));
+    assert_eq!(pdu.kind(), PduKind::Report);
+    assert_eq!(pdu.varbinds()[0].value, SnmpValue::Counter32(1));
     responder.close();
     serve.await.unwrap();
 }
@@ -1460,7 +1437,10 @@ async fn v3_manager_roundtrip() {
             object(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 1, 2], SnmpValue::Integer(2)),
         ],
     );
-    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(1000),
+    });
     let (responder, port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1470,7 +1450,6 @@ async fn v3_manager_roundtrip() {
         user,
         context_name: Vec::new(),
         local_engine: None,
-        bundle: None,
         timeout: Duration::from_millis(500),
         retries: 0,
         clock: Arc::new(SystemClock),
@@ -1525,7 +1504,10 @@ async fn v3_auth_priv_roundtrip() {
             object(&[1, 3, 6, 1, 2, 1, 1, 3, 0], SnmpValue::TimeTicks(12345)),
         ],
     );
-    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(1000),
+    });
     let (responder, port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1535,7 +1517,6 @@ async fn v3_auth_priv_roundtrip() {
         user,
         context_name: Vec::new(),
         local_engine: None,
-        bundle: None,
         timeout: Duration::from_millis(500),
         retries: 0,
         clock: Arc::new(SystemClock),
@@ -1567,7 +1548,10 @@ async fn v3_set_is_not_writable() {
             SnmpValue::TimeTicks(9),
         )],
     );
-    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(1000),
+    });
     let (responder, _port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1583,10 +1567,10 @@ async fn v3_set_is_not_writable() {
     let reply = exchange(&responder, &raw).await.expect("v3 SET answered");
     match model.unwrap_message(&reply) {
         UnwrapOutcome::Ok(pdu) => {
-            assert_eq!(pdu.kind, PduKind::Response);
-            assert_eq!(pdu.error_status, ErrorStatus::NotWritable.as_raw());
-            assert_eq!(pdu.error_index, 1);
-            assert_eq!(pdu.varbinds.len(), 1, "varbinds echoed");
+            assert_eq!(pdu.kind(), PduKind::Response);
+            assert_eq!(pdu.error_status(), ErrorStatus::NotWritable.as_raw());
+            assert_eq!(pdu.error_index(), 1);
+            assert_eq!(pdu.varbinds().len(), 1, "varbinds echoed");
         }
         other => panic!("expected Ok response, got {other:?}"),
     }
@@ -1604,7 +1588,10 @@ async fn v3_wrong_user_is_dropped() {
             SnmpValue::TimeTicks(9),
         )],
     );
-    cfg.v3 = Some((user, local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user,
+        local_engine: local_engine(1000),
+    });
     let (responder, _port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1655,7 +1642,10 @@ async fn v3_out_of_window_request_gets_not_in_time_windows_report() {
             SnmpValue::TimeTicks(9),
         )],
     );
-    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(1000),
+    });
     let (responder, _port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1688,13 +1678,13 @@ async fn v3_out_of_window_request_gets_not_in_time_windows_report() {
         view.usm_params.engine_time
     );
     let (_engine_id, _context, pdu) = decode_scoped_pdu(&view.msg_data_bytes).unwrap();
-    assert_eq!(pdu.kind, PduKind::Report);
-    assert_eq!(pdu.request_id, 7);
+    assert_eq!(pdu.kind(), PduKind::Report);
+    assert_eq!(pdu.request_id(), 7);
     assert_eq!(
-        pdu.varbinds[0].oid,
+        pdu.varbinds()[0].oid,
         oid(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0])
     );
-    assert_eq!(pdu.varbinds[0].value, SnmpValue::Counter32(1));
+    assert_eq!(pdu.varbinds()[0].value, SnmpValue::Counter32(1));
 
     responder.close();
     serve.await.unwrap();
@@ -1718,7 +1708,10 @@ async fn v3_not_in_time_windows_recovery_roundtrip() {
         )],
     );
     cfg.clock = fake.clone();
-    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(1000),
+    });
     let (responder, port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1728,7 +1721,6 @@ async fn v3_not_in_time_windows_recovery_roundtrip() {
         user,
         context_name: Vec::new(),
         local_engine: None,
-        bundle: None,
         timeout: Duration::from_millis(500),
         retries: 0,
         clock: Arc::new(SystemClock),
@@ -1799,7 +1791,10 @@ async fn v3_responder_foreign_engine_id_reportable_vs_unreportable() {
             SnmpValue::TimeTicks(9),
         )],
     );
-    cfg.v3 = Some((user.clone(), local_engine(100)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(100),
+    });
     let (responder, _port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1816,15 +1811,21 @@ async fn v3_responder_foreign_engine_id_reportable_vs_unreportable() {
         .expect("reportable foreign engineID gets REPORT");
     let view = decode_v3_message(&reply).unwrap();
     let (_, _, report_pdu) = decode_scoped_pdu(&view.msg_data_bytes).unwrap();
-    assert_eq!(report_pdu.kind, PduKind::Report);
+    assert_eq!(report_pdu.kind(), PduKind::Report);
     assert_eq!(
-        report_pdu.varbinds[0].oid,
+        report_pdu.varbinds()[0].oid,
         oid(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0])
     );
 
     // Unreportable request with foreign engineID -> silently dropped
-    let mut trap_pdu = get_pdu(78, &[1, 3, 6, 1, 2, 1, 1, 3, 0]);
-    trap_pdu.kind = PduKind::Response; // wrap_pdu clears reportable for Response
+    let trap_pdu = Pdu::response(
+        78,
+        0,
+        0,
+        get_pdu(78, &[1, 3, 6, 1, 2, 1, 1, 3, 0])
+            .varbinds()
+            .to_vec(),
+    ); // wrap_pdu clears reportable for Response
     let unreportable = model.wrap_pdu(&trap_pdu).unwrap();
     assert!(
         exchange(&responder, &unreportable).await.is_none(),
@@ -1847,7 +1848,10 @@ async fn v3_responder_out_of_window_reportable_emits_auth_nopriv_and_unreportabl
         )],
     );
     cfg.clock = fake_clock.clone();
-    cfg.v3 = Some((user.clone(), local_engine(1000)));
+    cfg.v3 = Some(V3ResponderCredentials {
+        user: user.clone(),
+        local_engine: local_engine(1000),
+    });
     let (responder, _port) = spawn(cfg).await;
     let serve = start_serve(&responder);
 
@@ -1874,15 +1878,21 @@ async fn v3_responder_out_of_window_reportable_emits_auth_nopriv_and_unreportabl
         "REPORT must keep AUTH flag"
     );
     let (_, _, report_pdu) = decode_scoped_pdu(&view.msg_data_bytes).unwrap();
-    assert_eq!(report_pdu.kind, PduKind::Report);
+    assert_eq!(report_pdu.kind(), PduKind::Report);
     assert_eq!(
-        report_pdu.varbinds[0].oid,
+        report_pdu.varbinds()[0].oid,
         oid(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0])
     );
 
     // Unreportable out-of-window request -> dropped (no REPORT)
-    let mut unrep_pdu = get_pdu(89, &[1, 3, 6, 1, 2, 1, 1, 3, 0]);
-    unrep_pdu.kind = PduKind::Response;
+    let unrep_pdu = Pdu::response(
+        89,
+        0,
+        0,
+        get_pdu(89, &[1, 3, 6, 1, 2, 1, 1, 3, 0])
+            .varbinds()
+            .to_vec(),
+    );
     let unrep = model.wrap_pdu(&unrep_pdu).unwrap();
     assert!(
         exchange(&responder, &unrep).await.is_none(),
@@ -1913,7 +1923,7 @@ async fn v2c_responder_distinguishes_no_such_instance_vs_no_such_object() {
     );
     let reply_inst = exchange(&responder, &req_inst).await.unwrap();
     let resp_inst = decode_message(&reply_inst).unwrap();
-    assert_eq!(resp_inst.pdu.varbinds[0].value, SnmpValue::NoSuchInstance);
+    assert_eq!(resp_inst.pdu.varbinds()[0].value, SnmpValue::NoSuchInstance);
 
     // Completely unknown subtree -> NoSuchObject
     let req_obj = message(
@@ -1923,7 +1933,7 @@ async fn v2c_responder_distinguishes_no_such_instance_vs_no_such_object() {
     );
     let reply_obj = exchange(&responder, &req_obj).await.unwrap();
     let resp_obj = decode_message(&reply_obj).unwrap();
-    assert_eq!(resp_obj.pdu.varbinds[0].value, SnmpValue::NoSuchObject);
+    assert_eq!(resp_obj.pdu.varbinds()[0].value, SnmpValue::NoSuchObject);
 
     responder.close();
     serve.await.unwrap();
@@ -1956,22 +1966,19 @@ async fn v2c_responder_enforces_too_big_and_getbulk_truncation() {
     let get_req = message(
         SnmpVersion::V2c,
         "public",
-        Pdu {
-            kind: PduKind::GetRequest,
-            request_id: 10,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![
+        Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::GetRequest,
+            10,
+            vec![
                 VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]), SnmpValue::Null),
                 VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 2, 0]), SnmpValue::Null),
             ],
-            v1_trap: None,
-        },
+        ),
     );
     let reply = exchange(&responder, &get_req).await.unwrap();
     let resp = decode_message(&reply).unwrap();
-    assert_eq!(resp.pdu.error_status, ErrorStatus::TooBig as i32);
-    assert!(resp.pdu.varbinds.is_empty());
+    assert_eq!(resp.pdu.error_status(), ErrorStatus::TooBig as i32);
+    assert!(resp.pdu.varbinds().is_empty());
 
     // GetBulkRequest exceeding max_response_bytes -> truncated varbinds with NoError
     let bulk_req = message(
@@ -1982,8 +1989,8 @@ async fn v2c_responder_enforces_too_big_and_getbulk_truncation() {
     let bulk_reply = exchange(&responder, &bulk_req).await.unwrap();
     assert!(bulk_reply.len() <= 140);
     let bulk_resp = decode_message(&bulk_reply).unwrap();
-    assert_eq!(bulk_resp.pdu.error_status, ErrorStatus::NoError as i32);
-    assert!(bulk_resp.pdu.varbinds.len() < 3);
+    assert_eq!(bulk_resp.pdu.error_status(), ErrorStatus::NoError as i32);
+    assert!(bulk_resp.pdu.varbinds().len() < 3);
 
     responder.close();
     serve.await.unwrap();

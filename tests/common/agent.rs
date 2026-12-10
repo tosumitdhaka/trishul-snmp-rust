@@ -11,11 +11,11 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
 use trishul_snmp::codec::message::{SnmpMessage, decode_message, encode_message};
-use trishul_snmp::codec::pdu::{Pdu, PduKind};
+use trishul_snmp::codec::pdu::{Pdu, PduKind, StandardPduKind};
 use trishul_snmp::codec::v3::{
     UsmSecurityParameters, decode_v3_message, encode_scoped_pdu, encode_v3_message,
 };
-use trishul_snmp::error::UnwrapOutcome;
+use trishul_snmp::security::UnwrapOutcome;
 use trishul_snmp::security::usm::UsmModel;
 use trishul_snmp::types::oid::Oid;
 use trishul_snmp::types::value::SnmpValue;
@@ -142,11 +142,11 @@ impl FakeAgent {
     pub async fn spawn(logic: AgentLogic) -> (Arc<FakeAgent>, u16) {
         let pdu_logic: PduLogic = Arc::new(move |pdu: &Pdu| {
             let requested = pdu
-                .varbinds
+                .varbinds()
                 .first()
                 .map(|v| v.oid.clone())
                 .unwrap_or_else(|| oid(&[0, 0]));
-            (logic)(&requested, pdu.kind)
+            (logic)(&requested, pdu.kind())
         });
         Self::spawn_configured(pdu_logic, FakeAgentConfig::default())
             .await
@@ -157,11 +157,11 @@ impl FakeAgent {
     pub async fn spawn_v3(logic: AgentLogic, usm: AgentUsm) -> (Arc<FakeAgent>, u16) {
         let pdu_logic: PduLogic = Arc::new(move |pdu: &Pdu| {
             let requested = pdu
-                .varbinds
+                .varbinds()
                 .first()
                 .map(|v| v.oid.clone())
                 .unwrap_or_else(|| oid(&[0, 0]));
-            (logic)(&requested, pdu.kind)
+            (logic)(&requested, pdu.kind())
         });
         Self::spawn_configured(
             pdu_logic,
@@ -244,13 +244,13 @@ impl FakeAgent {
                             } else {
                                 let requested = message
                                     .pdu
-                                    .varbinds
+                                    .varbinds()
                                     .first()
                                     .map(|v| v.oid.clone())
                                     .unwrap_or_else(|| oid(&[0, 0]));
                                 task_oids.lock().unwrap().push(requested);
-                                task_kinds.lock().unwrap().push(message.pdu.kind);
-                                task_max_rep.lock().unwrap().push(message.pdu.error_index);
+                                task_kinds.lock().unwrap().push(message.pdu.kind());
+                                task_max_rep.lock().unwrap().push(message.pdu.error_index());
                                 let reply = (task_logic)(&message.pdu);
                                 let reply_community = if task_communities.is_some() {
                                     message.community
@@ -260,14 +260,12 @@ impl FakeAgent {
                                 let response = SnmpMessage {
                                     version: message.version,
                                     community: reply_community,
-                                    pdu: Pdu {
-                                        kind: PduKind::Response,
-                                        request_id: message.pdu.request_id,
-                                        error_status: reply.error_status,
-                                        error_index: reply.error_index,
-                                        varbinds: reply.varbinds,
-                                        v1_trap: None,
-                                    },
+                                    pdu: Pdu::response(
+                                        message.pdu.request_id(),
+                                        reply.error_status,
+                                        reply.error_index,
+                                        reply.varbinds,
+                                    ),
                                 };
                                 encode_message(&response).ok()
                             }
@@ -473,10 +471,10 @@ pub fn object_logic(mut objects: Vec<(Oid, SnmpValue)>, v1_no_such_name: bool) -
 /// GETBULK repetition expansion.
 pub fn multi_object_logic(mut objects: Vec<(Oid, SnmpValue)>, v1_no_such_name: bool) -> PduLogic {
     objects.sort_by(|a, b| a.0.cmp(&b.0));
-    Arc::new(move |pdu: &Pdu| match pdu.kind {
+    Arc::new(move |pdu: &Pdu| match pdu.kind() {
         PduKind::GetRequest => {
-            let mut out = Vec::with_capacity(pdu.varbinds.len());
-            for (idx, req) in pdu.varbinds.iter().enumerate() {
+            let mut out = Vec::with_capacity(pdu.varbinds().len());
+            for (idx, req) in pdu.varbinds().iter().enumerate() {
                 match objects.iter().find(|(oid, _)| oid == &req.oid) {
                     Some((_, value)) => out.push(VarBind::new(req.oid.clone(), value.clone())),
                     None => {
@@ -490,8 +488,8 @@ pub fn multi_object_logic(mut objects: Vec<(Oid, SnmpValue)>, v1_no_such_name: b
             AgentReply::ok(out)
         }
         PduKind::GetNextRequest => {
-            let mut out = Vec::with_capacity(pdu.varbinds.len());
-            for (idx, req) in pdu.varbinds.iter().enumerate() {
+            let mut out = Vec::with_capacity(pdu.varbinds().len());
+            for (idx, req) in pdu.varbinds().iter().enumerate() {
                 match objects.iter().find(|(oid, _)| oid > &req.oid) {
                     Some((next_oid, value)) => {
                         out.push(VarBind::new(next_oid.clone(), value.clone()))
@@ -509,9 +507,9 @@ pub fn multi_object_logic(mut objects: Vec<(Oid, SnmpValue)>, v1_no_such_name: b
         PduKind::GetBulkRequest => {
             let non_repeaters = usize::try_from(pdu.non_repeaters()).unwrap_or(0);
             let max_repetitions = u32::min(pdu.max_repetitions(), 100);
-            let split = non_repeaters.min(pdu.varbinds.len());
+            let split = non_repeaters.min(pdu.varbinds().len());
             let mut out = Vec::new();
-            for req in &pdu.varbinds[..split] {
+            for req in &pdu.varbinds()[..split] {
                 match objects.iter().find(|(oid, _)| oid > &req.oid) {
                     Some((next_oid, value)) => {
                         out.push(VarBind::new(next_oid.clone(), value.clone()))
@@ -519,7 +517,7 @@ pub fn multi_object_logic(mut objects: Vec<(Oid, SnmpValue)>, v1_no_such_name: b
                     None => out.push(VarBind::new(req.oid.clone(), SnmpValue::EndOfMibView)),
                 }
             }
-            let mut cursors: Vec<Oid> = pdu.varbinds[split..]
+            let mut cursors: Vec<Oid> = pdu.varbinds()[split..]
                 .iter()
                 .map(|v| v.oid.clone())
                 .collect();
@@ -586,26 +584,24 @@ fn build_v3_reply(
     }
     if let UnwrapOutcome::Ok(pdu) = agent_usm.model.unwrap_message(data) {
         let requested = pdu
-            .varbinds
+            .varbinds()
             .first()
             .map(|v| v.oid.clone())
             .unwrap_or_else(|| oid(&[0, 0]));
         records.oids.lock().unwrap().push(requested);
-        records.kinds.lock().unwrap().push(pdu.kind);
+        records.kinds.lock().unwrap().push(pdu.kind());
         records
             .max_repetitions
             .lock()
             .unwrap()
-            .push(pdu.error_index);
+            .push(pdu.error_index());
         let reply = (logic)(&pdu);
-        let response = Pdu {
-            kind: PduKind::Response,
-            request_id: pdu.request_id,
-            error_status: reply.error_status,
-            error_index: reply.error_index,
-            varbinds: reply.varbinds,
-            v1_trap: None,
-        };
+        let response = Pdu::response(
+            pdu.request_id(),
+            reply.error_status,
+            reply.error_index,
+            reply.varbinds,
+        );
         return agent_usm.model.wrap_pdu(&response).ok();
     }
     None
@@ -613,17 +609,14 @@ fn build_v3_reply(
 
 /// Builds a noAuth discovery REPORT carrying the agent's engine parameters.
 fn discovery_report(msg_id: i64, agent_usm: &AgentUsm) -> Result<Vec<u8>, String> {
-    let report = Pdu {
-        kind: PduKind::Report,
-        request_id: 1,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![vb(
+    let report = Pdu::standard(
+        StandardPduKind::Report,
+        1,
+        vec![vb(
             &[1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0],
             SnmpValue::Counter32(1),
         )],
-        v1_trap: None,
-    };
+    );
     let scoped =
         encode_scoped_pdu(&agent_usm.engine_id, b"", &report).map_err(|e| e.to_string())?;
     let usm = UsmSecurityParameters {
@@ -645,17 +638,14 @@ pub fn build_recovery_report(
     engine_time: u32,
     username: &[u8],
 ) -> Vec<u8> {
-    let report = Pdu {
-        kind: PduKind::Report,
-        request_id: 1,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![vb(
+    let report = Pdu::standard(
+        StandardPduKind::Report,
+        1,
+        vec![vb(
             &[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0],
             SnmpValue::Counter32(1),
         )],
-        v1_trap: None,
-    };
+    );
     let scoped = encode_scoped_pdu(engine_id, b"", &report).expect("scoped pdu encodes");
     let usm = UsmSecurityParameters {
         engine_id: engine_id.to_vec(),

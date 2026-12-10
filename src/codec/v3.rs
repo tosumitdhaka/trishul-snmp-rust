@@ -1,9 +1,9 @@
 //! V3Message, UsmSecurityParameters, ScopedPdu, locate_auth_params() (← v3message.py)
 
 use crate::codec::pdu::{Pdu, decode_pdu, encode_pdu};
+use crate::codec::types_codec::{decode_signed_content, encode_signed};
 use crate::codec::{decode_tlv, encode_tlv, expect_end};
 use crate::error::ProtocolError;
-use crate::types::value::{decode_signed_content, encode_signed};
 
 // msgFlags bits (RFC 3412 §7.1.9)
 pub const MSG_FLAG_AUTH: u8 = 0x01;
@@ -461,17 +461,14 @@ mod tests {
     }
 
     fn get_pdu(request_id: i64) -> Pdu {
-        Pdu {
-            kind: crate::codec::pdu::PduKind::GetRequest,
-            request_id: request_id as u32,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+        Pdu::standard(
+            crate::codec::pdu::StandardPduKind::GetRequest,
+            request_id as i32,
+            vec![VarBind::new(
                 oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]),
                 SnmpValue::Null,
             )],
-            v1_trap: None,
-        }
+        )
     }
 
     fn sample_usm(auth: &[u8], priv_params: &[u8]) -> UsmSecurityParameters {
@@ -501,7 +498,7 @@ mod tests {
         let (eid, ctx, pdu) = decode_scoped_pdu(&view.msg_data_bytes).unwrap();
         assert_eq!(eid, usm.engine_id);
         assert!(ctx.is_empty());
-        assert_eq!(pdu.request_id, 7);
+        assert_eq!(pdu.request_id(), 7);
     }
 
     #[test]

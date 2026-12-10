@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::mib::MibBundle;
 use crate::types::value::SnmpValue;
-use crate::types::varbind::{OidMatch, VarBind};
+use crate::types::varbind::{OidMatch, VarBind, VarBindEnrichment};
 
 /// Attaches symbolic names and value metadata when a bundle is available
 /// (render.py:19–60).
@@ -22,13 +22,13 @@ pub fn enrich_varbinds(bundle: Option<&MibBundle>, varbinds: Vec<VarBind>) -> Ve
         // stale metadata), only the raw display string is populated.
         return varbinds
             .into_iter()
-            .map(|varbind| VarBind {
-                matched: None,
-                display_name: None,
-                display_value: Some(varbind.value.to_string()),
-                enum_label: None,
-                units: None,
-                ..varbind
+            .map(|mut varbind| {
+                let dv = varbind.value.to_string();
+                varbind.enrichment = Some(Box::new(VarBindEnrichment {
+                    display_value: Some(dv),
+                    ..Default::default()
+                }));
+                varbind
             })
             .collect();
     }
@@ -41,21 +41,24 @@ pub fn enrich_varbinds(bundle: Option<&MibBundle>, varbinds: Vec<VarBind>) -> Ve
             .as_ref()
             .and_then(|_| bundle.lookup_metadata(&varbind.oid));
         let enum_label = match (&varbind.value, &match_) {
-            (SnmpValue::Integer(value), Some(match_)) => resolve_enum_label(bundle, match_, *value),
+            (SnmpValue::Integer(value), Some(match_)) => {
+                resolve_enum_label(bundle, match_, i64::from(*value))
+            }
             _ => None,
         };
         let display_name = match_
             .as_ref()
             .map(|m| bundle.display_symbolic_from_match(m));
         let display_value = render_value(bundle, &varbind, match_.as_ref(), enum_label.as_deref());
-        enriched.push(VarBind {
+        let mut varbind = varbind;
+        varbind.enrichment = Some(Box::new(VarBindEnrichment {
             matched: match_,
             display_name,
             display_value: Some(display_value),
             enum_label,
             units: metadata.and_then(|m| m.units.clone()),
-            ..varbind
-        });
+        }));
+        enriched.push(varbind);
     }
     enriched
 }
@@ -302,7 +305,7 @@ mod tests {
             module: module.to_string(),
             symbol: symbol.to_string(),
             matched_oid: base_oid,
-            suffix: Oid::empty(),
+            suffix: Vec::new(),
             class_name: None,
             object_type: None,
             nodetype: None,
@@ -484,22 +487,22 @@ mod tests {
         // already-enriched varbind resets the stale metadata, keeping only the
         // raw display string.
         let input = VarBind {
-            matched: Some(match_for("status", "APP-MIB")),
-            display_name: Some("APP-MIB::status".to_string()),
-            display_value: Some("stale".to_string()),
-            enum_label: Some("up".to_string()),
-            units: Some("bits".to_string()),
-            ..VarBind::new(
-                Oid::from_arcs(&[1, 3, 6, 1]).unwrap(),
-                SnmpValue::Integer(1),
-            )
+            oid: Oid::from_arcs(&[1, 3, 6, 1]).unwrap(),
+            value: SnmpValue::Integer(1),
+            enrichment: Some(Box::new(crate::types::varbind::VarBindEnrichment {
+                matched: Some(match_for("status", "APP-MIB")),
+                display_name: Some("APP-MIB::status".to_string()),
+                display_value: Some("stale".to_string()),
+                enum_label: Some("up".to_string()),
+                units: Some("bits".to_string()),
+            })),
         };
         let enriched = enrich_varbinds(None, vec![input]);
-        assert_eq!(enriched[0].matched, None);
-        assert_eq!(enriched[0].display_name, None);
-        assert_eq!(enriched[0].display_value.as_deref(), Some("1"));
-        assert_eq!(enriched[0].enum_label, None);
-        assert_eq!(enriched[0].units, None);
+        assert_eq!(enriched[0].matched(), None);
+        assert_eq!(enriched[0].display_name(), None);
+        assert_eq!(enriched[0].display_value(), Some("1"));
+        assert_eq!(enriched[0].enum_label(), None);
+        assert_eq!(enriched[0].units(), None);
     }
 
     #[test]

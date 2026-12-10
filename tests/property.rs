@@ -17,7 +17,7 @@ mod common;
 use proptest::prelude::*;
 
 use trishul_snmp::codec::message::decode_message;
-use trishul_snmp::codec::pdu::{Pdu, PduKind, decode_pdu};
+use trishul_snmp::codec::pdu::{Pdu, decode_pdu};
 use trishul_snmp::codec::v3::{
     UsmSecurityParameters, decode_v3_message, encode_scoped_pdu, encode_v3_message,
     locate_auth_params,
@@ -50,10 +50,10 @@ fn oid_strategy() -> impl Strategy<Value = Oid> {
 
 fn snmp_value_strategy() -> impl Strategy<Value = SnmpValue> {
     prop_oneof![
-        any::<i64>().prop_map(SnmpValue::Integer),
+        any::<i32>().prop_map(SnmpValue::Integer),
         prop::collection::vec(any::<u8>(), 0..64).prop_map(SnmpValue::OctetString),
         Just(SnmpValue::Null),
-        oid_strategy().prop_map(SnmpValue::ObjectIdentifier),
+        oid_strategy().prop_map(|o| SnmpValue::ObjectIdentifier(Box::new(o))),
         any::<[u8; 4]>().prop_map(|octets| SnmpValue::IpAddress(Ipv4Addr::from(octets))),
         any::<u32>().prop_map(SnmpValue::Counter32),
         any::<u32>().prop_map(SnmpValue::Gauge32),
@@ -102,7 +102,7 @@ proptest! {
     }
 
     #[test]
-    fn integer_round_trip(v in any::<i64>()) {
+    fn integer_round_trip(v in any::<i32>()) {
         let encoded = encode_value(&SnmpValue::Integer(v)).unwrap();
         prop_assert_eq!(decode_value(&encoded).unwrap(), SnmpValue::Integer(v));
     }
@@ -115,10 +115,10 @@ proptest! {
 
     #[test]
     fn oid_round_trip(oid in oid_strategy()) {
-        let encoded = encode_value(&SnmpValue::ObjectIdentifier(oid.clone())).unwrap();
+        let encoded = encode_value(&SnmpValue::ObjectIdentifier(Box::new(oid.clone()))).unwrap();
         prop_assert_eq!(
             decode_value(&encoded).unwrap(),
-            SnmpValue::ObjectIdentifier(oid)
+            SnmpValue::ObjectIdentifier(Box::new(oid))
         );
     }
 
@@ -200,18 +200,15 @@ fn v3_usm_params() -> UsmSecurityParameters {
     }
 }
 
-fn v3_pdu(request_id: u32) -> Pdu {
-    Pdu {
-        kind: PduKind::GetRequest,
+fn v3_pdu(request_id: i32) -> Pdu {
+    Pdu::standard(
+        trishul_snmp::codec::pdu::StandardPduKind::GetRequest,
         request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![VarBind::new(
+        vec![VarBind::new(
             trishul_snmp::types::oid::Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
             SnmpValue::Null,
         )],
-        v1_trap: None,
-    }
+    )
 }
 
 proptest! {
@@ -221,7 +218,7 @@ proptest! {
     fn locate_auth_params_agrees_with_decoder(
         msg_id in 0i64..1 << 30,
         max_size in 484i64..65507,
-        request_id in 0u32..1 << 31,
+        request_id in 0i32..i32::MAX,
         context_len in 0usize..16,
     ) {
         let mut usm = v3_usm_params();
@@ -319,9 +316,9 @@ fn usm_unwrap_model() -> UsmModel {
     let user = UsmUser::new(
         "simulator".to_string(),
         AuthProtocol::Sha256,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
         PrivProtocol::Des3Ede,
-        PrivKey::Passphrase(b"privpassword12345".to_vec()),
+        PrivKey::passphrase(b"privpassword12345".to_vec()),
     )
     .unwrap();
     let model = UsmModel::new(

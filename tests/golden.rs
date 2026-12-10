@@ -38,19 +38,12 @@ use common::{hex, oid, vb};
 
 fn pdu(
     kind: PduKind,
-    request_id: u32,
+    request_id: i32,
     error_status: i32,
     error_index: i32,
     varbinds: Vec<VarBind>,
 ) -> Pdu {
-    Pdu {
-        kind,
-        request_id,
-        error_status,
-        error_index,
-        varbinds,
-        v1_trap: None,
-    }
+    Pdu::from_kind(kind, request_id, error_status, error_index, varbinds).unwrap()
 }
 
 fn msg(version: SnmpVersion, pdu: Pdu) -> SnmpMessage {
@@ -70,7 +63,7 @@ fn all_values() -> Vec<VarBind> {
         SnmpValue::Integer(42),
         SnmpValue::OctetString(b"hello".to_vec()),
         SnmpValue::Null,
-        SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 4, 1, 4242])),
+        SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 4, 1, 4242]))),
         SnmpValue::IpAddress(Ipv4Addr::new(192, 0, 2, 1)),
         SnmpValue::Counter32(u32::MAX),
         SnmpValue::Gauge32(12345),
@@ -131,7 +124,7 @@ fn build(name: &str) -> SnmpMessage {
                 0,
                 vec![vb(
                     &value_oid(4),
-                    SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 4, 1, 4242])),
+                    SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 4, 1, 4242]))),
                 )],
             ),
         ),
@@ -286,20 +279,16 @@ fn build(name: &str) -> SnmpMessage {
         ),
         "v1-trap" => msg(
             SnmpVersion::V1,
-            Pdu {
-                kind: PduKind::Trap,
-                request_id: 0,
-                error_status: 0,
-                error_index: 0,
-                varbinds: vec![vb(SYSUPTIME, SnmpValue::TimeTicks(123456))],
-                v1_trap: Some(V1TrapFields {
+            Pdu::v1_trap(
+                V1TrapFields {
                     enterprise: oid(&[1, 3, 6, 1, 4, 1, 8072]),
                     agent_addr: Ipv4Addr::new(127, 0, 0, 1),
                     generic_trap: 0,
                     specific_trap: 0,
                     timestamp: 123456,
-                }),
-            },
+                },
+                vec![vb(SYSUPTIME, SnmpValue::TimeTicks(123456))],
+            ),
         ),
         "v2c-get" => msg(
             SnmpVersion::V2c,
@@ -358,7 +347,7 @@ fn build(name: &str) -> SnmpMessage {
                     vb(SYSUPTIME, SnmpValue::TimeTicks(42)),
                     vb(
                         SNMP_TRAP_OID,
-                        SnmpValue::ObjectIdentifier(oid(SNMP_TRAP_OID_VALUE)),
+                        SnmpValue::ObjectIdentifier(Box::new(oid(SNMP_TRAP_OID_VALUE))),
                     ),
                 ],
             ),
@@ -374,7 +363,7 @@ fn build(name: &str) -> SnmpMessage {
                     vb(SYSUPTIME, SnmpValue::TimeTicks(42)),
                     vb(
                         SNMP_TRAP_OID,
-                        SnmpValue::ObjectIdentifier(oid(SNMP_TRAP_OID_VALUE)),
+                        SnmpValue::ObjectIdentifier(Box::new(oid(SNMP_TRAP_OID_VALUE))),
                     ),
                 ],
             ),

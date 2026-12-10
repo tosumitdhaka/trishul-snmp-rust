@@ -24,7 +24,7 @@ use crate::time::Rng;
 /// The localized privacy key length each protocol consumes (usm.py:_priv_key_length).
 pub fn priv_key_length(protocol: PrivProtocol) -> Result<usize, Error> {
     Ok(match protocol {
-        PrivProtocol::None_ => {
+        PrivProtocol::None => {
             return Err(Error::Protocol(ProtocolError::new(
                 "no privacy protocol configured",
             )));
@@ -65,7 +65,7 @@ pub fn extend_localized_key(
 }
 
 /// Checked variant of [`extend_localized_key`] that rejects empty keys or
-/// `AuthProtocol::None_`.
+/// `AuthProtocol::None`.
 pub(crate) fn extend_localized_key_checked(
     key: &[u8],
     length: usize,
@@ -88,7 +88,7 @@ pub(crate) fn extend_localized_key_checked(
 /// Blumenthal-extend for AES-192/256). Used for `PrivKey::Localized`.
 ///
 /// Rejects the no-auth case: `extend_localized_key` feeds `plain_digest`,
-/// which yields an empty digest for `AuthProtocol::None_`, so an extension
+/// which yields an empty digest for `AuthProtocol::None`, so an extension
 /// loop would never terminate (review I1). RFC 3414 requires auth for priv —
 /// the reference raises at derivation time (usm.py:874, 914, 939).
 pub fn adapt_localized_key(
@@ -101,7 +101,7 @@ pub fn adapt_localized_key(
             "Cannot derive priv key without an auth protocol",
         )));
     }
-    if protocol != PrivProtocol::None_ && key.is_empty() {
+    if protocol != PrivProtocol::None && key.is_empty() {
         return Err(Error::Protocol(ProtocolError::new(
             "Localized privacy key cannot be empty",
         )));
@@ -111,7 +111,7 @@ pub fn adapt_localized_key(
         PrivProtocol::Aes192 | PrivProtocol::Aes256 | PrivProtocol::Des3Ede => {
             extend_localized_key_checked(key, priv_key_length(protocol)?, auth)?
         }
-        PrivProtocol::None_ => Zeroizing::new(Vec::new()),
+        PrivProtocol::None => Zeroizing::new(Vec::new()),
     })
 }
 
@@ -155,7 +155,7 @@ pub fn localized_priv_key(
             key.truncate(32);
             Ok(key)
         }
-        PrivProtocol::None_ => Err(Error::Protocol(ProtocolError::new(
+        PrivProtocol::None => Err(Error::Protocol(ProtocolError::new(
             "no privacy protocol configured",
         ))),
     }
@@ -420,7 +420,7 @@ pub fn encrypt_for_protocol(
             })?;
             tripledes_encrypt(&material, plaintext, salt)
         }
-        PrivProtocol::None_ => Err(Error::Protocol(ProtocolError::new(
+        PrivProtocol::None => Err(Error::Protocol(ProtocolError::new(
             "no privacy protocol configured",
         ))),
     }
@@ -472,7 +472,7 @@ pub fn decrypt_for_protocol(
             })?;
             tripledes_decrypt(&material, ciphertext, &salt)
         }
-        PrivProtocol::None_ => Err(Error::Protocol(ProtocolError::new(
+        PrivProtocol::None => Err(Error::Protocol(ProtocolError::new(
             "no privacy protocol configured",
         ))),
     }

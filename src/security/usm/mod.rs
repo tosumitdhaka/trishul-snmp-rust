@@ -10,24 +10,23 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::codec::message::SnmpVersion;
-use crate::codec::pdu::{Pdu, PduKind};
+use crate::codec::pdu::{Pdu, PduKind, StandardPduKind};
 use crate::codec::v3::{
     MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, decode_scoped_pdu,
     decode_v3_message, encode_scoped_pdu, encode_v3_message,
 };
-use crate::error::{EngineReport, Error, ProtocolError, UnwrapOutcome};
-use crate::mib::MibBundle;
+use crate::error::{EngineReport, Error, ProtocolError};
 pub use crate::security::usm::engine::UsmLocalEngine;
 use crate::security::usm::engine::{KeyMaterial, UsmEngineState, advance_local_engine};
 use crate::security::usm::kdf::{
     AuthProtocol, PrivProtocol, auth_enabled, auth_localized_key_length, auth_tag_length,
     localize_ku, password_to_ku,
 };
-use crate::time::{Clock, Rng};
-use crate::transport::dispatcher::RequestDispatcher;
+use crate::security::{RawExchange, UnwrapOutcome};
+use crate::time::{Clock, Rng, SystemClock, SystemRng};
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::VarBind;
@@ -52,9 +51,23 @@ const TIME_WINDOW_SECONDS: u32 = 150;
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthKey {
     /// Passphrase; localized at message time (cached per engine).
-    Passphrase(Vec<u8>),
+    Passphrase(Zeroizing<Vec<u8>>),
     /// Already-localized key bytes.
     Localized(Zeroizing<Vec<u8>>),
+}
+
+impl AuthKey {
+    /// Wraps a passphrase in [`Zeroizing`].
+    #[must_use]
+    pub fn passphrase(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Passphrase(Zeroizing::new(bytes.into()))
+    }
+
+    /// Wraps already-localized key bytes in [`Zeroizing`].
+    #[must_use]
+    pub fn localized(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Localized(Zeroizing::new(bytes.into()))
+    }
 }
 
 /// A privacy key: passphrase or already-localized bytes.
@@ -63,43 +76,47 @@ pub enum AuthKey {
 #[derive(Clone, PartialEq, Eq)]
 pub enum PrivKey {
     /// Passphrase; localized at message time.
-    Passphrase(Vec<u8>),
+    Passphrase(Zeroizing<Vec<u8>>),
     /// Already-localized key bytes.
     Localized(Zeroizing<Vec<u8>>),
 }
 
-/// Construction-validated USM credentials (usm.py:UsmUser; §5.4).
+impl PrivKey {
+    /// Wraps a passphrase in [`Zeroizing`].
+    #[must_use]
+    pub fn passphrase(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Passphrase(Zeroizing::new(bytes.into()))
+    }
+
+    /// Wraps already-localized key bytes in [`Zeroizing`].
+    #[must_use]
+    pub fn localized(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Localized(Zeroizing::new(bytes.into()))
+    }
+}
+
+/// SNMPv3 USM security level (RFC 3414).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsmSecurityLevel {
+    /// No authentication, no privacy.
+    NoAuthNoPriv,
+    /// Authentication, no privacy.
+    AuthNoPriv,
+    /// Authentication and privacy.
+    AuthPriv,
+}
+
+/// Construction-validated USM credentials.
 ///
 /// `Debug` is redacted — passphrases and key material never appear in
-/// formatted output (review NIT 9).
+/// formatted output.
 #[derive(Clone)]
 pub struct UsmUser {
-    /// User name.
-    pub username: String,
-    /// Authentication protocol.
-    pub auth_protocol: AuthProtocol,
-    /// Authentication key material.
-    pub auth_key: AuthKey,
-    /// Privacy protocol.
-    pub priv_protocol: PrivProtocol,
-    /// Privacy key material.
-    pub priv_key: PrivKey,
-}
-
-impl Drop for AuthKey {
-    fn drop(&mut self) {
-        if let Self::Passphrase(bytes) = self {
-            bytes.zeroize();
-        }
-    }
-}
-
-impl Drop for PrivKey {
-    fn drop(&mut self) {
-        if let Self::Passphrase(bytes) = self {
-            bytes.zeroize();
-        }
-    }
+    username: String,
+    auth_protocol: AuthProtocol,
+    auth_key: AuthKey,
+    priv_protocol: PrivProtocol,
+    priv_key: PrivKey,
 }
 
 impl std::fmt::Debug for AuthKey {
@@ -147,42 +164,39 @@ impl UsmUser {
         match &auth_key {
             AuthKey::Passphrase(passphrase) => {
                 if auth_enabled(auth_protocol) && passphrase.is_empty() {
-                    return Err(Error::Protocol(ProtocolError::new(format!(
-                        "auth_key: empty/missing key with auth_protocol={auth_protocol:?}; \
-                         supply a passphrase or a {localized_len}-octet localized key"
-                    ))));
+                    return Err(Error::InvalidInput(format!(
+                        "auth_key: empty/missing key with auth_protocol={auth_protocol:?};                          supply a passphrase or a {localized_len}-octet localized key"
+                    )));
                 }
             }
             AuthKey::Localized(key) => {
                 if auth_enabled(auth_protocol) && key.len() != localized_len {
-                    return Err(Error::Protocol(ProtocolError::new(format!(
-                        "auth_key: localized key must be {localized_len} octets for \
-                         auth_protocol={auth_protocol:?}, got {}",
+                    return Err(Error::InvalidInput(format!(
+                        "auth_key: localized key must be {localized_len} octets for                          auth_protocol={auth_protocol:?}, got {}",
                         key.len()
-                    ))));
+                    )));
                 }
             }
         }
-        if priv_protocol != PrivProtocol::None_ {
+        if priv_protocol != PrivProtocol::None {
             if !auth_enabled(auth_protocol) {
-                return Err(Error::Protocol(ProtocolError::new(
-                    "SNMPv3 privacy requires authentication (noAuthPriv is invalid)",
-                )));
+                return Err(Error::InvalidInput(
+                    "SNMPv3 privacy requires authentication (noAuthPriv is invalid)".to_string(),
+                ));
             }
             let min_localized = auth_localized_key_length(auth_protocol)
                 .min(privacy::priv_key_length(priv_protocol)?);
             match &priv_key {
                 PrivKey::Passphrase(passphrase) if passphrase.is_empty() => {
-                    return Err(Error::Protocol(ProtocolError::new(format!(
-                        "priv_key: empty/missing key with priv_protocol={priv_protocol:?}; \
-                         supply a passphrase"
-                    ))));
+                    return Err(Error::InvalidInput(format!(
+                        "priv_key: empty/missing key with priv_protocol={priv_protocol:?};                          supply a passphrase"
+                    )));
                 }
                 PrivKey::Localized(key) if key.is_empty() || key.len() < min_localized => {
-                    return Err(Error::Protocol(ProtocolError::new(format!(
+                    return Err(Error::InvalidInput(format!(
                         "priv_key: localized key must be at least {min_localized} octets for                          auth_protocol={auth_protocol:?}, priv_protocol={priv_protocol:?}, got {}",
                         key.len()
-                    ))));
+                    )));
                 }
                 _ => {}
             }
@@ -194,6 +208,92 @@ impl UsmUser {
             priv_protocol,
             priv_key,
         })
+    }
+
+    /// Creates a `noAuthNoPriv` user.
+    #[must_use]
+    pub fn no_auth_no_priv(username: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            auth_protocol: AuthProtocol::None,
+            auth_key: AuthKey::Passphrase(Zeroizing::new(Vec::new())),
+            priv_protocol: PrivProtocol::None,
+            priv_key: PrivKey::Passphrase(Zeroizing::new(Vec::new())),
+        }
+    }
+
+    /// Creates an `authNoPriv` user.
+    pub fn auth_no_priv(
+        username: impl Into<String>,
+        auth_protocol: AuthProtocol,
+        auth_key: AuthKey,
+    ) -> Result<Self, Error> {
+        Self::new(
+            username.into(),
+            auth_protocol,
+            auth_key,
+            PrivProtocol::None,
+            PrivKey::Passphrase(Zeroizing::new(Vec::new())),
+        )
+    }
+
+    /// Creates an `authPriv` user.
+    pub fn auth_priv(
+        username: impl Into<String>,
+        auth_protocol: AuthProtocol,
+        auth_key: AuthKey,
+        priv_protocol: PrivProtocol,
+        priv_key: PrivKey,
+    ) -> Result<Self, Error> {
+        Self::new(
+            username.into(),
+            auth_protocol,
+            auth_key,
+            priv_protocol,
+            priv_key,
+        )
+    }
+
+    /// The USM username.
+    #[must_use]
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// The authentication protocol.
+    #[must_use]
+    pub fn auth_protocol(&self) -> AuthProtocol {
+        self.auth_protocol
+    }
+
+    /// The authentication key material.
+    #[must_use]
+    pub fn auth_key(&self) -> &AuthKey {
+        &self.auth_key
+    }
+
+    /// The privacy protocol.
+    #[must_use]
+    pub fn priv_protocol(&self) -> PrivProtocol {
+        self.priv_protocol
+    }
+
+    /// The privacy key material.
+    #[must_use]
+    pub fn priv_key(&self) -> &PrivKey {
+        &self.priv_key
+    }
+
+    /// The effective USM security level.
+    #[must_use]
+    pub fn security_level(&self) -> UsmSecurityLevel {
+        if !auth_enabled(self.auth_protocol) {
+            UsmSecurityLevel::NoAuthNoPriv
+        } else if self.priv_protocol == PrivProtocol::None {
+            UsmSecurityLevel::AuthNoPriv
+        } else {
+            UsmSecurityLevel::AuthPriv
+        }
     }
 }
 
@@ -212,22 +312,87 @@ pub struct V3Config {
     /// Optional sender-authoritative engine for traps; `None` means peer
     /// discovery only.
     pub local_engine: Option<UsmLocalEngine>,
-    /// Optional MIB bundle for symbolic targets and response enrichment.
-    ///
-    /// This field rides on the security config only because that is where the
-    /// Python reference exposes it (`V3Manager(..., bundle=...)`,
-    /// manager/client.py:47); it is threaded straight into
-    /// [`SessionConfig::bundle`](crate::session::SessionConfig::bundle) and is
-    /// never consulted by the security model itself.
-    pub bundle: Option<Arc<MibBundle>>,
     /// Per-attempt response timeout.
     pub timeout: Duration,
     /// Retries after the initial attempt.
     pub retries: u32,
-    /// Clock seam — a real consumer here: engine-time anchors advance with it.
+    /// Clock seam — engine-time anchors advance with it.
     pub clock: Arc<dyn Clock>,
     /// Randomness seam.
     pub rng: Arc<dyn Rng>,
+}
+
+impl V3Config {
+    /// Creates an SNMPv3 client configuration targeting `host` on port `161`.
+    #[must_use]
+    pub fn new(host: impl Into<String>, user: UsmUser) -> Self {
+        Self {
+            host: host.into(),
+            port: 161,
+            user,
+            context_name: Vec::new(),
+            local_engine: None,
+            timeout: Duration::from_secs(2),
+            retries: 1,
+            clock: Arc::new(SystemClock),
+            rng: Arc::new(SystemRng),
+        }
+    }
+
+    /// Creates an SNMPv3 notifier configuration targeting `host` on trap port `162`.
+    #[must_use]
+    pub fn for_notifier(host: impl Into<String>, user: UsmUser) -> Self {
+        Self::new(host, user).with_port(162)
+    }
+
+    /// Sets the remote UDP port.
+    #[must_use]
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// Sets the ScopedPDU `contextName`.
+    #[must_use]
+    pub fn with_context_name(mut self, context_name: impl Into<Vec<u8>>) -> Self {
+        self.context_name = context_name.into();
+        self
+    }
+
+    /// Sets the local authoritative engine (used for outbound v3 traps).
+    #[must_use]
+    pub fn with_local_engine(mut self, local_engine: UsmLocalEngine) -> Self {
+        self.local_engine = Some(local_engine);
+        self
+    }
+
+    /// Sets the per-attempt timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets the retry count after the initial attempt.
+    #[must_use]
+    pub fn with_retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    /// Sets the clock seam.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Sets the randomness seam.
+    #[must_use]
+    pub fn with_rng(mut self, rng: Arc<dyn Rng>) -> Self {
+        self.rng = rng;
+        self
+    }
 }
 
 impl std::fmt::Debug for V3Config {
@@ -344,15 +509,19 @@ impl UsmModel {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = self.clock.monotonic();
-        let engine = self.select_outbound_engine(pdu.kind, &mut state, now)?;
-        let flags = msg_flags(pdu.kind, self.user.auth_protocol, self.user.priv_protocol);
+        let engine = self.select_outbound_engine(pdu.kind(), &mut state, now)?;
+        let flags = msg_flags(
+            pdu.kind(),
+            self.user.auth_protocol(),
+            self.user.priv_protocol(),
+        );
         let msg_id = state.next_msg_id();
 
         let scoped = encode_scoped_pdu(&engine.engine_id, &self.context_name, pdu)?;
-        let (msg_data, priv_params) = if self.user.priv_protocol != PrivProtocol::None_ {
+        let (msg_data, priv_params) = if self.user.priv_protocol() != PrivProtocol::None {
             // Encrypt the ScopedPDU (RFC 3826 / draft-reeder; usm.py priv path).
             let key = self.priv_key(&engine.engine_id, &mut state)?;
-            let salt = if self.user.priv_protocol == PrivProtocol::Des3Ede {
+            let salt = if self.user.priv_protocol() == PrivProtocol::Des3Ede {
                 privacy::fresh_cbc_salt(&*self.rng, &mut state.last_cbc_salt_first_octet)
             } else {
                 privacy::fresh_aes_salt(&*self.rng)
@@ -363,15 +532,15 @@ impl UsmModel {
                 engine.engine_boots,
                 engine.engine_time,
                 &salt,
-                self.user.priv_protocol,
+                self.user.priv_protocol(),
             )?;
             // msgData is the OCTET STRING wrapping the ciphertext (RFC 3826 §3).
             (crate::codec::encode_tlv(0x04, &encrypted)?, salt.to_vec())
         } else {
             (scoped, Vec::new())
         };
-        let auth_params = if auth_enabled(self.user.auth_protocol) {
-            vec![0u8; auth_tag_length(self.user.auth_protocol)]
+        let auth_params = if auth_enabled(self.user.auth_protocol()) {
+            vec![0u8; auth_tag_length(self.user.auth_protocol())]
         } else {
             Vec::new()
         };
@@ -385,10 +554,10 @@ impl UsmModel {
         };
         let raw = encode_v3_message(i64::from(msg_id), MAX_MSG_SIZE, flags, &usm, &msg_data)?;
 
-        if auth_enabled(self.user.auth_protocol) {
+        if auth_enabled(self.user.auth_protocol()) {
             let key = self.auth_key(&engine.engine_id, &mut state)?;
             drop(state);
-            return auth::stamp_auth(&raw, &key, self.user.auth_protocol);
+            return auth::stamp_auth(&raw, &key, self.user.auth_protocol());
         }
         Ok(raw)
     }
@@ -411,8 +580,8 @@ impl UsmModel {
         }
         let actual_auth = (view.msg_flags & MSG_FLAG_AUTH) != 0;
         let actual_priv = (view.msg_flags & MSG_FLAG_PRIV) != 0;
-        let expected_auth = auth_enabled(self.user.auth_protocol);
-        let expected_priv = self.user.priv_protocol != PrivProtocol::None_;
+        let expected_auth = auth_enabled(self.user.auth_protocol());
+        let expected_priv = self.user.priv_protocol() != PrivProtocol::None;
         if actual_priv && !actual_auth {
             return UnwrapOutcome::NotForUs;
         }
@@ -446,7 +615,7 @@ impl UsmModel {
                 view.auth_params_offset,
                 &view.usm_params.auth_params,
                 &key,
-                self.user.auth_protocol,
+                self.user.auth_protocol(),
             )
             .is_err()
             {
@@ -480,7 +649,7 @@ impl UsmModel {
                 inbound_boots,
                 inbound_time,
                 &view.usm_params.priv_params,
-                self.user.priv_protocol,
+                self.user.priv_protocol(),
             ) {
                 Ok(plain) => plain,
                 Err(_) => return UnwrapOutcome::NotForUs,
@@ -497,16 +666,16 @@ impl UsmModel {
             Err(_) => return UnwrapOutcome::NotForUs,
         };
         if expected_priv && !actual_priv {
-            let is_not_in_time_windows = pdu.kind == PduKind::Report
+            let is_not_in_time_windows = pdu.kind() == PduKind::Report
                 && pdu
-                    .varbinds
+                    .varbinds()
                     .iter()
                     .any(|vb| vb.oid.arcs() == NOT_IN_TIME_WINDOWS_OID);
             if !(actual_auth && is_not_in_time_windows) {
                 return UnwrapOutcome::NotForUs;
             }
         }
-        if pdu.kind == PduKind::Report {
+        if pdu.kind() == PduKind::Report {
             let mut state = self
                 .state
                 .lock()
@@ -556,11 +725,7 @@ impl UsmModel {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let report = state.recovery_report.take();
-        if report.is_some() {
-            state.engine_recovery_needed = false;
-        }
-        report
+        state.recovery_report.take()
     }
 
     /// The SNMP version for this model.
@@ -575,7 +740,7 @@ impl UsmModel {
     /// (notify/v3.py:317–323 length check).
     #[must_use]
     pub fn auth_tag_len(&self) -> usize {
-        auth_tag_length(self.user.auth_protocol)
+        auth_tag_length(self.user.auth_protocol())
     }
 
     /// Verifies the HMAC over a received datagram using the configured user's
@@ -588,7 +753,7 @@ impl UsmModel {
         received_tag: &[u8],
         engine_id: &[u8],
     ) -> Result<(), Error> {
-        if !auth_enabled(self.user.auth_protocol) {
+        if !auth_enabled(self.user.auth_protocol()) {
             return Ok(());
         }
         let key = {
@@ -598,7 +763,7 @@ impl UsmModel {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.auth_key(engine_id, &mut state)?
         };
-        auth::verify_auth(data, offset, received_tag, &key, self.user.auth_protocol)
+        auth::verify_auth(data, offset, received_tag, &key, self.user.auth_protocol())
     }
 
     /// Decrypts an inbound encryptedPDU for the message's authoritative engine
@@ -635,7 +800,7 @@ impl UsmModel {
             boots,
             time,
             priv_params,
-            self.user.priv_protocol,
+            self.user.priv_protocol(),
         )
     }
 
@@ -654,7 +819,7 @@ impl UsmModel {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let key = self.priv_key(&engine.engine_id, &mut state)?;
-            let salt = if self.user.priv_protocol == PrivProtocol::Des3Ede {
+            let salt = if self.user.priv_protocol() == PrivProtocol::Des3Ede {
                 privacy::fresh_cbc_salt(&*self.rng, &mut state.last_cbc_salt_first_octet)
             } else {
                 privacy::fresh_aes_salt(&*self.rng)
@@ -667,7 +832,7 @@ impl UsmModel {
             engine.engine_boots,
             engine.engine_time,
             &salt,
-            self.user.priv_protocol,
+            self.user.priv_protocol(),
         )?;
         let msg_data = crate::codec::encode_tlv(0x04, &ciphertext)?;
         Ok((salt.to_vec(), msg_data))
@@ -684,7 +849,7 @@ impl UsmModel {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.auth_key(engine_id, &mut state)?
         };
-        auth::stamp_auth(raw, &key, self.user.auth_protocol)
+        auth::stamp_auth(raw, &key, self.user.auth_protocol())
     }
 
     /// Builds the RFC 3414 discovery probe this model would send
@@ -720,7 +885,7 @@ impl UsmModel {
     ///
     /// The probe is built under the lock, which is released before awaiting
     /// the dispatcher (module rule).
-    pub async fn prepare(&self, dispatcher: &RequestDispatcher) -> Result<(), Error> {
+    pub(crate) async fn prepare(&self, exchange: &dyn RawExchange) -> Result<(), Error> {
         let (msg_id, probe) = {
             let mut state = self
                 .state
@@ -729,7 +894,7 @@ impl UsmModel {
             let msg_id = state.next_msg_id();
             (msg_id, build_discovery_probe(msg_id)?)
         };
-        let response = dispatcher.send_raw_and_receive(&probe).await?;
+        let response = exchange.send_raw_and_receive(&probe).await?;
         self.parse_discovery_response(&response, msg_id)
     }
 
@@ -751,10 +916,10 @@ impl UsmModel {
                     "Engine discovery: cannot decode ScopedPDU: {error}"
                 )))
             })?;
-        if pdu.kind != PduKind::Report {
+        if pdu.kind() != PduKind::Report {
             return Err(Error::Protocol(ProtocolError::new(format!(
                 "Engine discovery: expected REPORT PDU (0xa8), found 0x{:02x}",
-                pdu.kind.to_raw_tag()
+                pdu.kind().to_raw_tag()
             ))));
         }
         let p = &view.usm_params;
@@ -819,7 +984,7 @@ impl UsmModel {
         state: &mut UsmEngineState,
     ) -> Result<bool, Error> {
         let is_time_window = pdu
-            .varbinds
+            .varbinds()
             .iter()
             .any(|varbind| varbind.oid.arcs() == NOT_IN_TIME_WINDOWS_OID);
         if !is_time_window {
@@ -844,7 +1009,6 @@ impl UsmModel {
             engine_time,
             self.clock.monotonic(),
         );
-        state.engine_recovery_needed = true;
         state.recovery_report = Some(EngineReport {
             raw: data.to_vec(),
             engine_id,
@@ -862,7 +1026,7 @@ impl UsmModel {
         engine_id: &[u8],
         state: &mut UsmEngineState,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let protocol = self.user.auth_protocol;
+        let protocol = self.user.auth_protocol();
         match &self.user.auth_key {
             AuthKey::Localized(key) => Ok(key.clone()),
             AuthKey::Passphrase(passphrase) => {
@@ -905,7 +1069,7 @@ impl UsmModel {
         engine_id: &[u8],
         state: &mut UsmEngineState,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        if !auth_enabled(self.user.auth_protocol) {
+        if !auth_enabled(self.user.auth_protocol()) {
             // RFC 3414 requires auth for priv; the reference raises at
             // derivation time (usm.py:874, 914, 939). This also guards the
             // Localized-key extension loop (review I1).
@@ -913,15 +1077,15 @@ impl UsmModel {
                 "Cannot derive priv key without an auth protocol",
             )));
         }
-        let protocol = self.user.priv_protocol;
-        if protocol == PrivProtocol::None_ {
+        let protocol = self.user.priv_protocol();
+        if protocol == PrivProtocol::None {
             return Err(Error::Protocol(ProtocolError::new(
                 "no privacy protocol configured",
             )));
         }
         match &self.user.priv_key {
             PrivKey::Localized(key) => {
-                privacy::adapt_localized_key(key, protocol, self.user.auth_protocol)
+                privacy::adapt_localized_key(key, protocol, self.user.auth_protocol())
             }
             PrivKey::Passphrase(passphrase) => {
                 if passphrase.is_empty() {
@@ -940,7 +1104,7 @@ impl UsmModel {
                 let key = privacy::localized_priv_key(
                     passphrase,
                     engine_id,
-                    self.user.auth_protocol,
+                    self.user.auth_protocol(),
                     protocol,
                 )?;
                 state.priv_key_cache.set(cache_key, key.clone());
@@ -959,7 +1123,7 @@ fn msg_flags(kind: PduKind, auth: AuthProtocol, priv_protocol: PrivProtocol) -> 
     if auth_enabled(auth) {
         flags |= MSG_FLAG_AUTH;
     }
-    if priv_protocol != PrivProtocol::None_ {
+    if priv_protocol != PrivProtocol::None {
         flags |= MSG_FLAG_PRIV;
     }
     flags
@@ -968,17 +1132,14 @@ fn msg_flags(kind: PduKind, auth: AuthProtocol, priv_protocol: PrivProtocol) -> 
 /// Builds the RFC 3414 discovery probe: a noAuthNoPriv GET of
 /// usmStatsUnknownUserNames.0 with empty engine parameters.
 fn build_discovery_probe(msg_id: u32) -> Result<Vec<u8>, Error> {
-    let pdu = Pdu {
-        kind: PduKind::GetRequest,
-        request_id: msg_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![VarBind::new(
+    let pdu = Pdu::standard(
+        StandardPduKind::GetRequest,
+        i32::try_from(msg_id).unwrap_or(1),
+        vec![VarBind::new(
             Oid::from_arcs(&UNKNOWN_ENGINE_IDS_OID).expect("fixed OID"),
             SnmpValue::Null,
         )],
-        v1_trap: None,
-    };
+    );
     let scoped = encode_scoped_pdu(b"", b"", &pdu)?;
     let usm = UsmSecurityParameters {
         engine_id: Vec::new(),
@@ -1026,9 +1187,9 @@ mod tests {
         UsmUser::new(
             username.to_string(),
             auth,
-            user(username, auth).auth_key,
+            user(username, auth).auth_key().clone(),
             priv_protocol,
-            PrivKey::Passphrase(priv_passphrase.to_vec()),
+            PrivKey::passphrase(priv_passphrase.to_vec()),
         )
         .unwrap()
     }
@@ -1050,8 +1211,8 @@ mod tests {
             username.to_string(),
             auth,
             auth_key,
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
+            PrivProtocol::None,
+            PrivKey::passphrase(Vec::new()),
         )
         .unwrap()
     }
@@ -1062,8 +1223,8 @@ mod tests {
             username.to_string(),
             auth,
             key,
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
+            PrivProtocol::None,
+            PrivKey::passphrase(Vec::new()),
         )
         .unwrap()
     }
@@ -1075,17 +1236,17 @@ mod tests {
     }
 
     fn get_pdu() -> Pdu {
-        Pdu {
-            kind: PduKind::GetRequest,
-            request_id: 7,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+        crate::codec::pdu::Pdu::from_kind(
+            PduKind::GetRequest,
+            7_i32,
+            0,
+            0,
+            vec![VarBind::new(
                 Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
                 SnmpValue::Null,
             )],
-            v1_trap: None,
-        }
+        )
+        .unwrap()
     }
 
     fn discovered() -> UsmModel {
@@ -1108,7 +1269,7 @@ mod tests {
         let raw = model.wrap_pdu(&get_pdu()).unwrap();
         let outcome = model.unwrap_message(&raw);
         match outcome {
-            UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id, 7),
+            UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id(), 7),
             other => panic!("expected Ok, got {other:?}"),
         }
     }
@@ -1185,10 +1346,10 @@ mod tests {
         let model = UsmModel::new(
             UsmUser::new(
                 "simulator".to_string(),
-                AuthProtocol::None_,
-                AuthKey::Passphrase(Vec::new()),
-                PrivProtocol::None_,
-                PrivKey::Passphrase(Vec::new()),
+                AuthProtocol::None,
+                AuthKey::passphrase(Vec::new()),
+                PrivProtocol::None,
+                PrivKey::passphrase(Vec::new()),
             )
             .unwrap(),
             Vec::new(),
@@ -1201,7 +1362,7 @@ mod tests {
         let view = decode_v3_message(&raw).unwrap();
         assert_eq!(view.msg_flags & MSG_FLAG_AUTH, 0);
         match model.unwrap_message(&raw) {
-            UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id, 7),
+            UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id(), 7),
             other => panic!("expected Ok, got {other:?}"),
         }
     }
@@ -1209,14 +1370,8 @@ mod tests {
     #[test]
     fn reportable_flag_cleared_for_response_and_set_for_get() {
         let model = discovered();
-        let response = Pdu {
-            kind: PduKind::Response,
-            request_id: 1,
-            error_status: 0,
-            error_index: 0,
-            varbinds: Vec::new(),
-            v1_trap: None,
-        };
+        let response =
+            crate::codec::pdu::Pdu::from_kind(PduKind::Response, 1_i32, 0, 0, Vec::new()).unwrap();
         let raw = model.wrap_pdu(&response).unwrap();
         let view = decode_v3_message(&raw).unwrap();
         assert_eq!(view.msg_flags & MSG_FLAG_REPORTABLE, 0);
@@ -1229,14 +1384,8 @@ mod tests {
     #[test]
     fn trap_wrap_requires_local_engine() {
         let model = discovered();
-        let trap = Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 0,
-            error_status: 0,
-            error_index: 0,
-            varbinds: Vec::new(),
-            v1_trap: None,
-        };
+        let trap = crate::codec::pdu::Pdu::from_kind(PduKind::SnmpV2Trap, 0_i32, 0, 0, Vec::new())
+            .unwrap();
         let err = model.wrap_pdu(&trap).unwrap_err();
         assert!(err.to_string().contains("local_engine"));
     }
@@ -1256,14 +1405,8 @@ mod tests {
             rng(),
         );
         model.adopt_engine_state(engine_id(), 2, 500);
-        let trap = Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 0,
-            error_status: 0,
-            error_index: 0,
-            varbinds: Vec::new(),
-            v1_trap: None,
-        };
+        let trap = crate::codec::pdu::Pdu::from_kind(PduKind::SnmpV2Trap, 0_i32, 0, 0, Vec::new())
+            .unwrap();
         let raw = model.wrap_pdu(&trap).unwrap();
         let view = decode_v3_message(&raw).unwrap();
         assert_eq!(view.usm_params.engine_id, vec![0xaa; 11]);
@@ -1281,9 +1424,9 @@ mod tests {
         let user = UsmUser::new(
             "listener".to_string(),
             AuthProtocol::Md5,
-            AuthKey::Passphrase(b"authpassword1".to_vec()),
+            AuthKey::passphrase(b"authpassword1".to_vec()),
             PrivProtocol::Aes128,
-            PrivKey::Passphrase(b"privpassword1".to_vec()),
+            PrivKey::passphrase(b"privpassword1".to_vec()),
         )
         .unwrap();
         let local = UsmLocalEngine {
@@ -1292,17 +1435,17 @@ mod tests {
             engine_time: 111,
         };
         let model = UsmModel::new(user, Vec::new(), Some(local), clock(), rng());
-        let trap = Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 1,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+        let trap = crate::codec::pdu::Pdu::from_kind(
+            PduKind::SnmpV2Trap,
+            1_i32,
+            0,
+            0,
+            vec![VarBind::new(
                 Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
                 SnmpValue::Null,
             )],
-            v1_trap: None,
-        };
+        )
+        .unwrap();
         for _ in 0..2 {
             model.wrap_pdu(&trap).unwrap();
         }
@@ -1319,9 +1462,9 @@ mod tests {
         let pw_user = UsmUser::new(
             "simulator".to_string(),
             auth,
-            AuthKey::Passphrase(b"maplesyrup".to_vec()),
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
+            AuthKey::passphrase(b"maplesyrup".to_vec()),
+            PrivProtocol::None,
+            PrivKey::passphrase(Vec::new()),
         )
         .unwrap();
         let model = UsmModel::new(pw_user, Vec::new(), None, clock(), rng());
@@ -1347,9 +1490,9 @@ mod tests {
         let err = UsmUser::new(
             "x".to_string(),
             AuthProtocol::Sha256,
-            AuthKey::Passphrase(Vec::new()),
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
+            AuthKey::passphrase(Vec::new()),
+            PrivProtocol::None,
+            PrivKey::passphrase(Vec::new()),
         )
         .unwrap_err();
         assert!(err.to_string().contains("empty/missing key"));
@@ -1358,8 +1501,8 @@ mod tests {
             "x".to_string(),
             AuthProtocol::Sha256,
             AuthKey::Localized(Zeroizing::new(vec![1, 2, 3])),
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
+            PrivProtocol::None,
+            PrivKey::passphrase(Vec::new()),
         )
         .unwrap_err();
         assert!(err.to_string().contains("localized key must be 32 octets"));
@@ -1410,7 +1553,7 @@ mod tests {
             user_with_key(
                 "simulator",
                 AuthProtocol::Sha256,
-                AuthKey::Passphrase(b"a-different-passphrase".to_vec()),
+                AuthKey::passphrase(b"a-different-passphrase".to_vec()),
             ),
             Vec::new(),
             None,
@@ -1424,17 +1567,17 @@ mod tests {
 
     /// Builds a noAuth REPORT datagram for discovery/recovery parsing.
     fn discovery_report(engine_id: &[u8], boots: i64, time: i64) -> Vec<u8> {
-        let report = crate::codec::pdu::Pdu {
-            kind: PduKind::Report,
-            request_id: 1,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+        let report = crate::codec::pdu::Pdu::from_kind(
+            PduKind::Report,
+            1_i32,
+            0,
+            0,
+            vec![VarBind::new(
                 crate::types::oid::Oid::from_arcs(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 4, 0]).unwrap(),
                 SnmpValue::Counter32(1),
             )],
-            v1_trap: None,
-        };
+        )
+        .unwrap();
         let scoped = encode_scoped_pdu(engine_id, b"", &report).unwrap();
         let usm = UsmSecurityParameters {
             engine_id: engine_id.to_vec(),
@@ -1449,7 +1592,7 @@ mod tests {
 
     #[test]
     fn parse_discovery_response_accepts_valid_report() {
-        let model = fresh_with(AuthProtocol::None_);
+        let model = fresh_with(AuthProtocol::None);
         let bytes = discovery_report(&[0x80, 0x00, 0x01, 0x02, 0x03], 7, 9876);
         model.parse_discovery_response(&bytes, 1).unwrap();
         assert_eq!(model.peer_engine_id(), vec![0x80, 0x00, 0x01, 0x02, 0x03]);
@@ -1458,16 +1601,10 @@ mod tests {
     #[test]
     fn parse_discovery_response_rejects_non_report_pdu() {
         // Port of test_v3_usm.py:295 — a non-REPORT reply is rejected.
-        let model = fresh_with(AuthProtocol::None_);
+        let model = fresh_with(AuthProtocol::None);
         let engine = vec![0x80, 0x00, 0x01, 0x02, 0x03];
-        let pdu = crate::codec::pdu::Pdu {
-            kind: PduKind::Response,
-            request_id: 1,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![],
-            v1_trap: None,
-        };
+        let pdu =
+            crate::codec::pdu::Pdu::from_kind(PduKind::Response, 1_i32, 0, 0, vec![]).unwrap();
         let scoped = encode_scoped_pdu(&engine, b"", &pdu).unwrap();
         let usm = UsmSecurityParameters {
             engine_id: engine.clone(),
@@ -1488,7 +1625,7 @@ mod tests {
     fn parse_discovery_response_rejects_empty_engine_id() {
         // Port of test_v3_usm.py:332 — a REPORT with an empty engineID is
         // rejected (no state adopted).
-        let model = fresh_with(AuthProtocol::None_);
+        let model = fresh_with(AuthProtocol::None);
         let bytes = discovery_report(&[], 1, 0);
         let err = model.parse_discovery_response(&bytes, 1).unwrap_err();
         assert!(err.to_string().contains("RFC 3411 bounds"), "{err}");
@@ -1499,21 +1636,14 @@ mod tests {
     fn parse_discovery_response_rejects_malformed_scoped_pdu() {
         // Port of test_v3_usm.py:368 (trailing bytes after the REPORT inside
         // the ScopedPDU) plus an invalid REPORT body.
-        let model = fresh_with(AuthProtocol::None_);
+        let model = fresh_with(AuthProtocol::None);
         let engine = vec![0x80, 0x00, 0x01, 0x02, 0x03];
         // Corrupt the scoped pdu by appending a trailing NULL inside the
         // outer SEQUENCE (the reference's exact injection).
         let clean = encode_scoped_pdu(
             &engine,
             b"",
-            &crate::codec::pdu::Pdu {
-                kind: PduKind::Report,
-                request_id: 1,
-                error_status: 0,
-                error_index: 0,
-                varbinds: vec![],
-                v1_trap: None,
-            },
+            &crate::codec::pdu::Pdu::from_kind(PduKind::Report, 1_i32, 0, 0, vec![]).unwrap(),
         )
         .unwrap();
         let (_, clean_content, _) = crate::codec::decode_tlv(&clean, 0).unwrap();
@@ -1551,7 +1681,7 @@ mod tests {
 
     #[test]
     fn parse_discovery_response_rejects_invalid_response_bytes() {
-        let model = fresh_with(AuthProtocol::None_);
+        let model = fresh_with(AuthProtocol::None);
         let err = model
             .parse_discovery_response(&[0x00, 0x01, 0x02], 1)
             .unwrap_err();
@@ -1571,7 +1701,7 @@ mod tests {
             let raw = model.wrap_pdu(&get_pdu()).unwrap();
             let outcome = model.unwrap_message(&raw);
             match outcome {
-                UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id, 7),
+                UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id(), 7),
                 other => panic!("{priv_protocol:?}: expected Ok, got {other:?}"),
             }
             let view = decode_v3_message(&raw).unwrap();
@@ -1663,7 +1793,7 @@ mod tests {
         let model = priv_discovered(AuthProtocol::Sha256, PrivProtocol::Des3Ede);
         let raw = model.wrap_pdu(&get_pdu()).unwrap();
         match model.unwrap_message(&raw) {
-            UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id, 7),
+            UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id(), 7),
             other => panic!("expected Ok, got {other:?}"),
         }
         let view = decode_v3_message(&raw).unwrap();
@@ -1801,10 +1931,10 @@ mod tests {
         ] {
             let err = UsmUser::new(
                 "simulator".to_string(),
-                AuthProtocol::None_,
-                AuthKey::Passphrase(Vec::new()),
+                AuthProtocol::None,
+                AuthKey::passphrase(Vec::new()),
                 protocol,
-                PrivKey::Passphrase(b"privpassword".to_vec()),
+                PrivKey::passphrase(b"privpassword".to_vec()),
             )
             .unwrap_err();
             assert!(
@@ -1814,8 +1944,8 @@ mod tests {
             // Same guard for a Localized priv key (no extension-loop risk).
             let err = UsmUser::new(
                 "simulator".to_string(),
-                AuthProtocol::None_,
-                AuthKey::Passphrase(Vec::new()),
+                AuthProtocol::None,
+                AuthKey::passphrase(Vec::new()),
                 protocol,
                 PrivKey::Localized(Zeroizing::new(vec![0x11; 32])),
             )
@@ -1859,17 +1989,17 @@ mod tests {
         };
 
         // Plaintext authenticated usmStatsNotInTimeWindows REPORT under Priv -> EngineRecoveryPending
-        let report_pdu = crate::codec::pdu::Pdu {
-            kind: PduKind::Report,
-            request_id: 42,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![crate::types::varbind::VarBind::new(
+        let report_pdu = crate::codec::pdu::Pdu::from_kind(
+            PduKind::Report,
+            42_i32,
+            0,
+            0,
+            vec![crate::types::varbind::VarBind::new(
                 crate::types::oid::Oid::parse("1.3.6.1.6.3.15.1.1.2.0").unwrap(),
                 crate::types::value::SnmpValue::Counter32(1),
             )],
-            v1_trap: None,
-        };
+        )
+        .unwrap();
         let scoped_report = encode_scoped_pdu(&engine_id(), b"", &report_pdu).unwrap();
         let raw_report = encode_v3_message(
             42,
@@ -1888,14 +2018,8 @@ mod tests {
         );
 
         // Plaintext authenticated Response PDU under Priv -> rejected (NotForUs)
-        let resp_pdu = crate::codec::pdu::Pdu {
-            kind: PduKind::Response,
-            request_id: 43,
-            error_status: 0,
-            error_index: 0,
-            varbinds: Vec::new(),
-            v1_trap: None,
-        };
+        let resp_pdu =
+            crate::codec::pdu::Pdu::from_kind(PduKind::Response, 43_i32, 0, 0, Vec::new()).unwrap();
         let scoped_resp = encode_scoped_pdu(&engine_id(), b"", &resp_pdu).unwrap();
         let raw_resp = encode_v3_message(
             43,
@@ -1913,7 +2037,7 @@ mod tests {
 
     #[test]
     fn parse_discovery_response_rejects_mismatched_msg_id_and_invalid_engine_len() {
-        let model = fresh_with(AuthProtocol::None_);
+        let model = fresh_with(AuthProtocol::None);
         let valid_eid = vec![0x80, 0x00, 0x01, 0x02, 0x03];
         let bytes = discovery_report(&valid_eid, 1, 0);
         // Expected msg_id = 99, wire has msg_id = 1
@@ -1936,7 +2060,7 @@ mod tests {
         let err = UsmUser::new(
             "simulator".to_string(),
             AuthProtocol::Sha256,
-            AuthKey::Passphrase(b"authpassword".to_vec()),
+            AuthKey::passphrase(b"authpassword".to_vec()),
             PrivProtocol::Aes128,
             PrivKey::Localized(Zeroizing::new(vec![0x11; 8])),
         )

@@ -29,9 +29,9 @@ fn user(username: &str, auth: AuthProtocol) -> UsmUser {
     UsmUser::new(
         username.to_string(),
         auth,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
-        PrivProtocol::None_,
-        PrivKey::Passphrase(Vec::new()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
+        PrivProtocol::None,
+        PrivKey::passphrase(Vec::new()),
     )
     .unwrap()
 }
@@ -43,7 +43,6 @@ fn v3_config(port: u16, user: UsmUser) -> V3Config {
         user,
         context_name: Vec::new(),
         local_engine: None,
-        bundle: None,
         timeout: Duration::from_millis(300),
         retries: 0,
         clock: Arc::new(trishul_snmp::time::SystemClock),
@@ -98,7 +97,7 @@ async fn v3_manager_connects_and_gets() {
     );
     assert_ne!(response.request_id, 0);
     // The manager discovered the agent's engine.
-    let model = match &*manager.session.security {
+    let model = match &**manager.session().security() {
         trishul_snmp::security::SecurityModel::Usm(model) => model,
         _ => unreachable!(),
     };
@@ -244,7 +243,13 @@ async fn v3_notifier_send_inform_after_connect_discovery() {
         .await
         .unwrap();
     assert_eq!(response.error_status, ErrorStatus::NoError);
-    assert!(notifier.session.dispatcher.issued_request_ids().is_empty());
+    assert!(
+        notifier
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty()
+    );
     agent.stop();
 }
 

@@ -285,6 +285,7 @@ async fn conformance_v1_v2c_get_getnext_getbulk_walk() {
             WalkOptions {
                 bulk: true,
                 max_repetitions: 10,
+                ..Default::default()
             },
         )
         .await
@@ -305,6 +306,7 @@ async fn conformance_v1_v2c_get_getnext_getbulk_walk() {
             WalkOptions {
                 bulk: false,
                 max_repetitions: 10,
+                ..Default::default()
             },
         )
         .await
@@ -570,29 +572,29 @@ fn responder_objects() -> Vec<(
     use trishul_snmp::target::Target;
     vec![
         (
-            Target::from("1.3.6.1.2.1.1.1.0"),
+            "1.3.6.1.2.1.1.1.0".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::OctetString(
                 b"trishul-responder integration agent".to_vec(),
             )),
         ),
         (
-            Target::from("1.3.6.1.2.1.1.3.0"),
+            "1.3.6.1.2.1.1.3.0".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::TimeTicks(123456)),
         ),
         (
-            Target::from("1.3.6.1.2.1.2.2.1.1.1"),
+            "1.3.6.1.2.1.2.2.1.1.1".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::Integer(1)),
         ),
         (
-            Target::from("1.3.6.1.2.1.2.2.1.1.2"),
+            "1.3.6.1.2.1.2.2.1.1.2".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::Integer(2)),
         ),
         (
-            Target::from("1.3.6.1.2.1.2.2.1.2.1"),
+            "1.3.6.1.2.1.2.2.1.2.1".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::OctetString(b"eth0".to_vec())),
         ),
         (
-            Target::from("1.3.6.1.2.1.2.2.1.2.2"),
+            "1.3.6.1.2.1.2.2.1.2.2".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::OctetString(b"eth1".to_vec())),
         ),
     ]
@@ -647,7 +649,7 @@ async fn spawn_responder_agent() -> (
             host: "127.0.0.1".to_string(),
             port: 0,
             communities: Some(vec![b"public".to_vec()]),
-            objects: responder_objects(),
+            backend: trishul_snmp::responder::ResponderBackend::InMemory(responder_objects()),
             ..Default::default()
         })
         .await
@@ -821,12 +823,8 @@ async fn conformance_snmpd_coldstart_notifications() {
         return;
     }
     let listener = trishul_snmp::notify::listener::NotificationListener::bind(
-        trishul_snmp::notify::listener::ListenerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            communities: Some(vec![b"public".to_vec()]),
-            ..Default::default()
-        },
+        trishul_snmp::notify::listener::ListenerConfig::v2c("127.0.0.1", 0)
+            .with_communities(vec![b"public".to_vec()]),
     )
     .await
     .expect("bind the notification listener");
@@ -871,10 +869,8 @@ async fn conformance_snmpd_coldstart_notifications() {
     let v1 = &events["trap"];
     assert_eq!(v1.community.as_deref(), Some(b"public".as_slice()));
     assert_eq!(v1.source_host().as_deref(), Some("127.0.0.1"));
-    assert_eq!(v1.generic_trap, Some(0)); // coldStart
-    assert!(v1.enterprise.is_some(), "v1 enterprise present");
-    assert!(v1.agent_addr.is_some(), "v1 agent_addr present");
-    assert!(v1.timestamp.is_some(), "v1 Trap-PDU sysUpTime present");
+    let v1_meta = v1.v1.as_ref().expect("v1 trap metadata");
+    assert_eq!(v1_meta.generic_trap, 0); // coldStart
 
     // v2c trap (test_snmpd_integration.py:437–445).
     let v2c = &events["snmpv2-trap"];
@@ -905,7 +901,7 @@ async fn conformance_snmpd_coldstart_notifications() {
 // ── v3 conformance helpers ──────────────────────────────────────────────────
 
 fn v3_user(username: &str, auth: AuthProtocol) -> UsmUser {
-    v3_authpriv_user(username, auth, PrivProtocol::None_)
+    v3_authpriv_user(username, auth, PrivProtocol::None)
 }
 
 /// An authPriv user matching the fixture's createUser rows
@@ -914,9 +910,9 @@ fn v3_authpriv_user(username: &str, auth: AuthProtocol, priv_protocol: PrivProto
     UsmUser::new(
         username.to_string(),
         auth,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
         priv_protocol,
-        PrivKey::Passphrase(b"privpassword12345".to_vec()),
+        PrivKey::passphrase(b"privpassword12345".to_vec()),
     )
     .unwrap()
 }
@@ -928,7 +924,6 @@ fn v3_config(port: u16, user: UsmUser) -> V3Config {
         user,
         context_name: Vec::new(),
         local_engine: None,
-        bundle: None,
         timeout: Duration::from_secs(1),
         retries: 1,
         clock: Arc::new(trishul_snmp::time::SystemClock),

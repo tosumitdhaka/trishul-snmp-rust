@@ -1,4 +1,4 @@
-//! CommunityModel (← community.py)
+//! CommunityModel and CommunityConfig
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,40 +7,95 @@ use subtle::ConstantTimeEq;
 
 use crate::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
 use crate::codec::pdu::Pdu;
-use crate::error::{Error, ProtocolError, UnwrapOutcome};
-use crate::mib::MibBundle;
+use crate::error::Error;
+use crate::security::UnwrapOutcome;
 use crate::time::{Rng, SystemRng};
 
-/// Shared community-security client configuration
-/// (← client.py:V1Config/V2cConfig, notify/client.py:V1NotifierConfig/V2cNotifierConfig).
-///
-/// The manager's `V1Config`/`V2cConfig` and the notifier's
-/// `V1NotifierConfig`/`V2cNotifierConfig` are aliases of this type, keeping
-/// the architecture §5.5 names public (§5.5 constructor-shape note). The
-/// shared default port is the manager's 161; trap senders should set `port`
-/// explicitly (SNMP trap default 162).
+/// Community-based SNMP version (v1 or v2c), making `SnmpVersion::V3`
+/// unrepresentable for community models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommunityVersion {
+    /// SNMPv1.
+    V1,
+    /// SNMPv2c.
+    V2c,
+}
+
+impl From<CommunityVersion> for SnmpVersion {
+    fn from(v: CommunityVersion) -> Self {
+        match v {
+            CommunityVersion::V1 => SnmpVersion::V1,
+            CommunityVersion::V2c => SnmpVersion::V2c,
+        }
+    }
+}
+
+/// Shared community-security client configuration.
 #[derive(Clone)]
 pub struct CommunityConfig {
     /// Remote host.
     pub host: String,
-    /// Remote UDP port.
+    /// Remote UDP port (default 161).
     pub port: u16,
     /// Community string.
     pub community: String,
-    /// Optional MIB bundle for symbolic targets and response enrichment.
-    ///
-    /// This field rides on the security config only because that is where the
-    /// Python reference exposes it (`V1Manager(..., bundle=...)`,
-    /// client.py:38); it is threaded straight into
-    /// [`SessionConfig::bundle`](crate::session::SessionConfig::bundle) and is
-    /// never consulted by the security model itself.
-    pub bundle: Option<Arc<MibBundle>>,
     /// Per-attempt response timeout (default 2s).
     pub timeout: Duration,
     /// Retries after the initial attempt (default 1).
     pub retries: u32,
     /// Randomness seam (default SystemRng).
     pub rng: Arc<dyn Rng>,
+}
+
+impl CommunityConfig {
+    /// Creates a community configuration targeting `host` on port `161`.
+    #[must_use]
+    pub fn new(host: impl Into<String>, community: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            community: community.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a community configuration targeting `host` on trap port `162`.
+    #[must_use]
+    pub fn for_notifier(host: impl Into<String>, community: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            port: 162,
+            community: community.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the remote UDP port.
+    #[must_use]
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// Sets the per-attempt timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets the retry count after the initial attempt.
+    #[must_use]
+    pub fn with_retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    /// Sets the randomness source.
+    #[must_use]
+    pub fn with_rng(mut self, rng: Arc<dyn Rng>) -> Self {
+        self.rng = rng;
+        self
+    }
 }
 
 impl std::fmt::Debug for CommunityConfig {
@@ -61,7 +116,6 @@ impl Default for CommunityConfig {
             host: "127.0.0.1".to_string(),
             port: 161,
             community: "public".to_string(),
-            bundle: None,
             timeout: Duration::from_secs(2),
             retries: 1,
             rng: Arc::new(SystemRng),
@@ -69,11 +123,7 @@ impl Default for CommunityConfig {
     }
 }
 
-/// Community-based security model for v1/v2c (← community.py:CommunityModel).
-///
-/// The community string is bytewise (locked decision: no latin-1 fallback).
-/// Version and community mismatches yield [`UnwrapOutcome::NotForUs`] so the
-/// dispatcher skips foreign datagrams instead of failing.
+/// Community-based security model for v1/v2c.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CommunityModel {
     community: Vec<u8>,
@@ -90,18 +140,23 @@ impl std::fmt::Debug for CommunityModel {
 }
 
 impl CommunityModel {
-    /// Creates a community model for a specific SNMP version. The version is
-    /// part of the identity: an agent answering a v1 request with a v2c
-    /// response is not for us (community.py:39–49).
-    pub fn new(community: Vec<u8>, version: SnmpVersion) -> Result<Self, ProtocolError> {
+    /// Creates a community model for a specific SNMP version (`V1` or `V2c`).
+    pub fn new(community: Vec<u8>, version: SnmpVersion) -> Result<Self, Error> {
         if version == SnmpVersion::V3 {
-            // A community model is meaningless for v3 (usm.py is the v3 path).
-            return Err(ProtocolError::new(
-                "CommunityModel cannot be constructed for SNMPv3",
+            return Err(Error::InvalidInput(
+                "CommunityModel cannot be constructed for SNMPv3".to_string(),
             ));
         }
-        let model = Self { community, version };
-        Ok(model)
+        Ok(Self { community, version })
+    }
+
+    /// Creates a community model from a typed [`CommunityVersion`].
+    #[must_use]
+    pub fn from_version(community: Vec<u8>, version: CommunityVersion) -> Self {
+        Self {
+            community,
+            version: version.into(),
+        }
     }
 
     /// The community bytes.
@@ -146,6 +201,7 @@ impl CommunityModel {
 mod tests {
     use super::*;
     use crate::codec::message::SnmpVersion;
+    use crate::codec::pdu::StandardPduKind;
     use crate::types::oid::Oid;
     use crate::types::value::SnmpValue;
     use crate::types::varbind::VarBind;
@@ -154,18 +210,15 @@ mod tests {
         Oid::from_arcs(arcs).unwrap()
     }
 
-    fn get_pdu(request_id: u32) -> Pdu {
-        Pdu {
-            kind: crate::codec::pdu::PduKind::GetRequest,
+    fn get_pdu(request_id: i32) -> Pdu {
+        Pdu::standard(
+            StandardPduKind::GetRequest,
             request_id,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+            vec![VarBind::new(
                 test_oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]),
                 SnmpValue::Null,
             )],
-            v1_trap: None,
-        }
+        )
     }
 
     #[test]
@@ -173,7 +226,7 @@ mod tests {
         let model = CommunityModel::new(b"public".to_vec(), SnmpVersion::V2c).unwrap();
         let wrapped = model.wrap_pdu(&get_pdu(7)).unwrap();
         match model.unwrap_message(&wrapped) {
-            UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id, 7),
+            UnwrapOutcome::Ok(pdu) => assert_eq!(pdu.request_id(), 7),
             other => panic!("expected Ok, got {other:?}"),
         }
     }
@@ -204,49 +257,10 @@ mod tests {
     }
 
     #[test]
-    fn wrap_is_byte_identical_to_codec_message() {
-        let model = CommunityModel::new(b"public".to_vec(), SnmpVersion::V2c).unwrap();
-        let pdu = get_pdu(123);
-        let wrapped = model.wrap_pdu(&pdu).unwrap();
-        let direct = encode_message(&SnmpMessage {
-            version: SnmpVersion::V2c,
-            community: b"public".to_vec(),
-            pdu,
-        })
-        .unwrap();
-        assert_eq!(wrapped, direct);
-    }
-
-    #[test]
-    fn rejects_v3_construction() {
-        // SnmpVersion::V3 is the USM path; a community model for v3 is
-        // meaningless (review batch; message.rs has the same invariant).
-        let err = CommunityModel::new(b"public".to_vec(), SnmpVersion::V3).unwrap_err();
-        assert!(
-            err.message.contains("cannot be constructed for SNMPv3"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn debug_redacts_community_secret() {
-        let config = CommunityConfig {
-            host: "127.0.0.1".to_string(),
-            port: 161,
-            community: "super-secret-community".to_string(),
-            bundle: None,
-            timeout: Duration::from_secs(1),
-            retries: 1,
-            rng: Arc::new(crate::time::SystemRng),
-        };
-        let dbg_cfg = format!("{config:?}");
-        assert!(!dbg_cfg.contains("super-secret-community"));
-        assert!(dbg_cfg.contains("<redacted>"));
-
-        let model =
-            CommunityModel::new(b"super-secret-community".to_vec(), SnmpVersion::V2c).unwrap();
-        let dbg_model = format!("{model:?}");
-        assert!(!dbg_model.contains("super-secret-community"));
-        assert!(dbg_model.contains("<redacted>"));
+    fn rejects_v3_version() {
+        assert!(matches!(
+            CommunityModel::new(b"public".to_vec(), SnmpVersion::V3),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }

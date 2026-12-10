@@ -1,25 +1,25 @@
-//! RequestDispatcher, request-id pool, dual-key leader-follower demux (← dispatcher.py)
+//! RequestDispatcher, request-id pool, dual-key leader-follower demux
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
 use crate::codec::pdu::{Pdu, PduKind};
-use crate::error::{Error, ProtocolError, TransportError, UnwrapOutcome};
-use crate::security::SecurityModel;
+use crate::error::{Error, ProtocolError, TransportError};
+use crate::security::{RawExchange, SecurityModel, UnwrapOutcome};
 use crate::time::Rng;
 use crate::transport::udp::UdpTransport;
 
-/// A prepared (wrapped) request datagram with a reserved request id
-/// (← dispatcher.py:PreparedRequest).
+/// A prepared (wrapped) request datagram with a reserved request id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedRequest {
-    /// The reserved, encoded request id (or the v1 trap timestamp).
-    pub request_id: u32,
+    /// The reserved, encoded request id (or `0` for v1 trap).
+    pub request_id: i32,
     /// The wrapped, ready-to-send datagram.
     pub encoded_message: Vec<u8>,
     /// Optional SNMPv3 `msgId` for dual-key demultiplexing.
@@ -30,15 +30,14 @@ pub struct PreparedRequest {
 }
 
 /// RAII guard releasing a reserved request id on drop — including when the
-/// enclosing future is cancelled at an await point. Without it a dropped
-/// request would leak its id for the dispatcher's lifetime.
+/// enclosing future is cancelled at an await point.
 pub(crate) struct IdGuard<'a> {
     dispatcher: &'a RequestDispatcher,
-    request_id: u32,
+    request_id: i32,
 }
 
 impl<'a> IdGuard<'a> {
-    pub(crate) fn new(dispatcher: &'a RequestDispatcher, request_id: u32) -> Self {
+    pub(crate) fn new(dispatcher: &'a RequestDispatcher, request_id: i32) -> Self {
         Self {
             dispatcher,
             request_id,
@@ -63,7 +62,7 @@ type RawSlot = Arc<Mutex<Option<oneshot::Sender<Result<Vec<u8>, Error>>>>>;
 
 #[derive(Default)]
 struct DemuxState {
-    request_waiters: HashMap<u32, WaiterSlot>,
+    request_waiters: HashMap<i32, WaiterSlot>,
     msg_id_waiters: HashMap<u32, WaiterSlot>,
     raw_waiters: HashMap<u32, RawSlot>,
     has_leader: bool,
@@ -89,7 +88,7 @@ impl Drop for LeaderGuard<'_> {
 
 struct WaiterGuard<'a> {
     dispatcher: &'a RequestDispatcher,
-    request_id: u32,
+    request_id: i32,
     msg_id: Option<u32>,
 }
 
@@ -123,10 +122,28 @@ impl Drop for RawWaiterGuard<'_> {
     }
 }
 
+#[cfg(feature = "v3")]
 fn extract_v3_msg_id(data: &[u8]) -> Option<u32> {
     crate::codec::v3::decode_v3_message(data)
         .ok()
         .and_then(|view| u32::try_from(view.msg_id).ok())
+}
+
+#[cfg(not(feature = "v3"))]
+fn extract_v3_msg_id(_data: &[u8]) -> Option<u32> {
+    None
+}
+
+fn is_v3_security(security: &SecurityModel) -> bool {
+    #[cfg(feature = "v3")]
+    {
+        matches!(security, SecurityModel::Usm(_))
+    }
+    #[cfg(not(feature = "v3"))]
+    {
+        let _ = security;
+        false
+    }
 }
 
 fn deliver_waiter(slot: &WaiterSlot, result: WaiterResult) {
@@ -151,10 +168,10 @@ fn deliver_raw(slot: &RawSlot, result: Result<Vec<u8>, Error>) {
 
 fn check_response_pdu(result: WaiterResult) -> Result<Pdu, Error> {
     let pdu = result?;
-    if pdu.kind != PduKind::Response {
+    let kind = pdu.kind();
+    if kind != PduKind::Response {
         return Err(Error::Protocol(ProtocolError::new(format!(
-            "Expected RESPONSE PDU, received {:?}",
-            pdu.kind
+            "Expected RESPONSE PDU, received {kind:?}"
         ))));
     }
     Ok(pdu)
@@ -162,19 +179,25 @@ fn check_response_pdu(result: WaiterResult) -> Result<Pdu, Error> {
 
 /// Dispatches request/response flows over a `UdpTransport`, owning the
 /// request-id pool, dual-key (`request_id` + `msg_id`) leader-follower
-/// demultiplexing, and the retry/timeout loop (tokio::time, §7).
-///
-/// Holds the `Arc<SecurityModel>` so `unwrap_message` runs here (the
-/// dispatcher is the only owner of the receive loop; §5.4).
+/// demultiplexing, and the retry/timeout loop.
 pub struct RequestDispatcher {
     client: Arc<dyn UdpTransport>,
     security: Arc<SecurityModel>,
     timeout: Duration,
     retries: u32,
-    issued: Mutex<HashSet<u32>>,
+    issued: Mutex<HashSet<i32>>,
     demux: Mutex<DemuxState>,
     leader_notify: Notify,
     rng: Arc<dyn Rng>,
+}
+
+impl RawExchange for RequestDispatcher {
+    fn send_raw_and_receive<'a>(
+        &'a self,
+        datagram: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send + 'a>> {
+        Box::pin(self.send_raw_and_receive(datagram))
+    }
 }
 
 impl RequestDispatcher {
@@ -205,8 +228,8 @@ impl RequestDispatcher {
 
     /// Currently reserved request ids (test/diagnostic surface).
     #[must_use]
-    pub fn issued_request_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = self
+    pub fn issued_request_ids(&self) -> Vec<i32> {
+        let mut ids: Vec<i32> = self
             .issued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -217,9 +240,9 @@ impl RequestDispatcher {
         ids
     }
 
-    /// Generates a fresh request id: 31-bit (never zero), Rng-backed, and
-    /// collision-checked against the reserved set (bounded to 1024 attempts).
-    fn new_request_id(&self) -> Result<u32, Error> {
+    /// Generates a fresh request id: 31-bit positive `i32` (never zero),
+    /// Rng-backed, and collision-checked against the reserved set.
+    fn new_request_id(&self) -> Result<i32, Error> {
         let mut issued = self
             .issued
             .lock()
@@ -227,27 +250,27 @@ impl RequestDispatcher {
         for _ in 0..MAX_REQUEST_ID_ATTEMPTS {
             let mut buf = [0u8; 4];
             self.rng.fill_bytes(&mut buf);
-            let id = u32::from_be_bytes(buf) & REQUEST_ID_MASK;
-            if id != 0 && !issued.contains(&id) {
+            let id = (u32::from_be_bytes(buf) & REQUEST_ID_MASK) as i32;
+            if id > 0 && !issued.contains(&id) {
                 issued.insert(id);
                 return Ok(id);
             }
         }
-        Err(Error::Transport(TransportError::Io(
-            "Unable to allocate unique SNMP request_id after 1024 attempts".to_string(),
-        )))
+        Err(Error::Transport(TransportError::io(std::io::Error::other(
+            "Unable to allocate unique SNMP request_id after 1024 attempts",
+        ))))
     }
 
     /// Releases a request id back to the pool (idempotent).
-    pub fn release_request(&self, request_id: u32) {
+    pub fn release_request(&self, request_id: i32) {
         self.issued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&request_id);
     }
 
-    /// Reserves an id, builds the PDU, and wraps it through the security model
-    /// (dispatcher.py:prepare_request). The id is released if wrapping fails.
+    /// Reserves an id, builds the PDU, and wraps it through the security model.
+    /// The id is released if wrapping fails.
     pub fn prepare_request(
         &self,
         kind: PduKind,
@@ -256,17 +279,16 @@ impl RequestDispatcher {
         error_index: i32,
     ) -> Result<PreparedRequest, Error> {
         let request_id = self.new_request_id()?;
-        let pdu = Pdu {
-            kind,
-            request_id,
-            error_status,
-            error_index,
-            varbinds,
-            v1_trap: None,
+        let pdu = match Pdu::from_kind(kind, request_id, error_status, error_index, varbinds) {
+            Ok(pdu) => pdu,
+            Err(error) => {
+                self.release_request(request_id);
+                return Err(Error::Protocol(error));
+            }
         };
         match self.security.wrap_pdu(&pdu) {
             Ok(encoded_message) => {
-                let msg_id = if matches!(&*self.security, SecurityModel::Usm(_)) {
+                let msg_id = if is_v3_security(&self.security) {
                     extract_v3_msg_id(&encoded_message)
                 } else {
                     None
@@ -285,7 +307,7 @@ impl RequestDispatcher {
         }
     }
 
-    /// Sends a prepared request datagram without waiting (dispatcher.py:send_only).
+    /// Sends a prepared request datagram without waiting.
     pub async fn send_only(&self, request: &PreparedRequest) -> Result<(), Error> {
         self.client
             .send(&request.encoded_message)
@@ -294,9 +316,7 @@ impl RequestDispatcher {
     }
 
     /// Sends a prepared request and waits for its matching response, retrying
-    /// up to `retries + 1` times. The request id is released on every exit
-    /// path — including caller cancellation, via the `IdGuard` held across
-    /// the whole exchange.
+    /// up to `retries + 1` times.
     pub async fn send_prepared_request(&self, request: PreparedRequest) -> Result<Pdu, Error> {
         let _guard = IdGuard::new(self, request.request_id);
         self.send_prepared_request_inner(&request).await
@@ -304,10 +324,9 @@ impl RequestDispatcher {
 
     async fn send_prepared_request_inner(&self, request: &PreparedRequest) -> Result<Pdu, Error> {
         let attempts = self.retries.saturating_add(1);
-        let mut saw_timeout = false;
         for attempt in 0..attempts {
             let (encoded_owned, msg_id) = if attempt > 0
-                && matches!(&*self.security, SecurityModel::Usm(_))
+                && is_v3_security(&self.security)
                 && let Some(pdu) = &request.pdu
             {
                 let rewrapped = self.security.wrap_pdu(pdu)?;
@@ -320,24 +339,20 @@ impl RequestDispatcher {
             self.client.send(payload).await.map_err(Error::Transport)?;
             match self.wait_for_response(request.request_id, msg_id).await {
                 Ok(pdu) => return Ok(pdu),
-                Err(Error::Timeout { .. }) => saw_timeout = true,
+                Err(Error::Timeout { .. }) => {}
                 Err(error) => return Err(error),
             }
         }
-        debug_assert!(saw_timeout || attempts == 0);
-        Err(Error::Timeout {
-            attempts: u8::try_from(attempts).unwrap_or(u8::MAX),
-        })
+        Err(Error::Timeout { attempts })
     }
 
-    /// Waits for a response matching `request_id`, releasing the id on exit
-    /// (including cancellation, via the `IdGuard`).
-    pub async fn receive_response(&self, request_id: u32) -> Result<Pdu, Error> {
+    /// Waits for a response matching `request_id`, releasing the id on exit.
+    pub async fn receive_response(&self, request_id: i32) -> Result<Pdu, Error> {
         let _guard = IdGuard::new(self, request_id);
         self.wait_for_response(request_id, None).await
     }
 
-    async fn wait_for_response(&self, request_id: u32, msg_id: Option<u32>) -> Result<Pdu, Error> {
+    async fn wait_for_response(&self, request_id: i32, msg_id: Option<u32>) -> Result<Pdu, Error> {
         let (tx, mut rx) = oneshot::channel();
         let slot: WaiterSlot = Arc::new(Mutex::new(Some(tx)));
         {
@@ -404,8 +419,6 @@ impl RequestDispatcher {
                 let notified = self.leader_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                // Re-check after enabling notification so a leader drop in the
-                // window cannot strand this follower.
                 let leader_active = self
                     .demux
                     .lock()
@@ -421,9 +434,7 @@ impl RequestDispatcher {
                             Err(_) => Err(Error::Timeout { attempts: 1 }),
                         };
                     }
-                    _ = &mut notified => {
-                        // Leader exited or handed off; loop to check rx or claim leadership.
-                    }
+                    _ = &mut notified => {}
                     _ = tokio::time::sleep_until(deadline) => {
                         return Err(Error::Timeout { attempts: 1 });
                     }
@@ -450,12 +461,13 @@ impl RequestDispatcher {
 
         match self.security.unwrap_message(data) {
             UnwrapOutcome::Ok(pdu) => {
+                let request_id = pdu.request_id();
                 let slot = {
                     let mut demux = self
                         .demux
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    demux.request_waiters.remove(&pdu.request_id)
+                    demux.request_waiters.remove(&request_id)
                 };
                 if let Some(slot) = slot {
                     deliver_waiter(&slot, Ok(pdu));
@@ -487,8 +499,7 @@ impl RequestDispatcher {
     }
 
     /// Sends a raw datagram and returns the first decoded response (or the
-    /// raw bytes for USM discovery), retrying on timeout
-    /// (dispatcher.py:send_raw_and_receive).
+    /// raw bytes for USM discovery), retrying on timeout.
     pub async fn send_raw_and_receive(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
         let mid = extract_v3_msg_id(data).ok_or_else(|| {
             Error::Protocol(ProtocolError::new(
@@ -503,9 +514,7 @@ impl RequestDispatcher {
                 other => return other,
             }
         }
-        Err(Error::Timeout {
-            attempts: u8::try_from(attempts).unwrap_or(u8::MAX),
-        })
+        Err(Error::Timeout { attempts })
     }
 
     async fn wait_for_raw(&self, mid: u32) -> Result<Vec<u8>, Error> {
@@ -598,8 +607,7 @@ impl RequestDispatcher {
         }
     }
 
-    /// Full request/response cycle for a manager-style PDU
-    /// (dispatcher.py:send_pdu).
+    /// Full request/response cycle for a manager-style PDU.
     pub async fn send_pdu(
         &self,
         kind: PduKind,
@@ -615,7 +623,7 @@ impl RequestDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::community::CommunityModel;
+    use crate::security::community::{CommunityModel, CommunityVersion};
     use crate::types::oid::Oid;
     use crate::types::value::SnmpValue;
     use crate::types::varbind::VarBind;
@@ -654,8 +662,7 @@ mod tests {
 
     fn test_security() -> Arc<SecurityModel> {
         Arc::new(SecurityModel::Community(
-            CommunityModel::new(b"public".to_vec(), crate::codec::message::SnmpVersion::V2c)
-                .unwrap(),
+            CommunityModel::new(b"public".to_vec(), CommunityVersion::V2c.into()).unwrap(),
         ))
     }
 
@@ -679,8 +686,8 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, 0);
         assert_ne!(b, 0);
-        assert!(a & REQUEST_ID_MASK == a);
-        assert!(b & REQUEST_ID_MASK == b);
+        assert!((a as u32) & REQUEST_ID_MASK == a as u32);
+        assert!((b as u32) & REQUEST_ID_MASK == b as u32);
     }
 
     #[test]

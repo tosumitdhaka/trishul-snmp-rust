@@ -61,12 +61,12 @@ use common::oid;
 use common::responder::{local_engine, v3_auth_user};
 
 use trishul_snmp::codec::message::{SnmpMessage, SnmpVersion, encode_message};
-use trishul_snmp::codec::pdu::{Pdu, PduKind, V1TrapFields};
-use trishul_snmp::notify::listener::{
-    ListenerConfig, NotificationListener, V3NotificationListener,
-};
+use trishul_snmp::codec::pdu::{Pdu, V1TrapFields};
+use trishul_snmp::notify::listener::{ListenerConfig, NotificationListener};
 use trishul_snmp::responder::sources::ObjectValue;
-use trishul_snmp::responder::{ResponderConfig, SnmpResponder};
+use trishul_snmp::responder::{
+    ResponderBackend, ResponderConfig, SnmpResponder, V3ResponderCredentials,
+};
 use trishul_snmp::security::usm::kdf::{AuthProtocol, PrivProtocol};
 use trishul_snmp::security::usm::{AuthKey, PrivKey, UsmLocalEngine, UsmModel, UsmUser};
 use trishul_snmp::target::Target;
@@ -179,7 +179,7 @@ async fn spawn_responder(
             port: 0,
             communities: communities
                 .map(|list| list.iter().map(|s| s.as_bytes().to_vec()).collect()),
-            objects: object_inputs(objects),
+            backend: ResponderBackend::InMemory(object_inputs(objects)),
             ..Default::default()
         })
         .await
@@ -241,7 +241,7 @@ fn v2c_trap(community: &str, request_id: u32, extra: Option<(Oid, SnmpValue)>) -
         VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]), SnmpValue::TimeTicks(55)),
         VarBind::new(
             oid(&[1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0]),
-            SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3])),
+            SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3]))),
         ),
     ];
     if let Some((oid, value)) = extra {
@@ -250,14 +250,11 @@ fn v2c_trap(community: &str, request_id: u32, extra: Option<(Oid, SnmpValue)>) -
     encode_message(&SnmpMessage {
         version: SnmpVersion::V2c,
         community: community.as_bytes().to_vec(),
-        pdu: Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id,
-            error_status: 0,
-            error_index: 0,
+        pdu: Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap,
+            request_id as i32,
             varbinds,
-            v1_trap: None,
-        },
+        ),
     })
     .expect("trap encodes")
 }
@@ -267,23 +264,19 @@ fn v1_trap(community: &str) -> Vec<u8> {
     encode_message(&SnmpMessage {
         version: SnmpVersion::V1,
         community: community.as_bytes().to_vec(),
-        pdu: Pdu {
-            kind: PduKind::Trap,
-            request_id: 0,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
-                oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]),
-                SnmpValue::TimeTicks(654321),
-            )],
-            v1_trap: Some(V1TrapFields {
+        pdu: Pdu::v1_trap(
+            V1TrapFields {
                 enterprise: oid(&[1, 3, 6, 1, 4, 1, 999]),
                 agent_addr: Ipv4Addr::new(192, 0, 2, 10),
                 generic_trap: 6,
                 specific_trap: 0,
                 timestamp: 654321,
-            }),
-        },
+            },
+            vec![VarBind::new(
+                oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]),
+                SnmpValue::TimeTicks(654321),
+            )],
+        ),
     })
     .expect("v1 trap encodes")
 }
@@ -298,17 +291,14 @@ fn v3_trap(user: &UsmUser, engine: &UsmLocalEngine, request_id: u32) -> Vec<u8> 
         std::sync::Arc::new(CounterRng::new(7)),
     );
     model
-        .wrap_pdu(&Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+        .wrap_pdu(&Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap,
+            request_id as i32,
+            vec![VarBind::new(
                 oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]),
                 SnmpValue::Integer(7),
             )],
-            v1_trap: None,
-        })
+        ))
         .expect("v3 trap wraps")
 }
 
@@ -720,9 +710,9 @@ async fn cli_get_v3_accepts_sha2_and_reeder_protocols() {
         UsmUser::new(
             "alice".to_string(),
             AuthProtocol::Sha512,
-            AuthKey::Passphrase(b"authpassword12345".to_vec()),
+            AuthKey::passphrase(b"authpassword12345".to_vec()),
             PrivProtocol::Des3Ede,
-            PrivKey::Passphrase(b"privpassword12345".to_vec()),
+            PrivKey::passphrase(b"privpassword12345".to_vec()),
         )
         .expect("valid v3 user"),
     )
@@ -1107,12 +1097,12 @@ async fn cli_trap_v2c_sends_and_prints_request_id() {
         .expect("channel open")
         .expect("decoded event");
     assert_eq!(outcome.code, 0, "stderr: {:?}", outcome.stderr);
-    let request_id: u32 = outcome
+    let request_id: i32 = outcome
         .stdout
         .trim()
         .strip_prefix("request_id=")
         .expect("request_id line")
-        .parse()
+        .parse::<i32>()
         .expect("numeric request id");
     assert_eq!(event.request_id, request_id);
     assert_eq!(event.pdu_type, "snmpv2-trap");
@@ -1210,15 +1200,12 @@ async fn cli_trap_v3_sends_with_local_engine() {
     // ← test_cli_trap_v3_routes_to_v3notifier: the local engine state reaches
     // the wire (the listener reports the authoritative engine id).
     let user = cli_v3_auth_user("alice");
-    let listener = V3NotificationListener::bind(
-        ListenerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            ..Default::default()
-        },
+    let listener = NotificationListener::bind(ListenerConfig::v3(
+        "127.0.0.1",
+        0,
         user,
         make_local_engine(0x41, 7, 100),
-    )
+    ))
     .await
     .expect("bind v3 listener");
     let port = listener.local_addr().port();
@@ -1258,9 +1245,15 @@ async fn cli_trap_v3_sends_with_local_engine() {
         .await
         .expect("channel open")
         .expect("decoded event");
-    assert_eq!(event.username.as_deref(), Some("alice"));
     assert_eq!(
-        event.authoritative_engine_id.as_deref(),
+        event.v3.as_ref().map(|v3| v3.username.as_str()),
+        Some("alice")
+    );
+    assert_eq!(
+        event
+            .v3
+            .as_ref()
+            .map(|v3| v3.authoritative_engine_id.as_slice()),
         Some(make_local_engine(0x41, 7, 100).engine_id.as_slice())
     );
 }
@@ -1303,11 +1296,12 @@ async fn cli_trap_v1_routes_full_fields() {
         .expect("channel open")
         .expect("decoded event");
     assert_eq!(event.pdu_type, "trap");
-    assert_eq!(event.enterprise, Some(oid(&[1, 3, 6, 1, 4, 1, 999])));
-    assert_eq!(event.agent_addr.as_deref(), Some("192.0.2.10"));
-    assert_eq!(event.generic_trap, Some(1));
-    assert_eq!(event.specific_trap, Some(5));
-    assert_eq!(event.timestamp, Some(123456));
+    let v1 = event.v1.as_ref().expect("v1 trap metadata");
+    assert_eq!(v1.enterprise, oid(&[1, 3, 6, 1, 4, 1, 999]));
+    assert_eq!(v1.agent_addr.to_string(), "192.0.2.10");
+    assert_eq!(v1.generic_trap, 1);
+    assert_eq!(v1.specific_trap, 5);
+    assert_eq!(v1.timestamp, 123456);
 }
 
 #[tokio::test]
@@ -1336,10 +1330,11 @@ async fn cli_trap_v1_applies_default_trap_fields() {
         .await
         .expect("channel open")
         .expect("decoded event");
-    assert_eq!(event.agent_addr.as_deref(), Some("0.0.0.0"));
-    assert_eq!(event.generic_trap, Some(6));
-    assert_eq!(event.specific_trap, Some(0));
-    assert_eq!(event.timestamp, Some(0));
+    let v1 = event.v1.as_ref().expect("v1 trap metadata");
+    assert_eq!(v1.agent_addr.to_string(), "0.0.0.0");
+    assert_eq!(v1.generic_trap, 6);
+    assert_eq!(v1.specific_trap, 0);
+    assert_eq!(v1.timestamp, 0);
 }
 
 #[test]
@@ -1492,15 +1487,12 @@ async fn cli_inform_v3_discovers_and_acks() {
     // ← test_cli_inform_v3_routes_to_v3notifier: the v3 listener answers the
     // discovery probe and acks the inform.
     let user = cli_v3_auth_user("alice");
-    let listener = V3NotificationListener::bind(
-        ListenerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            ..Default::default()
-        },
+    let listener = NotificationListener::bind(ListenerConfig::v3(
+        "127.0.0.1",
+        0,
         user,
         make_local_engine(0x41, 7, 111),
-    )
+    ))
     .await
     .expect("bind v3 listener");
     let port = listener.local_addr().port();
@@ -1537,7 +1529,10 @@ async fn cli_inform_v3_discovers_and_acks() {
         .expect("channel open")
         .expect("decoded event");
     assert_eq!(event.pdu_type, "inform-request");
-    assert_eq!(event.username.as_deref(), Some("alice"));
+    assert_eq!(
+        event.v3.as_ref().map(|v3| v3.username.as_str()),
+        Some("alice")
+    );
 }
 
 #[test]
@@ -2106,8 +2101,11 @@ async fn spawn_responder_v3(
         SnmpResponder::bind(ResponderConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            objects: object_inputs(objects),
-            v3: Some((user, local_engine(1000))),
+            backend: ResponderBackend::InMemory(object_inputs(objects)),
+            v3: Some(V3ResponderCredentials {
+                user,
+                local_engine: local_engine(1000),
+            }),
             ..Default::default()
         })
         .await

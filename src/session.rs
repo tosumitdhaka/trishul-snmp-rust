@@ -1,65 +1,54 @@
-//! SnmpSession (← session.py)
+//! SnmpSession — open SNMP transport, security model, and dispatcher.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::codec::pdu::{Pdu, PduKind};
-use crate::error::Error;
+use crate::codec::pdu::{Pdu, PduKind, response_error_status};
+use crate::error::{Error, ProtocolError};
+#[cfg(feature = "mib")]
 use crate::mib::MibBundle;
 use crate::security::SecurityModel;
+use crate::target::Target;
 use crate::time::Rng;
 use crate::transport::dispatcher::RequestDispatcher;
 use crate::transport::udp::{UdpClient, UdpTransport};
-use crate::types::varbind::VarBind;
+use crate::types::oid::Oid;
+use crate::types::varbind::{Response, VarBind};
 
-/// Wire configuration shared by the session constructors.
+/// Wire configuration shared by session constructors.
 #[derive(Clone)]
-pub struct SessionConfig {
-    /// Remote host.
+pub(crate) struct SessionConfig {
     pub host: String,
-    /// Remote UDP port.
     pub port: u16,
-    /// The security model wrapping the session.
     pub security: Arc<SecurityModel>,
-    /// Optional MIB bundle for symbolic translation and enrichment
-    /// (← session.py:SnmpSession.bundle; Phase 6).
-    pub bundle: Option<Arc<MibBundle>>,
-    /// Per-attempt response timeout.
+    #[cfg(feature = "mib")]
+    pub bundle: Option<MibBundle>,
     pub timeout: Duration,
-    /// Retries after the initial attempt.
     pub retries: u32,
-    /// Request-id randomness source.
     pub rng: Arc<dyn Rng>,
-    /// Skip the security model's `prepare` (USM discovery) during connect.
-    /// Trap-capable v3 notifiers set it when a `local_engine` is present
-    /// (notify/client.py:open skip_prepare); managers keep it false.
     pub skip_prepare: bool,
 }
 
-/// An open SNMP session: security model + transport + dispatcher
-/// (← session.py:SnmpSession; §5.5).
+/// An open SNMP session: security model + transport + dispatcher.
 ///
 /// Concurrent callers share the `RequestDispatcher` via its dual-key
 /// (`request_id` + `msg_id`) leader-follower demultiplexer; `request_lock` is
 /// retained only for one-time lazy USM discovery serialization.
 pub struct SnmpSession {
-    /// The optional MIB bundle for symbolic translation and enrichment
-    /// (← session.py:SnmpSession.bundle; §5.5).
-    pub bundle: Option<Arc<MibBundle>>,
-    /// The security model (shared with the dispatcher; §5.4 ownership).
-    pub security: Arc<SecurityModel>,
-    /// The underlying transport.
-    pub client: Arc<dyn UdpTransport>,
-    /// The request dispatcher.
-    pub dispatcher: RequestDispatcher,
-    /// Serializes one-time lazy USM discovery probes.
-    pub request_lock: tokio::sync::Mutex<()>,
+    #[cfg(feature = "mib")]
+    pub(crate) bundle: Option<MibBundle>,
+    pub(crate) security: Arc<SecurityModel>,
+    #[allow(dead_code)]
+    pub(crate) client: Arc<dyn UdpTransport>,
+    pub(crate) dispatcher: RequestDispatcher,
+    #[allow(dead_code)]
+    pub(crate) request_lock: tokio::sync::Mutex<()>,
 }
 
 impl SnmpSession {
     /// Connects: opens the transport, then lets the security model prepare
-    /// (community: no-op).
-    pub async fn connect(config: SessionConfig) -> Result<Self, Error> {
+    /// (community: no-op; USM: RFC 3414 engine discovery).
+    pub(crate) async fn connect(config: SessionConfig) -> Result<Self, Error> {
         let client: Arc<dyn UdpTransport> = Arc::new(UdpClient::new(config.host, config.port));
         let dispatcher = RequestDispatcher::new(
             Arc::clone(&client),
@@ -73,6 +62,7 @@ impl SnmpSession {
             config.security.prepare(&dispatcher).await?;
         }
         Ok(Self {
+            #[cfg(feature = "mib")]
             bundle: config.bundle,
             security: config.security,
             client,
@@ -83,13 +73,15 @@ impl SnmpSession {
 
     /// Builds a session over a caller-supplied transport (test seam; the
     /// transport is not opened here).
+    #[doc(hidden)]
     pub fn from_parts(
         security: Arc<SecurityModel>,
         client: Arc<dyn UdpTransport>,
         dispatcher: RequestDispatcher,
-        bundle: Option<Arc<MibBundle>>,
+        #[cfg(feature = "mib")] bundle: Option<MibBundle>,
     ) -> Self {
         Self {
+            #[cfg(feature = "mib")]
             bundle,
             security,
             client,
@@ -98,9 +90,83 @@ impl SnmpSession {
         }
     }
 
+    /// Read-only access to the session's security model.
+    #[must_use]
+    pub fn security(&self) -> &Arc<SecurityModel> {
+        &self.security
+    }
+
+    /// Read-only access to the session's MIB bundle, if configured.
+    #[cfg(feature = "mib")]
+    #[must_use]
+    pub fn bundle(&self) -> Option<&MibBundle> {
+        self.bundle.as_ref()
+    }
+
+    /// Internal test-seam accessor for the request dispatcher.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dispatcher(&self) -> &RequestDispatcher {
+        &self.dispatcher
+    }
+
+    /// Closes the session.
+    pub async fn close(&self) {}
+
+    /// Resolves a single target against the session's MIB bundle (if loaded).
+    pub(crate) fn resolve_target(&self, target: &Target) -> Result<Oid, Error> {
+        #[cfg(feature = "mib")]
+        {
+            crate::mib::normalize_target(target, self.bundle.as_ref())
+        }
+        #[cfg(not(feature = "mib"))]
+        {
+            match target {
+                Target::Numeric(oid) => Ok(oid.clone()),
+                Target::Symbolic { .. } => Err(Error::InvalidInput(format!(
+                    "symbolic target '{target}' requires the `mib` feature"
+                ))),
+            }
+        }
+    }
+
+    /// Resolves multiple targets against the session's MIB bundle (if loaded).
+    pub(crate) fn resolve_targets(&self, targets: &[Target]) -> Result<Vec<Oid>, Error> {
+        #[cfg(feature = "mib")]
+        {
+            crate::mib::normalize_targets(targets, self.bundle.as_ref())
+        }
+        #[cfg(not(feature = "mib"))]
+        {
+            targets.iter().map(|t| self.resolve_target(t)).collect()
+        }
+    }
+
+    /// Converts a raw RESPONSE PDU into the public [`Response`] model,
+    /// enriching varbinds when a MIB bundle is attached.
+    pub(crate) fn response_from_pdu(&self, pdu: Pdu) -> Result<Response, Error> {
+        let raw_status = pdu.error_status();
+        let raw_index = pdu.error_index();
+        let error_status = response_error_status(raw_status)?;
+        let error_index = u32::try_from(raw_index).map_err(|_| {
+            Error::Protocol(ProtocolError::new(format!(
+                "negative error_index in response: {raw_index}"
+            )))
+        })?;
+        let request_id = pdu.request_id();
+        let varbinds = pdu.into_varbinds();
+        #[cfg(feature = "mib")]
+        let varbinds = crate::mib::render::enrich_varbinds(self.bundle.as_ref(), varbinds);
+        Ok(Response {
+            request_id,
+            error_status,
+            error_index,
+            varbinds,
+        })
+    }
+
     /// Exchanges a single request, retrying exactly once on adopted engine
-    /// recovery (client.py:150–169, notify/client.py:307–322; §5.4). Shared by
-    /// `Manager` and `Notifier::send_inform`.
+    /// recovery. Shared by `Manager` and `Notifier::send_inform`.
     pub async fn exchange_with_recovery(
         &self,
         kind: PduKind,
@@ -115,10 +181,6 @@ impl SnmpSession {
         {
             Ok(pdu) => Ok(pdu),
             Err(Error::EngineRecovery(_)) => {
-                // The dispatcher already consumed the recovery report (it is
-                // carried in the error); the model adopted the peer's state,
-                // so retry exactly once. A second REPORT on the retry
-                // propagates — one retry, no loop.
                 match self
                     .dispatcher
                     .send_pdu(kind, varbinds, error_status, error_index)
@@ -126,8 +188,6 @@ impl SnmpSession {
                 {
                     Ok(pdu) => Ok(pdu),
                     Err(Error::EngineRecovery(report)) => {
-                        // Clear any residual flag so a later stray datagram
-                        // cannot trigger a spurious recovery (client.py:165–169).
                         let _ = self.security.take_recovery();
                         Err(Error::EngineRecovery(report))
                     }
@@ -135,8 +195,6 @@ impl SnmpSession {
                 }
             }
             Err(timeout @ Error::Timeout { .. }) => {
-                // Risk #14: a REPORT adopted just before the deadline expired
-                // must still retry once rather than mis-report a timeout.
                 if self.security.take_recovery().is_none() {
                     return Err(timeout);
                 }

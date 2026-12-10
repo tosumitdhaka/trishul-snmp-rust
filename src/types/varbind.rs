@@ -1,9 +1,9 @@
-//! VarBind, OidMatch, Response, ErrorStatus (← types.py:188–238)
+//! VarBind, VarBindEnrichment, OidMatch, Response, ErrorStatus
 
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 
-/// SNMP PDU error-status values (RFC 3416 §11.5, ← types.py:13–38).
+/// SNMP PDU error-status values (RFC 3416 §11.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorStatus {
     NoError = 0,
@@ -34,8 +34,7 @@ impl ErrorStatus {
         self as i32
     }
 
-    /// Lower-case label (`"no_such_name"`, …), ← the reference's `label`
-    /// property (types.py:36–38).
+    /// Lower-case label (`"no_such_name"`, …).
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -62,7 +61,7 @@ impl ErrorStatus {
     }
 
     /// Maps a raw PDU error-status integer to the enum, if it is one of the
-    /// 19 defined values (← `pdu.py:response_error_status`).
+    /// 19 defined values.
     #[must_use]
     pub fn from_raw(raw: i32) -> Option<Self> {
         match raw {
@@ -90,8 +89,7 @@ impl ErrorStatus {
     }
 }
 
-/// Resolved view of a numeric OID against the loaded bundle
-/// (← types.py:188–208).
+/// Resolved view of a numeric OID against a loaded MIB bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OidMatch {
     /// The queried numeric OID.
@@ -103,40 +101,38 @@ pub struct OidMatch {
     /// The longest matching prefix OID.
     pub matched_oid: Oid,
     /// Arc suffix past the matched prefix (empty when exact).
-    pub suffix: Oid,
-    /// Producer class label (`objecttype`, `moduleidentity`, `objectidentifier`,
-    /// `notificationtype`, …) (← the reference's `class_name`).
+    pub suffix: Vec<u32>,
+    /// Producer class label (`objecttype`, `moduleidentity`, …).
     pub class_name: Option<String>,
-    /// `OBJECT-TYPE`, `MODULE-IDENTITY`, `OBJECT IDENTIFIER`,
-    /// `NOTIFICATION-TYPE`, … (← the reference's `object_type`).
+    /// `OBJECT-TYPE`, `MODULE-IDENTITY`, `OBJECT IDENTIFIER`, `NOTIFICATION-TYPE`, …
     pub object_type: Option<String>,
-    /// `scalar`, `table`, `column`, … (← `nodetype`).
+    /// `scalar`, `table`, `column`, …
     pub nodetype: Option<String>,
 }
 
 impl OidMatch {
-    /// `MODULE::symbol[.suffix]` form, ← the `symbolic` property
-    /// (types.py:201–207).
+    /// `MODULE::symbol[.suffix]` form.
     #[must_use]
     pub fn symbolic(&self) -> String {
         let base = format!("{}::{}", self.module, self.symbol);
-        if self.suffix.arcs().is_empty() {
+        if self.suffix.is_empty() {
             base
         } else {
-            format!("{base}.{}", self.suffix.display())
+            let suffix = self
+                .suffix
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("{base}.{suffix}")
         }
     }
 }
 
-/// Public varbind model. The enrichment fields are `None` until a MIB bundle
-/// renders them (← types.py:210–228; render.py:19–60).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VarBind {
-    /// The varbind's OID.
-    pub oid: Oid,
-    /// The varbind's value.
-    pub value: SnmpValue,
-    /// Bundle resolution, when loaded (Python field `match`, renamed).
+/// Optional MIB enrichment metadata attached to a [`VarBind`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VarBindEnrichment {
+    /// Bundle resolution, when loaded.
     pub matched: Option<OidMatch>,
     /// Rendered symbolic name, when enriched.
     pub display_name: Option<String>,
@@ -148,6 +144,17 @@ pub struct VarBind {
     pub units: Option<String>,
 }
 
+/// Public varbind model. Enrichment is `None` until a MIB bundle renders it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VarBind {
+    /// The varbind's OID.
+    pub oid: Oid,
+    /// The varbind's value.
+    pub value: SnmpValue,
+    /// Boxed MIB enrichment metadata (`None` when unenriched).
+    pub enrichment: Option<Box<VarBindEnrichment>>,
+}
+
 impl VarBind {
     /// Creates a varbind with no enrichment.
     #[must_use]
@@ -155,33 +162,70 @@ impl VarBind {
         Self {
             oid,
             value,
-            matched: None,
-            display_name: None,
-            display_value: None,
-            enum_label: None,
-            units: None,
+            enrichment: None,
         }
     }
 
-    /// Dotted-string form of the OID, ← the `oid_str` property (types.py:222–224).
+    /// Bundle resolution, when loaded and enriched.
+    #[must_use]
+    pub fn matched(&self) -> Option<&OidMatch> {
+        self.enrichment.as_ref().and_then(|e| e.matched.as_ref())
+    }
+
+    /// Rendered symbolic name, when enriched.
+    #[must_use]
+    pub fn display_name(&self) -> Option<&str> {
+        self.enrichment
+            .as_ref()
+            .and_then(|e| e.display_name.as_deref())
+    }
+
+    /// Rendered value text, when enriched.
+    #[must_use]
+    pub fn display_value(&self) -> Option<&str> {
+        self.enrichment
+            .as_ref()
+            .and_then(|e| e.display_value.as_deref())
+    }
+
+    /// Enum/BITS label, when enriched.
+    #[must_use]
+    pub fn enum_label(&self) -> Option<&str> {
+        self.enrichment
+            .as_ref()
+            .and_then(|e| e.enum_label.as_deref())
+    }
+
+    /// Units suffix, when enriched.
+    #[must_use]
+    pub fn units(&self) -> Option<&str> {
+        self.enrichment.as_ref().and_then(|e| e.units.as_deref())
+    }
+
+    /// Returns a mutable reference to the enrichment block, allocating it on demand.
+    pub fn enrichment_mut(&mut self) -> &mut VarBindEnrichment {
+        self.enrichment
+            .get_or_insert_with(|| Box::new(VarBindEnrichment::default()))
+    }
+
+    /// Dotted-string form of the OID.
     #[must_use]
     pub fn oid_str(&self) -> String {
         self.oid.display()
     }
 
-    /// Type name of the value (`"integer"`, `"octet-string"`, …), ← the
-    /// `value_type` property (types.py:226–228).
+    /// Type name of the value (`"integer"`, `"octet-string"`, …).
     #[must_use]
     pub fn value_type(&self) -> &'static str {
         self.value.type_name()
     }
 }
 
-/// Public manager response model (← types.py:231–238).
+/// Public manager response model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Response {
     /// The request id echoed by the agent.
-    pub request_id: u32,
+    pub request_id: i32,
     /// The response error status.
     pub error_status: ErrorStatus,
     /// The error index (1-based into the varbinds).

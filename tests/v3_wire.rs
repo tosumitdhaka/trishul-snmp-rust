@@ -21,18 +21,15 @@ fn engine_id() -> Vec<u8> {
     ]
 }
 
-fn get_pdu(request_id: u32) -> Pdu {
-    Pdu {
-        kind: PduKind::GetRequest,
+fn get_pdu(request_id: i32) -> Pdu {
+    Pdu::standard(
+        trishul_snmp::codec::pdu::StandardPduKind::GetRequest,
         request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![VarBind::new(
+        vec![VarBind::new(
             Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
             SnmpValue::Null,
         )],
-        v1_trap: None,
-    }
+    )
 }
 
 fn usm(auth: &[u8], priv_params: &[u8]) -> UsmSecurityParameters {
@@ -103,11 +100,11 @@ fn scoped_pdu_roundtrip_basic() {
     let (dec_engine, dec_ctx, dec_pdu) = decode_scoped_pdu(&encoded).unwrap();
     assert_eq!(dec_engine, engine_id());
     assert!(dec_ctx.is_empty());
-    assert_eq!(dec_pdu.kind, PduKind::GetRequest);
-    assert_eq!(dec_pdu.request_id, 1);
-    assert_eq!(dec_pdu.varbinds[0].value, SnmpValue::Null);
+    assert_eq!(dec_pdu.kind(), PduKind::GetRequest);
+    assert_eq!(dec_pdu.request_id(), 1);
+    assert_eq!(dec_pdu.varbinds()[0].value, SnmpValue::Null);
     assert_eq!(
-        dec_pdu.varbinds[0].oid,
+        dec_pdu.varbinds()[0].oid,
         Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap()
     );
 }
@@ -120,7 +117,7 @@ fn scoped_pdu_roundtrip_with_context_name() {
     let (dec_engine, dec_ctx, dec_pdu) = decode_scoped_pdu(&encoded).unwrap();
     assert_eq!(dec_engine, engine_id());
     assert_eq!(dec_ctx, context);
-    assert_eq!(dec_pdu.request_id, 9);
+    assert_eq!(dec_pdu.request_id(), 9);
 }
 
 // ── V3Message roundtrips ────────────────────────────────────────────────────

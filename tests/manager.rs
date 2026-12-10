@@ -74,8 +74,8 @@ async fn dispatcher_retries_then_succeeds() {
         .send_pdu(PduKind::GetRequest, sys_uptime_varbind(), 0, 0)
         .await
         .unwrap();
-    assert_eq!(pdu.request_id, 7);
-    assert_eq!(pdu.varbinds.len(), 1);
+    assert_eq!(pdu.request_id(), 7);
+    assert_eq!(pdu.varbinds().len(), 1);
     assert_eq!(transport.sent_count(), 2);
     assert!(d.issued_request_ids().is_empty(), "id released after send");
 }
@@ -93,7 +93,7 @@ async fn dispatcher_ignores_unmatched_responses() {
         .send_pdu(PduKind::GetRequest, sys_uptime_varbind(), 0, 0)
         .await
         .unwrap();
-    assert_eq!(pdu.request_id, 7);
+    assert_eq!(pdu.request_id(), 7);
     assert!(d.issued_request_ids().is_empty());
 }
 
@@ -108,21 +108,18 @@ async fn dispatcher_skips_malformed_datagrams() {
         .send_pdu(PduKind::GetRequest, sys_uptime_varbind(), 0, 0)
         .await
         .unwrap();
-    assert_eq!(pdu.varbinds[0].value, SnmpValue::TimeTicks(42));
+    assert_eq!(pdu.varbinds()[0].value, SnmpValue::TimeTicks(42));
 }
 
 #[tokio::test]
 async fn dispatcher_raises_protocol_error_for_non_response_pdu() {
     let transport = FakeTransport::new(move |request: &[u8]| {
         let message = decode_message(request).unwrap();
-        let pdu = Pdu {
-            kind: PduKind::GetRequest,
-            request_id: message.pdu.request_id,
-            error_status: 0,
-            error_index: 0,
-            varbinds: sys_uptime_reply(),
-            v1_trap: None,
-        };
+        let pdu = Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::GetRequest,
+            message.pdu.request_id(),
+            sys_uptime_reply(),
+        );
         encode_message(&SnmpMessage {
             version: message.version,
             community: message.community,
@@ -177,8 +174,8 @@ async fn dispatcher_reuses_same_request_id_across_retries() {
         .unwrap();
     let datagrams = transport.sent_datagrams();
     assert_eq!(datagrams.len(), 2);
-    let first_id = decode_message(&datagrams[0]).unwrap().pdu.request_id;
-    let second_id = decode_message(&datagrams[1]).unwrap().pdu.request_id;
+    let first_id = decode_message(&datagrams[0]).unwrap().pdu.request_id();
+    let second_id = decode_message(&datagrams[1]).unwrap().pdu.request_id();
     assert_eq!(first_id, second_id, "same id across retries");
 }
 
@@ -218,7 +215,11 @@ impl UdpTransport for TransportSendFail {
         _data: &[u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
     {
-        Box::pin(async { Err(TransportError::Io("send failed".to_string())) })
+        Box::pin(async {
+            Err(TransportError::Io(Arc::new(std::io::Error::other(
+                "send failed",
+            ))))
+        })
     }
     fn receive(
         &self,
@@ -241,14 +242,7 @@ async fn dispatcher_wrong_community_response_is_skipped() {
         let wrong = encode_message(&SnmpMessage {
             version: message.version,
             community: b"private".to_vec(),
-            pdu: Pdu {
-                kind: PduKind::Response,
-                request_id: message.pdu.request_id,
-                error_status: 0,
-                error_index: 0,
-                varbinds: sys_uptime_reply(),
-                v1_trap: None,
-            },
+            pdu: Pdu::response(message.pdu.request_id(), 0, 0, sys_uptime_reply()),
         })
         .unwrap();
         let right = reply_for(request, sys_uptime_reply()).unwrap();
@@ -259,7 +253,7 @@ async fn dispatcher_wrong_community_response_is_skipped() {
         .send_pdu(PduKind::GetRequest, sys_uptime_varbind(), 0, 0)
         .await
         .unwrap();
-    assert_eq!(pdu.varbinds[0].value, SnmpValue::TimeTicks(42));
+    assert_eq!(pdu.varbinds()[0].value, SnmpValue::TimeTicks(42));
 }
 
 #[tokio::test]
@@ -686,6 +680,7 @@ async fn bulkwalk_uses_getbulk_with_max_repetitions() {
             trishul_snmp::manager::walk::WalkOptions {
                 bulk: true,
                 max_repetitions: 7,
+                ..Default::default()
             },
         )
         .await
@@ -734,7 +729,6 @@ async fn v2c_get_ipv6_loopback_roundtrip() {
             host: "::1".to_string(),
             port,
             community: "public".to_string(),
-            bundle: None,
             timeout: Duration::from_secs(1),
             retries: 0,
             rng: Arc::new(trishul_snmp::time::SystemRng),

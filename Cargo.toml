@@ -1,11 +1,26 @@
-[package]
-name = "trishul-snmp"
-version = "0.1.1"
+[workspace]
+members = [".", "crates/tsnmp", "benchmarks/tsnmp-bench"]
+resolver = "3"
+
+[workspace.package]
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Async SNMP toolkit: manager, notifications, read-only responder, MIB enrichment"
 repository = "https://github.com/tosumitdhaka/trishul-snmp-rust"
+homepage = "https://github.com/tosumitdhaka/trishul-snmp-rust"
+documentation = "https://docs.rs/trishul-snmp"
+
+[package]
+name = "trishul-snmp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Async SNMP toolkit: manager, notifications, read-only responder, MIB enrichment"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 readme = "README.md"
 keywords = ["snmp", "network", "monitoring", "mib", "usm"]
 categories = ["network-programming", "asynchronous"]
@@ -17,39 +32,94 @@ exclude = [
     ".github/",
     "benchmarks/",
     "crates/",
+    "docs/plan.md",
+    "docs/release.md",
+    "docs/plans/",
     "fixtures/wire-golden/generate.py",
     "fixtures/3des-datagram/generate.py",
 ]
 
+[features]
+default = ["v3", "mib", "cli"]
+v3 = [
+    "dep:hmac",
+    "dep:md-5",
+    "dep:sha1",
+    "dep:sha2",
+    "dep:aes",
+    "dep:cfb-mode",
+    "dep:des",
+    "dep:zeroize",
+]
+mib = ["dep:serde", "dep:serde_json"]
+cli = [
+    "dep:clap",
+    "tokio/signal",
+    "tokio/rt-multi-thread",
+    "tokio/macros",
+    "v3",
+    "mib",
+    "serde",
+]
+serde = ["dep:serde"]
+tracing = ["dep:tracing"]
+
 [[bin]]
 name = "tsnmp"
 path = "src/bin/tsnmp.rs"
+required-features = ["cli"]
 
 # Env-gated conformance suite lives under tests/conformance/; cargo only
 # auto-discovers top-level tests/*.rs, so it is registered explicitly.
 [[test]]
 name = "conformance_snmpd"
 path = "tests/conformance/snmpd.rs"
+required-features = ["v3", "mib"]
+
+[[bench]]
+name = "codec"
+harness = false
+
+[[bench]]
+name = "oid"
+harness = false
+
+[[bench]]
+name = "usm"
+harness = false
+required-features = ["v3"]
+
+[[bench]]
+name = "client_loopback"
+harness = false
+
+[[bench]]
+name = "mib"
+harness = false
+required-features = ["mib"]
 
 [dependencies]
-rasn = "=0.28.15"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
+rasn = "0.28"
+tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros"] }
 thiserror = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-hmac = "0.12"
-md-5 = "0.10"
-sha1 = "0.10"
-sha2 = "0.10"
-aes = "0.8"
-cfb-mode = "0.8"
-des = "0.8"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+hmac = { version = "0.12", optional = true }
+md-5 = { version = "0.10", optional = true }
+sha1 = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+aes = { version = "0.8", optional = true }
+cfb-mode = { version = "0.8", optional = true }
+des = { version = "0.8", optional = true }
 subtle = "2"
-zeroize = { version = "1", features = ["zeroize_derive"] }
-clap = { version = "4.6", features = ["derive", "env"] }
+zeroize = { version = "1", features = ["zeroize_derive"], optional = true }
+clap = { version = "4.6", features = ["derive"], optional = true }
 getrandom = "0.3"
 socket2 = "0.6"
-
+tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
 proptest = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
+serde_json = "1"

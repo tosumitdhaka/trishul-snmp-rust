@@ -140,8 +140,6 @@ pub(crate) struct UsmEngineState {
     /// Monotonic anchor for the local authoritative engine (traps)
     /// (usm.py:_local_engine_monotonic_ref).
     pub(crate) local_engine_anchor: Option<Duration>,
-    /// Set when a usmStatsNotInTimeWindows REPORT was received and adopted.
-    pub(crate) engine_recovery_needed: bool,
     /// The stashed recovery report awaiting `take_recovery`.
     pub(crate) recovery_report: Option<crate::error::EngineReport>,
     /// Per-(protocol, password) engine-independent Ku cache.

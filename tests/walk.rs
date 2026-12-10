@@ -27,7 +27,7 @@ const B: [u32; 8] = [1, 3, 6, 1, 4, 1, 99999, 2];
 const C: [u32; 8] = [1, 3, 6, 1, 4, 1, 99999, 3];
 const OUTSIDE: [u32; 7] = [1, 3, 6, 1, 4, 1, 99998];
 
-fn vb_i(arcs: &[u32], value: i64) -> VarBind {
+fn vb_i(arcs: &[u32], value: i32) -> VarBind {
     vb(arcs, SnmpValue::Integer(value))
 }
 
@@ -57,6 +57,7 @@ async fn walk_scenario(
             WalkOptions {
                 bulk,
                 max_repetitions,
+                ..WalkOptions::default()
             },
         )
         .await;
@@ -281,6 +282,7 @@ async fn v1_walk_uses_getnext_requests_even_when_bulk_requested() {
             WalkOptions {
                 bulk: true,
                 max_repetitions: 10,
+                ..WalkOptions::default()
             },
         )
         .await

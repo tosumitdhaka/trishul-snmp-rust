@@ -127,14 +127,14 @@ impl RegistryInner {
     /// longest-prefix match, then `UnknownOidError`.
     pub(crate) fn lookup_oid(&self, oid: &Oid) -> Result<OidMatch, TranslationError> {
         if let Some(node) = self.lookup_exact(oid) {
-            return Ok(Self::match_for_node(oid, node, Oid::empty()));
+            return Ok(Self::match_for_node(oid, node, Vec::new()));
         }
 
         let arcs = oid.arcs();
         for prefix_len in (1..arcs.len()).rev() {
             let prefix = Oid::from_arcs_unchecked(arcs[..prefix_len].to_vec());
             if let Some(node) = self.lookup_exact(&prefix) {
-                let suffix = Oid::from_arcs_unchecked(arcs[prefix_len..].to_vec());
+                let suffix = arcs[prefix_len..].to_vec();
                 return Ok(Self::match_for_node(oid, node, suffix));
             }
         }
@@ -248,7 +248,7 @@ impl RegistryInner {
     }
 
     /// Builds the `OidMatch` view for a resolved node (registry.py:190–215).
-    fn match_for_node(oid: &Oid, node: &MibNode, suffix: Oid) -> OidMatch {
+    fn match_for_node(oid: &Oid, node: &MibNode, suffix: Vec<u32>) -> OidMatch {
         OidMatch {
             oid: oid.clone(),
             module: node.module.clone(),
@@ -266,7 +266,7 @@ impl RegistryInner {
     /// `.0` suffix (registry.py:280–302).
     fn display_match(&self, match_: &OidMatch) -> OidMatch {
         let arcs = match_.oid.arcs();
-        if !match_.suffix.arcs().is_empty()
+        if !match_.suffix.is_empty()
             || match_.object_type.as_deref() != Some("OBJECT IDENTIFIER")
             || arcs.is_empty()
             || arcs.last() != Some(&0)
@@ -291,7 +291,7 @@ impl RegistryInner {
             module: parent.module.clone(),
             symbol: parent.name.clone(),
             matched_oid: parent.oid.clone(),
-            suffix: Oid::from_arcs_unchecked(vec![0]),
+            suffix: vec![0],
             class_name: Some(parent.class_name.clone()),
             object_type: Some(parent.object_type.clone()),
             nodetype: parent.nodetype.clone(),

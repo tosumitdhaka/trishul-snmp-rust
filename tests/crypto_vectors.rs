@@ -375,7 +375,7 @@ struct AesDatagramFixture {
 #[test]
 fn vendored_aes_authpriv_datagrams_unwrap_cleanly() {
     use std::sync::Arc;
-    use trishul_snmp::error::UnwrapOutcome;
+    use trishul_snmp::security::UnwrapOutcome;
     use trishul_snmp::security::usm::{AuthKey, PrivKey, UsmModel, UsmUser};
     use trishul_snmp::types::value::SnmpValue;
 
@@ -398,9 +398,9 @@ fn vendored_aes_authpriv_datagrams_unwrap_cleanly() {
         let user = UsmUser::new(
             fix.username,
             auth,
-            AuthKey::Passphrase(fix.auth_passphrase.into_bytes()),
+            AuthKey::passphrase(fix.auth_passphrase.into_bytes()),
             priv_proto,
-            PrivKey::Passphrase(fix.priv_passphrase.into_bytes()),
+            PrivKey::passphrase(fix.priv_passphrase.into_bytes()),
         )
         .unwrap();
         let model = UsmModel::new(
@@ -413,10 +413,10 @@ fn vendored_aes_authpriv_datagrams_unwrap_cleanly() {
         model.adopt_engine_state(hex(&fix.engine_id_hex), fix.engine_boots, fix.engine_time);
         match model.unwrap_message(&hex(&fix.datagram_hex)) {
             UnwrapOutcome::Ok(pdu) => {
-                assert_eq!(pdu.request_id, 0x0102_0304, "{}", fix.name);
-                assert_eq!(pdu.varbinds.len(), 1, "{}", fix.name);
+                assert_eq!(pdu.request_id(), 0x0102_0304, "{}", fix.name);
+                assert_eq!(pdu.varbinds().len(), 1, "{}", fix.name);
                 assert_eq!(
-                    pdu.varbinds[0].value,
+                    pdu.varbinds()[0].value,
                     SnmpValue::TimeTicks(12345),
                     "{}",
                     fix.name
