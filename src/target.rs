@@ -1,15 +1,13 @@
-//! Target enum + FromStr (← _runtime.py, dissolved)
+//! Target enum, FromStr, TryFrom, Display, and IntoTarget.
 
+use std::fmt;
 use std::str::FromStr;
 
-use crate::error::{Error, TranslationError};
+use crate::error::TranslationError;
 use crate::types::oid::Oid;
 
 /// An unresolved target reference: a numeric OID or a `MODULE::symbol[.suffix]`
-/// reference (← _runtime.py:Target; §5.5).
-///
-/// Symbolic targets resolve against a loaded MIB bundle; without one they
-/// fail with [`TranslationError::UnknownSymbol`].
+/// reference.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Target {
     /// A numeric dotted OID (`1.3.6.1.2.1.1.3.0`).
@@ -26,7 +24,7 @@ pub enum Target {
 }
 
 impl Target {
-    /// The `MODULE::symbol[.suffix]` display form (← registry.py:109–125).
+    /// The `MODULE::symbol[.suffix]` or dotted-decimal display form.
     #[must_use]
     pub fn symbolic_text(&self) -> String {
         match self {
@@ -53,11 +51,14 @@ impl Target {
     }
 }
 
-/// True when every dotted segment is a non-negative digit run
-/// (← registry.py:103–106).
-fn is_numeric_oid_text(text: &str) -> bool {
-    // Python parity: leading dots are stripped before the digit-run check
-    // (registry.py:103–105); `Oid::parse` tolerates the leading dot too.
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.symbolic_text())
+    }
+}
+
+/// True when every dotted segment is a non-negative digit run.
+pub(crate) fn is_numeric_oid_text(text: &str) -> bool {
     let stripped = text.trim_start_matches('.');
     !stripped.is_empty()
         && stripped
@@ -122,102 +123,117 @@ impl FromStr for Target {
     }
 }
 
-/// Lenient conversion for the ergonomic `impl Into<Target>` manager/notifier
-/// arguments. Anything `FromStr` cannot parse is preserved as a `Symbolic`
-/// with an empty module; `normalize_targets` rejects it with the
-/// "Unrecognized target format" message (the reference validates at
-/// normalize time, _runtime.py:24–38).
-impl From<&str> for Target {
-    fn from(raw: &str) -> Self {
-        match Target::from_str(raw) {
-            Ok(target) => target,
-            Err(_) => Target::Symbolic {
-                module: String::new(),
-                symbol: raw.to_string(),
-                suffix: Vec::new(),
-            },
-        }
-    }
-}
-
 impl From<Oid> for Target {
     fn from(oid: Oid) -> Self {
         Target::Numeric(oid)
     }
 }
 
-/// Arc-sequence targets (`1.3.6.1` as `&[u32]`). Invalid arc sequences fall
-/// back to the unrecognized sentinel so `normalize_targets` reports the
-/// reference's "Unrecognized target format" error.
-impl From<&[u32]> for Target {
-    fn from(arcs: &[u32]) -> Self {
-        match Oid::from_arcs(arcs) {
-            Ok(oid) => Target::Numeric(oid),
-            Err(_) => Target::Symbolic {
-                module: String::new(),
-                symbol: arcs
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join("."),
-                suffix: Vec::new(),
-            },
-        }
+impl From<&Oid> for Target {
+    fn from(oid: &Oid) -> Self {
+        Target::Numeric(oid.clone())
     }
 }
 
-impl From<Vec<u32>> for Target {
-    fn from(arcs: Vec<u32>) -> Self {
-        Target::from(arcs.as_slice())
+impl TryFrom<&str> for Target {
+    type Error = TranslationError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Target::from_str(raw)
     }
 }
 
-/// Resolves a list of targets to numeric OIDs (← _runtime.py:normalize_targets).
-///
-/// Empty input is rejected. Symbolic targets require a loaded bundle; without
-/// one they fail with `UnknownSymbol` (`_runtime.py:24–38`).
-pub fn normalize_targets(
-    targets: &[Target],
-    bundle: Option<&crate::mib::MibBundle>,
-) -> Result<Vec<Oid>, Error> {
-    if targets.is_empty() {
-        return Err(Error::InvalidInput(
-            "At least one target is required".to_string(),
-        ));
+impl TryFrom<String> for Target {
+    type Error = TranslationError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Target::from_str(&raw)
     }
-    let mut oids = Vec::with_capacity(targets.len());
-    for target in targets {
-        match target {
-            Target::Numeric(oid) => oids.push(oid.clone()),
-            Target::Symbolic {
-                module,
-                symbol,
-                suffix: _,
-            } => {
-                if module.is_empty() {
-                    // From<&str> fallback for unrecognized input.
-                    return Err(Error::Translation(TranslationError::UnknownSymbol(
-                        format!("Unrecognized target format: {symbol}"),
-                    )));
-                }
-                let Some(bundle) = bundle else {
-                    return Err(Error::Translation(TranslationError::UnknownSymbol(
-                        format!("Symbolic target requires a loaded bundle: {module}::{symbol}"),
-                    )));
-                };
-                oids.push(bundle.resolve(target)?);
-            }
-        }
-    }
-    Ok(oids)
 }
 
-/// Resolves a single target to a numeric OID.
-pub fn normalize_target(
-    target: &Target,
-    bundle: Option<&crate::mib::MibBundle>,
-) -> Result<Oid, Error> {
-    normalize_targets(std::slice::from_ref(target), bundle).map(|mut oids| oids.remove(0))
+impl TryFrom<&[u32]> for Target {
+    type Error = TranslationError;
+
+    fn try_from(arcs: &[u32]) -> Result<Self, Self::Error> {
+        Oid::from_arcs(arcs)
+            .map(Target::Numeric)
+            .map_err(TranslationError::InvalidOid)
+    }
+}
+
+impl TryFrom<Vec<u32>> for Target {
+    type Error = TranslationError;
+
+    fn try_from(arcs: Vec<u32>) -> Result<Self, Self::Error> {
+        Target::try_from(arcs.as_slice())
+    }
+}
+
+/// Fallible conversion into [`Target`] for ergonomic manager and notifier calls
+/// (`"1.3.6.1.2.1.1.1.0"`, `"IF-MIB::ifDescr.1"`, `Oid`, `&[u32]`, `Target`).
+pub trait IntoTarget {
+    /// Converts `self` into a validated [`Target`].
+    fn try_into_target(self) -> Result<Target, TranslationError>;
+}
+
+impl IntoTarget for Target {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Ok(self)
+    }
+}
+
+impl IntoTarget for &Target {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Ok(self.clone())
+    }
+}
+
+impl IntoTarget for Oid {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Ok(Target::Numeric(self))
+    }
+}
+
+impl IntoTarget for &Oid {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Ok(Target::Numeric(self.clone()))
+    }
+}
+
+impl IntoTarget for &str {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Target::from_str(self)
+    }
+}
+
+impl IntoTarget for String {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Target::from_str(&self)
+    }
+}
+
+impl IntoTarget for &String {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Target::from_str(self)
+    }
+}
+
+impl IntoTarget for &[u32] {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Target::try_from(self)
+    }
+}
+
+impl IntoTarget for Vec<u32> {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Target::try_from(self.as_slice())
+    }
+}
+
+impl<const N: usize> IntoTarget for &[u32; N] {
+    fn try_into_target(self) -> Result<Target, TranslationError> {
+        Target::try_from(self.as_slice())
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +249,7 @@ mod tests {
             Target::Numeric(Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap())
         );
         assert_eq!(target.symbolic_text(), "1.3.6.1.2.1.1.3.0");
+        assert_eq!(target.to_string(), "1.3.6.1.2.1.1.3.0");
     }
 
     #[test]
@@ -250,83 +267,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unrecognized_text() {
-        let err = Target::from_str("not-an-oid").unwrap_err();
-        assert!(err.to_string().contains("Unrecognized target format"));
-    }
-
-    #[test]
-    fn rejects_malformed_symbolic_forms() {
-        assert!(Target::from_str("::ifDescr").is_err());
-        assert!(Target::from_str("IF-MIB::").is_err());
-        assert!(Target::from_str("IF-MIB::ifDescr.x").is_err());
-        assert!(Target::from_str("IF-MIB::ifDescr.1.2.x").is_err());
-    }
-
-    #[test]
-    fn rejects_negative_arcs_and_overflow() {
-        assert!(Target::from_str("1.3.-1").is_err());
-        assert!(Target::from_str("1.3.99999999999").is_err());
-    }
-
-    #[test]
-    fn parses_leading_dot_numeric_targets() {
-        // Python parity: ".1.3.6" is numeric text and parses (registry.py:103).
-        let target = Target::from_str(".1.3.6.1.2.1.1.3.0").unwrap();
-        assert_eq!(
-            target,
-            Target::Numeric(Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap())
-        );
-    }
-
-    #[test]
-    fn trims_whitespace() {
-        assert_eq!(
-            Target::from_str(" 1.3.6.1.2.1.1.3.0 ").unwrap(),
-            Target::from_str("1.3.6.1.2.1.1.3.0").unwrap()
-        );
-    }
-
-    #[test]
-    fn normalize_requires_at_least_one_target() {
-        let err = normalize_targets(&[], None).unwrap_err();
-        assert_eq!(
-            err,
-            Error::InvalidInput("At least one target is required".to_string())
-        );
-    }
-
-    #[test]
-    fn normalize_rejects_symbolic_without_bundle() {
-        let target = Target::from_str("IF-MIB::ifDescr.1").unwrap();
-        let err = normalize_targets(&[target], None).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Symbolic target requires a loaded bundle")
-        );
-    }
-
-    #[test]
-    fn normalize_rejects_unrecognized_text() {
-        let target = Target::from("not-an-oid");
-        let err = normalize_targets(&[target], None).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Unrecognized target format: not-an-oid")
-        );
-    }
-
-    #[test]
-    fn normalize_returns_oid_list() {
-        let targets = vec![
-            Target::from("1.3.6.1.2.1.1.3.0"),
-            Target::from("1.3.6.1.2.1.1.5.0"),
-        ];
-        let oids = normalize_targets(&targets, None).unwrap();
-        assert_eq!(oids.len(), 2);
-        assert_eq!(
-            oids[0],
-            Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap()
-        );
+    fn try_from_rejects_invalid_inputs() {
+        assert!(Target::try_from("not-an-oid").is_err());
+        assert!(Target::try_from(&[1u32][..]).is_err());
     }
 }

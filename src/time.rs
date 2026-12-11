@@ -4,6 +4,7 @@
 //! replacing the monkeypatch surfaces of the Python test suite
 //! (docs/architecture.md §7).
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,20 +42,7 @@ pub trait Rng: Send + Sync {
     fn fill_bytes(&self, buf: &mut [u8]);
 }
 
-/// The production RNG: the OS CSPRNG.
-///
-/// On unix that is `/dev/urandom` (std-only). Other platforms (Windows) have
-/// no std CSPRNG and no new dependency is allowed here, so the fallback
-/// derives bytes from `std::collections::hash_map::RandomState`: the thread's
-/// SipHash keys are drawn once from the OS CSPRNG, each `RandomState::new()`
-/// diversifies them by an internal counter (a std construction, stable since
-/// 2016 and load-bearing for `HashMap`'s own DoS resistance), and each 8-byte
-/// chunk is fed a value from a process-wide atomic counter — so output
-/// *uniqueness* holds without depending on std's key diversification at all.
-/// SipHash-1-3 is not cryptographic-strength; the consumers here (USM salts,
-/// request ids) require uniqueness — salts are transmitted in cleartext — not
-/// unpredictability. A future maintenance pass may swap in the `getrandom`
-/// crate for a single-call CSPRNG on every platform.
+/// The production RNG: the OS CSPRNG via `getrandom`.
 pub struct SystemRng;
 
 impl Rng for SystemRng {
@@ -63,29 +51,79 @@ impl Rng for SystemRng {
     }
 }
 
-/// OS CSPRNG bytes via `/dev/urandom` (unix).
-#[cfg(unix)]
+/// OS CSPRNG bytes via `getrandom` on every platform (no per-call
+/// `/dev/urandom` file opens and no non-CSPRNG fallback).
 fn fill_system_random(buf: &mut [u8]) {
-    use std::io::Read;
-    let mut file =
-        std::fs::File::open("/dev/urandom").expect("SystemRng: /dev/urandom must be readable");
-    file.read_exact(buf)
-        .expect("SystemRng: short read from /dev/urandom");
+    getrandom::fill(buf).expect("SystemRng: OS CSPRNG failed");
 }
 
-/// OS-seeded pseudorandom bytes on platforms without a std CSPRNG (see
-/// [`SystemRng`] for the mechanism and security note).
-#[cfg(not(unix))]
-fn fill_system_random(buf: &mut [u8]) {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
+/// Fast, OS-seeded thread-local PRNG (xorshift64*) for non-secret values such
+/// as request IDs and RFC 3826 AES salts.
+pub struct FastRng;
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    for chunk in buf.chunks_mut(8) {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-        let bits = hasher.finish().to_le_bytes();
-        let len = chunk.len();
-        chunk.copy_from_slice(&bits[..len]);
+impl Rng for FastRng {
+    fn fill_bytes(&self, buf: &mut [u8]) {
+        fill_fast_random(buf);
+    }
+}
+
+/// Fills `buf` from a thread-local xorshift64* generator seeded once per thread
+/// from `getrandom::u64()`.
+pub fn fill_fast_random(buf: &mut [u8]) {
+    thread_local! {
+        static STATE: Cell<u64> = Cell::new({
+            let seed = getrandom::u64().expect("FastRng: OS CSPRNG seed failed");
+            if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed }
+        });
+    }
+
+    STATE.with(|cell| {
+        let mut x = cell.get();
+        for chunk in buf.chunks_mut(8) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let bits = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+            chunk.copy_from_slice(&bits[..chunk.len()]);
+        }
+        cell.set(x);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_clock_monotonic_and_unix_are_sane() {
+        let clock = SystemClock;
+        let t1 = clock.monotonic();
+        let t2 = clock.monotonic();
+        assert!(t2 >= t1);
+        assert!(clock.unix() > 1_700_000_000);
+    }
+
+    #[test]
+    fn system_rng_fills_buffers_non_trivially() {
+        let rng = SystemRng;
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        rng.fill_bytes(&mut a);
+        rng.fill_bytes(&mut b);
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn fast_rng_handles_arbitrary_lengths_including_unaligned() {
+        let rng = FastRng;
+        let mut empty = [];
+        rng.fill_bytes(&mut empty);
+
+        let mut small = [0u8; 3];
+        let mut large = [0u8; 29];
+        rng.fill_bytes(&mut small);
+        rng.fill_bytes(&mut large);
+        assert_ne!(large, [0u8; 29]);
     }
 }

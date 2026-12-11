@@ -16,9 +16,7 @@ use tokio::net::UdpSocket;
 
 use trishul_snmp::codec::message::{SnmpMessage, SnmpVersion, encode_message};
 use trishul_snmp::codec::pdu::{Pdu, PduKind};
-use trishul_snmp::notify::listener::{
-    ListenerConfig, NotificationListener, V3NotificationListener,
-};
+use trishul_snmp::notify::listener::{ListenerAuth, ListenerConfig, NotificationListener};
 use trishul_snmp::notify::replay::DropReason;
 use trishul_snmp::security::usm::V3Config;
 use trishul_snmp::security::usm::{UsmModel, UsmUser};
@@ -42,17 +40,17 @@ fn v2c_message(community: &str, request_id: u32, version: u8, pdu_type: PduKind)
         other => {
             // Unsupported versions cannot round-trip through the codec; build
             // the raw SEQUENCE like the reference's encoder would.
-            let pdu = Pdu {
-                kind: pdu_type,
-                request_id,
-                error_status: 0,
-                error_index: 0,
-                varbinds: vec![VarBind::new(
+            let pdu = Pdu::from_kind(
+                pdu_type,
+                request_id as i32,
+                0,
+                0,
+                vec![VarBind::new(
                     oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]),
                     SnmpValue::Integer(7),
                 )],
-                v1_trap: None,
-            };
+            )
+            .unwrap();
             let message = SnmpMessage {
                 version: SnmpVersion::V2c,
                 community: community.as_bytes().to_vec(),
@@ -68,17 +66,17 @@ fn v2c_message(community: &str, request_id: u32, version: u8, pdu_type: PduKind)
     encode_message(&SnmpMessage {
         version,
         community: community.as_bytes().to_vec(),
-        pdu: Pdu {
-            kind: pdu_type,
-            request_id,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
+        pdu: Pdu::from_kind(
+            pdu_type,
+            request_id as i32,
+            0,
+            0,
+            vec![VarBind::new(
                 oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]),
                 SnmpValue::Integer(7),
             )],
-            v1_trap: None,
-        },
+        )
+        .unwrap(),
     })
     .unwrap()
 }
@@ -126,10 +124,10 @@ async fn recv_event(
 #[tokio::test]
 async fn v2c_listener_receives_trap_event() {
     let listener = NotificationListener::bind(ListenerConfig {
-        host: "127.0.0.1".to_string(),
-        port: 0,
-        communities: Some(vec![b"public".to_vec()]),
-        ..Default::default()
+        auth: ListenerAuth::V2c {
+            communities: Some(vec![b"public".to_vec()]),
+        },
+        ..ListenerConfig::v2c("127.0.0.1", 0)
     })
     .await
     .unwrap();
@@ -159,7 +157,7 @@ async fn v2c_listener_receives_trap_event() {
     assert_eq!(event.varbinds[0].value, SnmpValue::TimeTicks(123));
     assert_eq!(
         event.varbinds[1].value,
-        SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3]))
+        SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3])))
     );
     assert_eq!(
         event.varbinds[2].oid,
@@ -176,10 +174,10 @@ async fn v2c_listener_receives_trap_event() {
 #[tokio::test]
 async fn v2c_listener_acknowledges_informs() {
     let listener = NotificationListener::bind(ListenerConfig {
-        host: "127.0.0.1".to_string(),
-        port: 0,
-        communities: Some(vec![b"public".to_vec()]),
-        ..Default::default()
+        auth: ListenerAuth::V2c {
+            communities: Some(vec![b"public".to_vec()]),
+        },
+        ..ListenerConfig::v2c("127.0.0.1", 0)
     })
     .await
     .unwrap();
@@ -215,23 +213,19 @@ async fn v2c_listener_v1_trap_carries_trap_metadata() {
     let v1_trap = encode_message(&SnmpMessage {
         version: SnmpVersion::V1,
         community: b"public".to_vec(),
-        pdu: Pdu {
-            kind: PduKind::Trap,
-            request_id: 0,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![VarBind::new(
-                oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]),
-                SnmpValue::TimeTicks(10),
-            )],
-            v1_trap: Some(trishul_snmp::codec::pdu::V1TrapFields {
+        pdu: Pdu::v1_trap(
+            trishul_snmp::codec::pdu::V1TrapFields {
                 enterprise: oid(&[1, 3, 6, 1, 4, 1, 999]),
                 agent_addr: "192.0.2.1".parse().unwrap(),
                 generic_trap: 0,
                 specific_trap: 5,
                 timestamp: 10,
-            }),
-        },
+            },
+            vec![VarBind::new(
+                oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]),
+                SnmpValue::TimeTicks(10),
+            )],
+        ),
     })
     .unwrap();
     send_datagrams(addr, &[v1_trap]).await;
@@ -239,23 +233,35 @@ async fn v2c_listener_v1_trap_carries_trap_metadata() {
     let event = recv_event(&listener).await;
     assert_eq!(event.pdu_type, "trap");
     assert_eq!(
-        event.enterprise.as_ref().map(Oid::display).as_deref(),
+        event
+            .v1
+            .as_ref()
+            .map(|v1| &v1.enterprise)
+            .map(Oid::display)
+            .as_deref(),
         Some("1.3.6.1.4.1.999")
     );
-    assert_eq!(event.agent_addr.as_deref(), Some("192.0.2.1"));
-    assert_eq!(event.generic_trap, Some(0));
-    assert_eq!(event.specific_trap, Some(5));
-    assert_eq!(event.timestamp, Some(10));
+    assert_eq!(
+        event
+            .v1
+            .as_ref()
+            .map(|v1| v1.agent_addr.to_string())
+            .as_deref(),
+        Some("192.0.2.1")
+    );
+    assert_eq!(event.v1.as_ref().map(|v1| v1.generic_trap), Some(0));
+    assert_eq!(event.v1.as_ref().map(|v1| v1.specific_trap), Some(5));
+    assert_eq!(event.v1.as_ref().map(|v1| v1.timestamp), Some(10));
     drop(listener);
 }
 
 #[tokio::test]
 async fn v2c_listener_community_allowlist_filters_events() {
     let listener = NotificationListener::bind(ListenerConfig {
-        host: "127.0.0.1".to_string(),
-        port: 0,
-        communities: Some(vec![b"private".to_vec()]),
-        ..Default::default()
+        auth: ListenerAuth::V2c {
+            communities: Some(vec![b"private".to_vec()]),
+        },
+        ..ListenerConfig::v2c("127.0.0.1", 0)
     })
     .await
     .unwrap();
@@ -315,7 +321,9 @@ async fn v2c_listener_drop_totals_reconcile_with_per_reason_counts() {
     let listener = NotificationListener::bind(ListenerConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
-        communities: Some(vec![b"private".to_vec()]),
+        auth: ListenerAuth::V2c {
+            communities: Some(vec![b"private".to_vec()]),
+        },
         clock: FrozenClock::new(1000),
         ..Default::default()
     })
@@ -425,24 +433,21 @@ async fn decode_notification_exposes_metadata_without_source_address() {
     let encoded = encode_message(&SnmpMessage {
         version: SnmpVersion::V2c,
         community: b"public".to_vec(),
-        pdu: Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 42,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![
+        pdu: Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap,
+            42,
+            vec![
                 VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]), SnmpValue::TimeTicks(123)),
                 VarBind::new(
                     oid(&[1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0]),
-                    SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3])),
+                    SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3]))),
                 ),
                 VarBind::new(
                     oid(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 1, 7]),
                     SnmpValue::Integer(7),
                 ),
             ],
-            v1_trap: None,
-        },
+        ),
     })
     .unwrap();
 
@@ -464,14 +469,11 @@ async fn notification_event_helper_rejects_non_notification() {
     let message = SnmpMessage {
         version: SnmpVersion::V2c,
         community: b"public".to_vec(),
-        pdu: Pdu {
-            kind: PduKind::GetRequest,
-            request_id: 8,
-            error_status: 0,
-            error_index: 0,
-            varbinds: Vec::new(),
-            v1_trap: None,
-        },
+        pdu: Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::GetRequest,
+            8,
+            Vec::new(),
+        ),
     };
     let err = trishul_snmp::notify::event::notification_event_from_message(&message, None, None)
         .unwrap_err();
@@ -495,16 +497,16 @@ fn v3_config(
         user,
         context_name: Vec::new(),
         local_engine,
-        bundle: None,
         timeout: Duration::from_secs(1),
         retries: 0,
         clock,
         rng: common::notify::fixture_rng(),
+        key_cache: None,
     }
 }
 
 async fn recv_v3_event(
-    listener: &V3NotificationListener,
+    listener: &NotificationListener,
 ) -> trishul_snmp::notify::event::NotificationEvent {
     listener
         .recv()
@@ -523,11 +525,13 @@ async fn v3_listener_receives_trap_event() {
         let user = make_v3_user(level, "listener");
         let listener_engine = make_local_engine(fill + 1, 7, 111);
         let sender_engine = make_local_engine(fill + 2, 7, 111);
-        let listener = V3NotificationListener::bind(
-            config(FrozenClock::new(1000)),
-            user.clone(),
-            listener_engine.clone(),
-        )
+        let listener = NotificationListener::bind(ListenerConfig {
+            auth: ListenerAuth::V3 {
+                user: user.clone(),
+                local_engine: listener_engine.clone(),
+            },
+            ..config(FrozenClock::new(1000))
+        })
         .await
         .unwrap();
         let port = listener.local_addr().port();
@@ -551,18 +555,30 @@ async fn v3_listener_receives_trap_event() {
         let request_id = send_task.await.unwrap();
 
         assert_eq!(event.community, None);
-        assert_eq!(event.snmp_version.as_deref(), Some("3"));
-        assert_eq!(event.username.as_deref(), Some("listener"));
-        assert_eq!(event.security_level.as_deref(), Some(level));
+        assert_eq!(
+            event.v3.as_ref().map(|v3| v3.snmp_version.as_str()),
+            Some("3")
+        );
+        assert_eq!(
+            event.v3.as_ref().map(|v3| v3.username.as_str()),
+            Some("listener")
+        );
+        assert_eq!(
+            event.v3.as_ref().map(|v3| v3.security_level.as_str()),
+            Some(level)
+        );
         assert_eq!(event.pdu_type, "snmpv2-trap");
         assert_eq!(event.request_id, request_id);
         assert_eq!(event.source_host().as_deref(), Some("127.0.0.1"));
         assert_eq!(
-            event.authoritative_engine_id.as_deref(),
+            event
+                .v3
+                .as_ref()
+                .map(|v3| v3.authoritative_engine_id.as_slice()),
             Some(sender_engine.engine_id.as_slice())
         );
         assert_eq!(
-            event.context_engine_id.as_deref(),
+            event.v3.as_ref().map(|v3| v3.context_engine_id.as_slice()),
             Some(sender_engine.engine_id.as_slice())
         );
         drop(listener);
@@ -574,11 +590,13 @@ async fn v3_listener_acknowledges_authpriv_informs() {
     let user = make_v3_user("authPriv", "listener");
     let listener_engine = make_local_engine(0x44, 13, 456);
     let notifier_engine = make_local_engine(0x45, 2, 33);
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user.clone(),
-        listener_engine.clone(),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user: user.clone(),
+            local_engine: listener_engine.clone(),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let port = listener.local_addr().port();
@@ -602,9 +620,15 @@ async fn v3_listener_acknowledges_authpriv_informs() {
     let response = inform_task.await.unwrap();
 
     assert!(event.is_inform());
-    assert_eq!(event.security_level.as_deref(), Some("authPriv"));
     assert_eq!(
-        event.authoritative_engine_id.as_deref(),
+        event.v3.as_ref().map(|v3| v3.security_level.as_str()),
+        Some("authPriv")
+    );
+    assert_eq!(
+        event
+            .v3
+            .as_ref()
+            .map(|v3| v3.authoritative_engine_id.as_slice()),
         Some(listener_engine.engine_id.as_slice())
     );
     assert_eq!(response.error_status, ErrorStatus::NoError);
@@ -622,11 +646,13 @@ async fn v3_notifier_authpriv_inform_send_full_path_roundtrip() {
     // clock + fixture RNG) keep the exchange deterministic.
     let user = make_passphrase_user();
     let listener_engine = make_local_engine(0x44, 13, 456);
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user.clone(),
-        listener_engine.clone(),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user: user.clone(),
+            local_engine: listener_engine.clone(),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let port = listener.local_addr().port();
@@ -660,7 +686,10 @@ async fn v3_notifier_authpriv_inform_send_full_path_roundtrip() {
     let response = inform_task.await.unwrap();
 
     assert!(event.is_inform());
-    assert_eq!(event.security_level.as_deref(), Some("authPriv"));
+    assert_eq!(
+        event.v3.as_ref().map(|v3| v3.security_level.as_str()),
+        Some("authPriv")
+    );
     assert_eq!(event.uptime, Some(55));
     assert_eq!(
         event.notification_oid.as_ref(),
@@ -701,11 +730,13 @@ async fn v3_notifier_authpriv_trap_send_full_path_roundtrip() {
     // matching varbinds on the wire.
     let user = make_passphrase_user();
     let notifier_engine = make_local_engine(0x46, 3, 222);
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user.clone(),
-        make_local_engine(0x44, 13, 456),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user: user.clone(),
+            local_engine: make_local_engine(0x44, 13, 456),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let port = listener.local_addr().port();
@@ -733,7 +764,10 @@ async fn v3_notifier_authpriv_trap_send_full_path_roundtrip() {
     let request_id = send_task.await.unwrap();
 
     assert_eq!(event.pdu_type, "snmpv2-trap");
-    assert_eq!(event.security_level.as_deref(), Some("authPriv"));
+    assert_eq!(
+        event.v3.as_ref().map(|v3| v3.security_level.as_str()),
+        Some("authPriv")
+    );
     assert_eq!(event.request_id, request_id);
     assert_eq!(event.uptime, Some(55));
     let extras_received: Vec<&VarBind> = event
@@ -788,7 +822,7 @@ async fn v3_listener_skips_wrong_user_and_bad_auth() {
             engine_boots: p.engine_boots,
             engine_time: p.engine_time,
             username: p.username.clone(),
-            auth_params: vec![0u8; 16],
+            auth_params: vec![0u8; p.auth_params.len()],
             priv_params: p.priv_params.clone(),
         };
         trishul_snmp::codec::v3::encode_v3_message(
@@ -817,11 +851,13 @@ async fn v3_listener_skips_wrong_user_and_bad_auth() {
     let offset = view.auth_params_offset;
     bad_auth[offset] ^= 0xFF;
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        make_local_engine(0x56, 7, 111),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: make_local_engine(0x56, 7, 111),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -857,11 +893,13 @@ async fn v3_listener_responds_to_discovery_probe() {
         None,
     );
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        listener_engine.clone(),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: listener_engine.clone(),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -898,11 +936,13 @@ async fn v3_listener_drops_replayed_authpriv_trap() {
         None,
     );
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        make_local_engine(0x43, 7, 111),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: make_local_engine(0x43, 7, 111),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -935,11 +975,13 @@ async fn v3_listener_accepts_distinct_salts_with_advancing_time() {
         None,
     );
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        make_local_engine(0x52, 7, 111),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: make_local_engine(0x52, 7, 111),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -977,11 +1019,13 @@ async fn v3_listener_drops_out_of_window_time() {
         None,
     );
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        make_local_engine(0x62, 7, 111),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: make_local_engine(0x62, 7, 111),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -1013,11 +1057,13 @@ async fn v3_listener_accepts_higher_boots_reboot() {
         None,
     );
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        make_local_engine(0x72, 7, 111),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: make_local_engine(0x72, 7, 111),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -1031,43 +1077,58 @@ async fn v3_listener_accepts_higher_boots_reboot() {
 }
 
 #[tokio::test]
-async fn v3_listener_does_not_ack_replayed_inform() {
+async fn v3_listener_rejects_out_of_window_inform_with_report() {
+    // RFC 3414 §3.2.7a: InformRequest timeliness is validated against the
+    // listener's local (engine_boots, engine_time) ±150 s window. Out-of-window
+    // informs are rejected with an authNoPriv usmStatsNotInTimeWindows REPORT
+    // rather than an inform ack.
     let user = make_v3_user("authPriv", "listener");
     let receiver_engine = make_local_engine(0x81, 13, 456);
-    let replayed = make_raw_notification(
+    let out_of_window = make_raw_notification(
         &user,
         PduKind::InformRequest,
         51,
         None,
-        Some(receiver_engine.clone()),
+        Some(make_local_engine(0x81, 13, 100)),
     );
     let fresh = make_raw_notification(
         &user,
         PduKind::InformRequest,
         52,
         None,
-        Some(make_local_engine(0x81, 13, 457)),
+        Some(receiver_engine.clone()),
     );
 
-    let listener =
-        V3NotificationListener::bind(config(FrozenClock::new(1000)), user, receiver_engine)
-            .await
-            .unwrap();
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: receiver_engine,
+        },
+        ..config(FrozenClock::new(1000))
+    })
+    .await
+    .unwrap();
     let addr = listener.local_addr();
-    let socket = send_datagrams(addr, &[replayed.clone(), replayed, fresh]).await;
+    let socket = send_datagrams(addr, &[out_of_window, fresh]).await;
 
     let first = recv_v3_event(&listener).await;
-    let second = recv_v3_event(&listener).await;
-    assert_eq!(first.request_id, 51);
-    assert_eq!(second.request_id, 52);
-    // Exactly one ack per accepted inform; the replayed one gets none.
-    let _ack1 = recv_datagram(&socket).await;
-    let _ack2 = recv_datagram(&socket).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut [0u8; 16]))
-            .await
-            .is_err(),
-        "no third ack"
+    assert_eq!(first.request_id, 52);
+    // First reply is a REPORT (usmStatsNotInTimeWindows) at authNoPriv, second is the Inform RESPONSE.
+    let report = recv_datagram(&socket).await;
+    let report_view = trishul_snmp::codec::v3::decode_v3_message(&report).unwrap();
+    assert_eq!(
+        report_view.msg_flags & trishul_snmp::codec::v3::MSG_FLAG_PRIV,
+        0
+    );
+    let (_, _, report_pdu) =
+        trishul_snmp::codec::v3::decode_scoped_pdu(&report_view.msg_data_bytes).unwrap();
+    assert_eq!(report_pdu.kind(), PduKind::Report);
+    assert_eq!(report_pdu.request_id(), 51);
+    let ack = recv_datagram(&socket).await;
+    let ack_view = trishul_snmp::codec::v3::decode_v3_message(&ack).unwrap();
+    assert_ne!(
+        ack_view.msg_flags & trishul_snmp::codec::v3::MSG_FLAG_PRIV,
+        0
     );
     drop(listener);
 }
@@ -1090,11 +1151,13 @@ async fn v3_listener_counts_replay_drops_under_shared_taxonomy() {
         None,
     );
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        make_local_engine(0x92, 7, 111),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: make_local_engine(0x92, 7, 111),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -1134,11 +1197,13 @@ async fn v3_listener_counts_decode_and_auth_drops() {
         None,
     );
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        make_local_engine(0x96, 7, 111),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: make_local_engine(0x96, 7, 111),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -1172,11 +1237,13 @@ async fn v3_listener_drops_matching_user_non_notification() {
     );
     let valid = make_raw_notification(&user, PduKind::SnmpV2Trap, 6, Some(peer_engine), None);
 
-    let listener = V3NotificationListener::bind(
-        config(FrozenClock::new(1000)),
-        user,
-        make_local_engine(0x48, 7, 111),
-    )
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user,
+            local_engine: make_local_engine(0x47, 7, 111),
+        },
+        ..config(FrozenClock::new(1000))
+    })
     .await
     .unwrap();
     let addr = listener.local_addr();
@@ -1204,10 +1271,15 @@ async fn v3_listener_discovery_report_engine_time_advances() {
     );
     let probe = probe_model.build_discovery_probe().unwrap();
 
-    let listener =
-        V3NotificationListener::bind(config(Arc::clone(&clock)), user.clone(), listener_engine)
-            .await
-            .unwrap();
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user: user.clone(),
+            local_engine: listener_engine,
+        },
+        ..config(Arc::clone(&clock))
+    })
+    .await
+    .unwrap();
     let addr = listener.local_addr();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
@@ -1220,7 +1292,7 @@ async fn v3_listener_discovery_report_engine_time_advances() {
         let trap = make_raw_notification(
             &user,
             PduKind::SnmpV2Trap,
-            request_id,
+            request_id as i32,
             Some(make_local_engine(0x50 + request_id as u8, 7, 111)),
             None,
         );
@@ -1243,21 +1315,26 @@ async fn v3_listener_inform_response_engine_time_advances() {
     let listener_engine = make_local_engine(0x61, 7, 100);
     let clock = FrozenClock::new(1000);
 
-    let listener =
-        V3NotificationListener::bind(config(Arc::clone(&clock)), user.clone(), listener_engine)
-            .await
-            .unwrap();
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user: user.clone(),
+            local_engine: listener_engine,
+        },
+        ..config(Arc::clone(&clock))
+    })
+    .await
+    .unwrap();
     let addr = listener.local_addr();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
     let mut ack_times = Vec::new();
-    for request_id in 1..=3u32 {
+    for (request_id, engine_time) in [(1u32, 100u32), (2, 249), (3, 251)] {
         let inform = make_raw_notification(
             &user,
             PduKind::InformRequest,
-            request_id,
+            request_id as i32,
             None,
-            Some(make_local_engine(0x70 + request_id as u8, 7, 111)),
+            Some(make_local_engine(0x61, 7, engine_time)),
         );
         socket.send_to(&inform, addr).await.unwrap();
         let ack = recv_datagram(&socket).await;
@@ -1283,10 +1360,15 @@ async fn v3_listener_accepts_advancing_trap_engine_time() {
     let listener_engine = make_local_engine(0x21, 7, 100);
     let notifier_engine = make_local_engine(0x22, 7, 100);
 
-    let listener =
-        V3NotificationListener::bind(config(Arc::clone(&clock)), user.clone(), listener_engine)
-            .await
-            .unwrap();
+    let listener = NotificationListener::bind(ListenerConfig {
+        auth: ListenerAuth::V3 {
+            user: user.clone(),
+            local_engine: listener_engine,
+        },
+        ..config(Arc::clone(&clock))
+    })
+    .await
+    .unwrap();
     let port = listener.local_addr().port();
     let notifier = Arc::new(
         trishul_snmp::notify::sender::Notifier::connect_v3(v3_config(
@@ -1342,24 +1424,21 @@ async fn to_dict_is_json_serializable_without_bundle() {
     let message = SnmpMessage {
         version: SnmpVersion::V2c,
         community: b"public".to_vec(),
-        pdu: Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 42,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![
+        pdu: Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap,
+            42,
+            vec![
                 VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]), SnmpValue::TimeTicks(123)),
                 VarBind::new(
                     oid(&[1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0]),
-                    SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3])),
+                    SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3]))),
                 ),
                 VarBind::new(
                     oid(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 1, 7]),
                     SnmpValue::Integer(7),
                 ),
             ],
-            v1_trap: None,
-        },
+        ),
     };
     let event = trishul_snmp::notify::event::notification_event_from_message(
         &message,
@@ -1392,20 +1471,17 @@ async fn to_dict_varbind_fields() {
     let message = SnmpMessage {
         version: SnmpVersion::V2c,
         community: b"public".to_vec(),
-        pdu: Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 42,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![
+        pdu: Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap,
+            42,
+            vec![
                 VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]), SnmpValue::TimeTicks(123)),
                 VarBind::new(
                     oid(&[1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0]),
-                    SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3])),
+                    SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3]))),
                 ),
             ],
-            v1_trap: None,
-        },
+        ),
     };
     let event =
         trishul_snmp::notify::event::notification_event_from_message(&message, None, None).unwrap();
@@ -1424,14 +1500,11 @@ async fn to_dict_with_no_source_address() {
     let message = SnmpMessage {
         version: SnmpVersion::V2c,
         community: b"mgmt".to_vec(),
-        pdu: Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 1,
-            error_status: 0,
-            error_index: 0,
-            varbinds: Vec::new(),
-            v1_trap: None,
-        },
+        pdu: Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap,
+            1,
+            Vec::new(),
+        ),
     };
     let event =
         trishul_snmp::notify::event::notification_event_from_message(&message, None, None).unwrap();
@@ -1456,14 +1529,11 @@ async fn to_dict_v3_fields_are_json_safe() {
         common::notify::fixture_rng(),
     );
     let raw = model
-        .wrap_pdu(&Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 77,
-            error_status: 0,
-            error_index: 0,
-            varbinds: Vec::new(),
-            v1_trap: None,
-        })
+        .wrap_pdu(&Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap,
+            77,
+            Vec::new(),
+        ))
         .unwrap();
 
     let d = trishul_snmp::notify::event::decode_notification(
@@ -1500,24 +1570,21 @@ fn trap_message_with_bundle_varbinds() -> SnmpMessage {
     SnmpMessage {
         version: SnmpVersion::V2c,
         community: b"public".to_vec(),
-        pdu: Pdu {
-            kind: PduKind::SnmpV2Trap,
-            request_id: 42,
-            error_status: 0,
-            error_index: 0,
-            varbinds: vec![
+        pdu: Pdu::standard(
+            trishul_snmp::codec::pdu::StandardPduKind::SnmpV2Trap,
+            42,
+            vec![
                 VarBind::new(oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]), SnmpValue::TimeTicks(123)),
                 VarBind::new(
                     oid(&[1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0]),
-                    SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3])),
+                    SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3]))),
                 ),
                 VarBind::new(
                     oid(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 1, 7]),
                     SnmpValue::Integer(7),
                 ),
             ],
-            v1_trap: None,
-        },
+        ),
     }
 }
 
@@ -1569,8 +1636,10 @@ async fn v2c_listener_receives_symbolic_trap_with_bundle() {
     let listener = NotificationListener::bind(ListenerConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
-        communities: Some(vec![b"public".to_vec()]),
-        bundle: Some(Arc::clone(&bundle)),
+        auth: ListenerAuth::V2c {
+            communities: Some(vec![b"public".to_vec()]),
+        },
+        bundle: Some((*bundle).clone()),
         ..Default::default()
     })
     .await
@@ -1578,18 +1647,18 @@ async fn v2c_listener_receives_symbolic_trap_with_bundle() {
     let port = listener.local_addr().port();
 
     let notifier = trishul_snmp::notify::sender::Notifier::connect_v2c(
-        trishul_snmp::security::community::CommunityConfig {
+        trishul_snmp::notify::V2cNotifierConfig {
             host: "127.0.0.1".to_string(),
             port,
             community: "public".to_string(),
-            bundle: Some(Arc::clone(&bundle)),
             timeout: Duration::from_millis(200),
             retries: 0,
             ..Default::default()
         },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_bundle((*bundle).clone());
     let varbinds = vec![(
         trishul_snmp::target::Target::from_str("NOTIF-MIB::ifIndex.7").unwrap(),
         SnmpValue::Integer(7),
@@ -1605,10 +1674,10 @@ async fn v2c_listener_receives_symbolic_trap_with_bundle() {
     send_task.await.unwrap();
 
     assert_eq!(
-        event.varbinds[2].display_name.as_deref(),
+        event.varbinds[2].display_name(),
         Some("NOTIF-MIB::ifIndex.7")
     );
-    assert_eq!(event.varbinds[2].display_value.as_deref(), Some("7"));
+    assert_eq!(event.varbinds[2].display_value(), Some("7"));
     assert_eq!(
         event.notification_name.as_deref(),
         Some("NOTIF-MIB::linkDown")

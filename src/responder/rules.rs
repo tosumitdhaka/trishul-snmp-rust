@@ -1,10 +1,4 @@
-//! Simulation rules (← rules.py)
-//!
-//! Dynamic OID value rules for the responder's object sources. Rules are
-//! `Send + Sync` (shared behind the responder's source) and take their
-//! time/randomness from the injected [`Clock`]/[`Rng`] seams (§7) instead of
-//! Python's global `time`/`random` — the reference's monkeypatch surfaces
-//! (`rule._start`, `random.randint`) become controllable inputs.
+//! Dynamic OID value simulation rules for the responder's object sources.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,34 +7,23 @@ use crate::error::Error;
 use crate::time::{Clock, Rng};
 use crate::types::value::SnmpValue;
 
-/// Protocol for dynamic OID value simulation rules (← rules.py:37–44).
-///
-/// Interior state uses atomics or a mutex so a rule can be shared across
-/// awaits; [`ObjectValue::Rule`](crate::responder::sources::ObjectValue::Rule)
-/// stores one behind a trait object.
+/// Protocol for dynamic OID value simulation rules.
 pub trait SimulationRule: Send + Sync {
     /// Return the current simulated value.
     fn get_value(&self) -> SnmpValue;
 }
 
-/// The value type (and wire modulus) of a [`CounterRule`]
-/// (← rules.py:_wire_modulus: Counter32Value | Counter64Value).
+/// The value type (and wire modulus) of a [`CounterRule`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CounterValueType {
-    /// Counter32 — wraps at 2**32 (the reference default).
+    /// Counter32 — wraps at 2**32.
     #[default]
     Counter32,
     /// Counter64 — wraps at 2**64.
     Counter64,
 }
 
-/// Monotonically increasing counter, incremented on each read
-/// (← rules.py:46–82).
-///
-/// Values wrap at the wire modulus of the configured value type so a
-/// long-running simulation never produces a value that cannot be encoded on
-/// the wire: a Counter32 at `2**32 - 1` wraps to `0` on the next read, and a
-/// Counter64 wraps at `2**64`.
+/// Monotonically increasing counter, incremented on each read.
 pub struct CounterRule {
     current: AtomicU64,
     increment: u64,
@@ -50,16 +33,8 @@ pub struct CounterRule {
 
 impl CounterRule {
     /// Creates a counter.
-    ///
-    /// The reference rejects negative `start`/`increment` with a `ValueError`;
-    /// both are `u64` here so the negative cases are unrepresentable, and a
-    /// `start` at or beyond the wire modulus is rejected exactly as the
-    /// reference does (rules.py:62–75).
     pub fn new(start: u64, increment: u64, value_type: CounterValueType) -> Result<Self, Error> {
         let modulus = match value_type {
-            // Counter64 wraps via wrapping arithmetic (2**64 is not
-            // representable in u64; `%= 2**64` is a no-op on an already
-            // wrapped value).
             CounterValueType::Counter64 => None,
             CounterValueType::Counter32 => Some(1 << 32),
         };
@@ -78,11 +53,7 @@ impl CounterRule {
         })
     }
 
-    /// The current counter value, then advance (← rules.py:77–82).
-    ///
-    /// The load→advance→store runs as a `compare_exchange` loop so concurrent
-    /// readers can never observe a duplicate value (a plain load/store pair
-    /// would let two readers return the same counter value).
+    /// The current counter value, then advance.
     #[must_use]
     pub fn get_value(&self) -> SnmpValue {
         let mut current = self.current.load(Ordering::Relaxed);
@@ -118,22 +89,17 @@ impl SimulationRule for CounterRule {
     }
 }
 
-/// The value type of a [`RandomNumericRule`] (← rules.py:85–101;
-/// `Gauge32Value` default, `IntegerValue` exercised by the reference tests).
+/// The value type of a [`RandomNumericRule`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RandomValueType {
-    /// Gauge32 (the reference default).
+    /// Gauge32.
     #[default]
     Gauge32,
-    /// Integer32.
+    /// Integer32 (clamped to `i32::MAX` if drawn above `i32::MAX`).
     Integer,
 }
 
-/// Random integer in a range, re-sampled on each read
-/// (← rules.py:85–101).
-///
-/// The reference samples Python's global `random`; the injected [`Rng`] seam
-/// keeps the rule deterministic in tests.
+/// Random integer in a range, re-sampled on each read.
 pub struct RandomNumericRule {
     min: u64,
     span: u64,
@@ -142,14 +108,7 @@ pub struct RandomNumericRule {
 }
 
 impl RandomNumericRule {
-    /// Creates a rule drawing from `min..=max` (inclusive, as
-    /// `random.randint`).
-    ///
-    /// The reference raises `ValueError` when `max < min` (Python's
-    /// `random.randint` rejects an empty range); here the span saturates to a
-    /// single value, so an inverted range always returns `min` — a documented
-    /// deviation (docs/architecture.md §8), outside the reference's tested
-    /// surface.
+    /// Creates a rule drawing from `min..=max` (inclusive).
     #[must_use]
     pub fn new(min: u64, max: u64, value_type: RandomValueType, rng: Arc<dyn Rng>) -> Self {
         Self {
@@ -160,16 +119,18 @@ impl RandomNumericRule {
         }
     }
 
-    /// Draws one value (← rules.py:99–100).
+    /// Draws one value.
     #[must_use]
     pub fn get_value(&self) -> SnmpValue {
         let mut buf = [0u8; 8];
         self.rng.fill_bytes(&mut buf);
         let draw = u64::from_be_bytes(buf) % self.span;
-        let value = self.min + draw;
+        let value = self.min.saturating_add(draw);
         match self.value_type {
             RandomValueType::Gauge32 => SnmpValue::Gauge32(value as u32),
-            RandomValueType::Integer => SnmpValue::Integer(value as i64),
+            RandomValueType::Integer => {
+                SnmpValue::Integer(i32::try_from(value).unwrap_or(i32::MAX))
+            }
         }
     }
 }
@@ -180,12 +141,7 @@ impl SimulationRule for RandomNumericRule {
     }
 }
 
-/// Auto-incrementing timeticks (centiseconds) since construction
-/// (← rules.py:103–115).
-///
-/// The value wraps at the TimeTicks wire modulus (`2**32`) so a long-running
-/// simulation never produces an unencodable value. Elapsed time comes from
-/// the injected [`Clock`].
+/// Auto-incrementing timeticks (centiseconds) since construction.
 pub struct UptimeRule {
     start: std::time::Duration,
     clock: Arc<dyn Clock>,
@@ -201,8 +157,7 @@ impl UptimeRule {
         }
     }
 
-    /// The elapsed centiseconds since construction, wrapped at 2**32
-    /// (← rules.py:113–115).
+    /// The elapsed centiseconds since construction, wrapped at 2**32.
     #[must_use]
     pub fn get_value(&self) -> SnmpValue {
         let elapsed_cs = self
@@ -221,18 +176,19 @@ impl SimulationRule for UptimeRule {
     }
 }
 
-/// The value type of a [`TimestampRule`] (← rules.py:118–130;
-/// `IntegerValue` default, `Counter32Value` exercised by the reference tests).
+/// The value type of a [`TimestampRule`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TimestampValueType {
-    /// Integer32 (the reference default).
+    /// Integer32 (saturated at `i32::MAX` after Y2038).
     #[default]
     Integer,
-    /// Counter32.
+    /// Counter32 (wrapping at 2**32).
     Counter32,
+    /// Counter64 (full 64-bit Unix timestamp).
+    Counter64,
 }
 
-/// Current Unix epoch time as a scalar value (← rules.py:118–130).
+/// Current Unix epoch time as a scalar value.
 pub struct TimestampRule {
     clock: Arc<dyn Clock>,
     value_type: TimestampValueType,
@@ -245,13 +201,16 @@ impl TimestampRule {
         Self { clock, value_type }
     }
 
-    /// The current Unix epoch time (← rules.py:128–129).
+    /// The current Unix epoch time.
     #[must_use]
     pub fn get_value(&self) -> SnmpValue {
         let unix = self.clock.unix();
         match self.value_type {
-            TimestampValueType::Integer => SnmpValue::Integer(unix as i64),
+            TimestampValueType::Integer => {
+                SnmpValue::Integer(i32::try_from(unix).unwrap_or(i32::MAX))
+            }
             TimestampValueType::Counter32 => SnmpValue::Counter32(unix as u32),
+            TimestampValueType::Counter64 => SnmpValue::Counter64(unix),
         }
     }
 }
@@ -259,5 +218,78 @@ impl TimestampRule {
 impl SimulationRule for TimestampRule {
     fn get_value(&self) -> SnmpValue {
         TimestampRule::get_value(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use super::*;
+
+    struct FixedClock {
+        monotonic: Mutex<Duration>,
+        unix: Mutex<u64>,
+    }
+
+    impl Clock for FixedClock {
+        fn monotonic(&self) -> Duration {
+            *self.monotonic.lock().unwrap()
+        }
+        fn unix(&self) -> u64 {
+            *self.unix.lock().unwrap()
+        }
+    }
+
+    struct ZeroRng;
+    impl Rng for ZeroRng {
+        fn fill_bytes(&self, buf: &mut [u8]) {
+            buf.fill(0);
+        }
+    }
+
+    #[test]
+    fn counter_rule_increments_and_wraps() {
+        let rule =
+            CounterRule::new(u64::from(u32::MAX) - 1, 2, CounterValueType::Counter32).unwrap();
+        assert_eq!(rule.get_value(), SnmpValue::Counter32(u32::MAX - 1));
+        assert_eq!(rule.get_value(), SnmpValue::Counter32(0));
+        assert_eq!(rule.get_value(), SnmpValue::Counter32(2));
+
+        let zero_inc = CounterRule::new(0, 0, CounterValueType::Counter32).unwrap();
+        assert_eq!(zero_inc.get_value(), SnmpValue::Counter32(0));
+        assert!(CounterRule::new(u64::from(u32::MAX) + 1, 1, CounterValueType::Counter32).is_err());
+    }
+
+    #[test]
+    fn random_numeric_rule_respects_bounds_and_types() {
+        let rng: Arc<dyn Rng> = Arc::new(ZeroRng);
+        let r = RandomNumericRule::new(10, 20, RandomValueType::Gauge32, Arc::clone(&rng));
+        assert_eq!(r.get_value(), SnmpValue::Gauge32(10));
+
+        let inverted = RandomNumericRule::new(30, 10, RandomValueType::Integer, rng);
+        assert_eq!(inverted.get_value(), SnmpValue::Integer(30));
+    }
+
+    #[test]
+    fn uptime_and_timestamp_rules_read_clock() {
+        let clock = Arc::new(FixedClock {
+            monotonic: Mutex::new(Duration::from_secs(5)),
+            unix: Mutex::new(3_000_000_000),
+        });
+        let uptime = UptimeRule::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        assert_eq!(uptime.get_value(), SnmpValue::TimeTicks(0));
+        *clock.monotonic.lock().unwrap() = Duration::from_secs(7);
+        assert_eq!(uptime.get_value(), SnmpValue::TimeTicks(200));
+
+        let ts_i32 = TimestampRule::new(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            TimestampValueType::Integer,
+        );
+        assert_eq!(ts_i32.get_value(), SnmpValue::Integer(i32::MAX));
+
+        let ts_c64 = TimestampRule::new(clock, TimestampValueType::Counter64);
+        assert_eq!(ts_c64.get_value(), SnmpValue::Counter64(3_000_000_000));
     }
 }

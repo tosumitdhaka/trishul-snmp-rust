@@ -21,18 +21,15 @@ fn engine_id() -> Vec<u8> {
     ]
 }
 
-fn get_pdu(request_id: u32) -> Pdu {
-    Pdu {
-        kind: PduKind::GetRequest,
+fn get_pdu(request_id: i32) -> Pdu {
+    Pdu::standard(
+        trishul_snmp::codec::pdu::StandardPduKind::GetRequest,
         request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![VarBind::new(
+        vec![VarBind::new(
             Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
             SnmpValue::Null,
         )],
-        v1_trap: None,
-    }
+    )
 }
 
 fn usm(auth: &[u8], priv_params: &[u8]) -> UsmSecurityParameters {
@@ -103,11 +100,11 @@ fn scoped_pdu_roundtrip_basic() {
     let (dec_engine, dec_ctx, dec_pdu) = decode_scoped_pdu(&encoded).unwrap();
     assert_eq!(dec_engine, engine_id());
     assert!(dec_ctx.is_empty());
-    assert_eq!(dec_pdu.kind, PduKind::GetRequest);
-    assert_eq!(dec_pdu.request_id, 1);
-    assert_eq!(dec_pdu.varbinds[0].value, SnmpValue::Null);
+    assert_eq!(dec_pdu.kind(), PduKind::GetRequest);
+    assert_eq!(dec_pdu.request_id(), 1);
+    assert_eq!(dec_pdu.varbinds()[0].value, SnmpValue::Null);
     assert_eq!(
-        dec_pdu.varbinds[0].oid,
+        dec_pdu.varbinds()[0].oid,
         Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap()
     );
 }
@@ -120,7 +117,7 @@ fn scoped_pdu_roundtrip_with_context_name() {
     let (dec_engine, dec_ctx, dec_pdu) = decode_scoped_pdu(&encoded).unwrap();
     assert_eq!(dec_engine, engine_id());
     assert_eq!(dec_ctx, context);
-    assert_eq!(dec_pdu.request_id, 9);
+    assert_eq!(dec_pdu.request_id(), 9);
 }
 
 // ── V3Message roundtrips ────────────────────────────────────────────────────
@@ -277,7 +274,7 @@ fn decode_v3_message_priv_set_but_sequence_msgdata_raises() {
     let params = usm(&[], &[]);
     // PRIV set, but msgData is a ScopedPDU SEQUENCE.
     let scoped = encode_scoped_pdu(&params.engine_id, b"", &get_pdu(1)).unwrap();
-    let raw = encode_v3_message(1, 65507, MSG_FLAG_PRIV, &params, &scoped).unwrap();
+    let raw = encode_v3_message(1, 65507, MSG_FLAG_AUTH | MSG_FLAG_PRIV, &params, &scoped).unwrap();
     let err = decode_v3_message(&raw).unwrap_err();
     assert!(
         err.to_string()
@@ -296,4 +293,56 @@ fn decode_v3_message_priv_clear_but_octet_string_msgdata_raises() {
         err.to_string()
             .contains("Expected msgData as ScopedPDU SEQUENCE")
     );
+}
+
+#[test]
+fn decode_v3_message_rejects_priv_without_auth_and_header_bounds() {
+    let params = usm(&[], &[]);
+    let scoped = encode_scoped_pdu(&params.engine_id, b"", &get_pdu(1)).unwrap();
+
+    // priv without auth
+    let bad_flags = encode_v3_message(1, 65507, MSG_FLAG_PRIV, &params, &scoped).unwrap();
+    assert!(decode_v3_message(&bad_flags).is_err());
+
+    // msgID > 2_147_483_647
+    let bad_msgid =
+        encode_v3_message(2_147_483_648, 65507, MSG_FLAG_REPORTABLE, &params, &scoped).unwrap();
+    assert!(decode_v3_message(&bad_msgid).is_err());
+
+    // msgMaxSize < 484
+    let small_max = encode_v3_message(1, 483, MSG_FLAG_REPORTABLE, &params, &scoped).unwrap();
+    assert!(decode_v3_message(&small_max).is_err());
+
+    // msgMaxSize > 2_147_483_647
+    let big_max =
+        encode_v3_message(1, 2_147_483_648, MSG_FLAG_REPORTABLE, &params, &scoped).unwrap();
+    assert!(decode_v3_message(&big_max).is_err());
+
+    // engine_boots > 2_147_483_647
+    let mut bad_boots_params = params.clone();
+    bad_boots_params.engine_boots = 2_147_483_648;
+    let bad_boots =
+        encode_v3_message(1, 65507, MSG_FLAG_REPORTABLE, &bad_boots_params, &scoped).unwrap();
+    assert!(decode_v3_message(&bad_boots).is_err());
+
+    // engine_time > 2_147_483_647
+    let mut bad_time_params = params;
+    bad_time_params.engine_time = 2_147_483_648;
+    let bad_time =
+        encode_v3_message(1, 65507, MSG_FLAG_REPORTABLE, &bad_time_params, &scoped).unwrap();
+    assert!(decode_v3_message(&bad_time).is_err());
+}
+
+#[test]
+fn stamp_auth_rejects_short_auth_params_without_panicking() {
+    let params = usm(&[0u8; 4], &[]);
+    let scoped = encode_scoped_pdu(&params.engine_id, b"", &get_pdu(1)).unwrap();
+    let raw = encode_v3_message(1, 65507, MSG_FLAG_AUTH, &params, &scoped).unwrap();
+    let err = trishul_snmp::security::usm::auth::stamp_auth(
+        &raw,
+        &[0x11u8; 32],
+        trishul_snmp::security::usm::kdf::AuthProtocol::Sha256,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("auth_params length"), "{err}");
 }

@@ -56,21 +56,21 @@ async fn v2c_send_trap_roundtrip_and_message_shape() {
     let message = decode_message(&received[0]).unwrap();
     assert_eq!(message.version, SnmpVersion::V2c);
     assert_eq!(message.community, b"public");
-    assert_eq!(message.pdu.kind, PduKind::SnmpV2Trap);
-    assert_eq!(message.pdu.varbinds.len(), 4);
-    assert_eq!(message.pdu.varbinds[0].oid, sys_uptime_instance());
-    assert_eq!(message.pdu.varbinds[0].value, SnmpValue::TimeTicks(123));
-    assert_eq!(message.pdu.varbinds[1].oid, snmp_trap_oid_instance());
+    assert_eq!(message.pdu.kind(), PduKind::SnmpV2Trap);
+    assert_eq!(message.pdu.varbinds().len(), 4);
+    assert_eq!(message.pdu.varbinds()[0].oid, sys_uptime_instance());
+    assert_eq!(message.pdu.varbinds()[0].value, SnmpValue::TimeTicks(123));
+    assert_eq!(message.pdu.varbinds()[1].oid, snmp_trap_oid_instance());
     assert_eq!(
-        message.pdu.varbinds[1].value,
-        SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 1]))
+        message.pdu.varbinds()[1].value,
+        SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 1])))
     );
     assert_eq!(
-        message.pdu.varbinds[2].oid,
+        message.pdu.varbinds()[2].oid,
         oid(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 1, 7])
     );
     assert_eq!(
-        message.pdu.varbinds[3].oid,
+        message.pdu.varbinds()[3].oid,
         oid(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 8])
     );
     agent.stop();
@@ -92,7 +92,11 @@ async fn v2c_send_trap_leaves_no_reserved_request_ids() {
             .unwrap();
     }
     assert!(
-        notifier.session.dispatcher.issued_request_ids().is_empty(),
+        notifier
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty(),
         "every trap released its request id"
     );
     agent.stop();
@@ -115,7 +119,7 @@ async fn v2c_send_trap_applies_explicit_sys_uptime_and_trap_oid() {
         ),
         (
             varbind_target(&[1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0]),
-            SnmpValue::ObjectIdentifier(explicit_trap_oid.clone()),
+            SnmpValue::ObjectIdentifier(Box::new(explicit_trap_oid.clone())),
         ),
     ];
     let _ = notifier
@@ -124,12 +128,12 @@ async fn v2c_send_trap_applies_explicit_sys_uptime_and_trap_oid() {
         .unwrap();
     wait_for_datagrams(&agent, 1).await;
     let message = decode_message(&agent.received()[0]).unwrap();
-    assert_eq!(message.pdu.varbinds[0].value, SnmpValue::TimeTicks(999));
+    assert_eq!(message.pdu.varbinds()[0].value, SnmpValue::TimeTicks(999));
     assert_eq!(
-        message.pdu.varbinds[1].value,
-        SnmpValue::ObjectIdentifier(explicit_trap_oid)
+        message.pdu.varbinds()[1].value,
+        SnmpValue::ObjectIdentifier(Box::new(explicit_trap_oid))
     );
-    assert_eq!(message.pdu.varbinds.len(), 2);
+    assert_eq!(message.pdu.varbinds().len(), 2);
     agent.stop();
 }
 
@@ -161,14 +165,22 @@ async fn v1_send_trap_roundtrip() {
     assert_eq!(received.len(), 1);
     let message = decode_message(&received[0]).unwrap();
     assert_eq!(message.version, SnmpVersion::V1);
-    assert_eq!(message.pdu.kind, PduKind::Trap);
-    let trap = message.pdu.v1_trap.as_ref().unwrap();
+    assert_eq!(message.pdu.kind(), PduKind::Trap);
+    let trishul_snmp::codec::pdu::Pdu::V1Trap {
+        fields: ref trap, ..
+    } = message.pdu
+    else {
+        panic!("expected V1Trap")
+    };
     assert_eq!(trap.enterprise, oid(&[1, 3, 6, 1, 4, 1, 999]));
     assert_eq!(trap.agent_addr.to_string(), "192.0.2.1");
     assert_eq!(trap.generic_trap, 0);
     assert_eq!(trap.specific_trap, 5);
     assert_eq!(trap.timestamp, 654321);
-    assert_eq!(message.pdu.varbinds[0].value, SnmpValue::TimeTicks(654321));
+    assert_eq!(
+        message.pdu.varbinds()[0].value,
+        SnmpValue::TimeTicks(654321)
+    );
     agent.stop();
 }
 
@@ -186,7 +198,12 @@ async fn v1_send_trap_default_spec_uses_enterprise_specific() {
     assert_eq!(effective, 0);
     wait_for_datagrams(&agent, 1).await;
     let message = decode_message(&agent.received()[0]).unwrap();
-    let trap = message.pdu.v1_trap.as_ref().unwrap();
+    let trishul_snmp::codec::pdu::Pdu::V1Trap {
+        fields: ref trap, ..
+    } = message.pdu
+    else {
+        panic!("expected V1Trap")
+    };
     assert_eq!(trap.generic_trap, 6);
     assert_eq!(trap.specific_trap, 0);
     assert_eq!(trap.enterprise, oid(&[1, 3, 6, 1, 4, 1]));
@@ -264,7 +281,13 @@ async fn v2c_send_inform_roundtrip() {
     assert_eq!(response.error_status, ErrorStatus::NoError);
     assert_ne!(response.request_id, 0);
     // The inform left no reserved request id behind.
-    assert!(notifier.session.dispatcher.issued_request_ids().is_empty());
+    assert!(
+        notifier
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty()
+    );
     agent.stop();
 }
 
@@ -297,7 +320,13 @@ async fn v2c_send_inform_waiting_for_response_times_out_when_agent_is_silent() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Timeout { attempts: 1 }), "got {err:?}");
-    assert!(notifier.session.dispatcher.issued_request_ids().is_empty());
+    assert!(
+        notifier
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty()
+    );
     let _ = shutdown_tx.send(true);
     absorb.abort();
 }
@@ -324,9 +353,14 @@ async fn v1_send_trap_applies_sys_uptime_override() {
     assert_eq!(effective, 777);
     wait_for_datagrams(&agent, 1).await;
     let message = decode_message(&agent.received()[0]).unwrap();
-    let trap = message.pdu.v1_trap.as_ref().unwrap();
+    let trishul_snmp::codec::pdu::Pdu::V1Trap {
+        fields: ref trap, ..
+    } = message.pdu
+    else {
+        panic!("expected V1Trap")
+    };
     assert_eq!(trap.timestamp, 777);
-    assert_eq!(message.pdu.varbinds[0].value, SnmpValue::TimeTicks(777));
+    assert_eq!(message.pdu.varbinds()[0].value, SnmpValue::TimeTicks(777));
     agent.stop();
 }
 
@@ -352,17 +386,18 @@ async fn v2c_send_trap_releases_request_id_on_send_failure() {
     .unwrap();
     let session =
         trishul_snmp::session::SnmpSession::from_parts(security, client, dispatcher, None);
-    let notifier = Notifier {
-        session,
-        version: SnmpVersion::V2c,
-    };
+    let notifier = Notifier::from_session(session, SnmpVersion::V2c);
     let err = notifier
         .send_trap("1.3.6.1.6.3.1.1.5.1", &[], 1)
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Transport(_)), "got {err:?}");
     assert!(
-        notifier.session.dispatcher.issued_request_ids().is_empty(),
+        notifier
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty(),
         "failed trap send released its request id"
     );
 }
@@ -403,9 +438,9 @@ impl trishul_snmp::transport::udp::UdpTransport for SendFailTransport {
         >,
     > {
         Box::pin(async {
-            Err(trishul_snmp::error::TransportError::Io(
-                "send failed".to_string(),
-            ))
+            Err(trishul_snmp::error::TransportError::Io(Arc::new(
+                std::io::Error::other("send failed"),
+            )))
         })
     }
     fn receive(

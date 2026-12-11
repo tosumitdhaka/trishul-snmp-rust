@@ -1,37 +1,27 @@
-//! NotificationEvent + Serialize (← notify/events.py)
-//!
-//! The structured inbound notification model. `Serialize` is implemented over
-//! [`NotificationEvent::to_dict`], which reproduces the reference's
-//! `to_dict()` byte-for-byte (test_notification_to_dict.py asserts the shape):
-//! always-present fields serialize as `null` when absent, v3/v1-only fields are
-//! omitted when absent, byte fields are hex-encoded, and varbinds / member
-//! bindings are rendered as the reference's dicts.
-//!
-//! MIB enrichment (`notification_name`, `notification_description`,
-//! `member_bindings`) is populated when a bundle is supplied; without a
-//! bundle the fields stay `None`/empty, matching the reference.
+//! Structured inbound notification model (`NotificationEvent`).
 
-use std::net::SocketAddr;
-
-use serde::Serialize;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::codec::message::{SnmpMessage, decode_message};
 use crate::codec::pdu::{Pdu, PduKind};
 use crate::error::{Error, ProtocolError};
+#[cfg(feature = "mib")]
 use crate::mib::{MibBundle, MibMemberRef};
+#[cfg(feature = "v3")]
 use crate::notify::v3_path::{V3NotificationEnvelope, decode_v3_notification_message};
+#[cfg(feature = "v3")]
 use crate::security::usm::{UsmModel, UsmUser};
+#[cfg(feature = "v3")]
 use crate::time::{SystemClock, SystemRng};
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::VarBind;
 
-/// The sysUpTime.0 instance OID.
-const SYS_UPTIME_INSTANCE_OID: [u32; 9] = [1, 3, 6, 1, 2, 1, 1, 3, 0];
-/// The snmpTrapOID.0 instance OID.
-const SNMP_TRAP_OID_INSTANCE_OID: [u32; 11] = [1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0];
+use crate::types::oid::well_known::{
+    SNMP_TRAP_OID as SNMP_TRAP_OID_INSTANCE_OID, SYS_UPTIME_OID as SYS_UPTIME_INSTANCE_OID,
+};
 
-/// The `pdu_type` label for a notification PDU kind (events.py:24–27).
+/// The `pdu_type` label for a notification PDU kind.
 #[must_use]
 pub fn pdu_type_name(kind: PduKind) -> Option<&'static str> {
     match kind {
@@ -42,9 +32,8 @@ pub fn pdu_type_name(kind: PduKind) -> Option<&'static str> {
     }
 }
 
-/// A declared notification member paired with its received varbind
-/// (events.py:33–43). Populated from a loaded bundle; without a bundle the
-/// list is always empty.
+/// A declared notification member paired with its received varbind.
+/// Populated from a loaded bundle; without a bundle the list is always empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationMemberBinding {
     /// `MODULE::symbol` form of the declared member.
@@ -54,30 +43,61 @@ pub struct NotificationMemberBinding {
 }
 
 impl NotificationMemberBinding {
-    /// The declared member's symbolic name (events.py:41–43).
+    /// The declared member's symbolic name.
     #[must_use]
     pub fn symbolic(&self) -> &str {
         &self.symbolic
     }
 }
 
-/// Structured inbound notification event (events.py:45–157).
-///
-/// Field-by-field parity with the reference dataclass; `community` keeps the
-/// bytewise form (locked decision) and is decoded to a string only at
-/// serialization time.
+/// SNMPv1 Trap-PDU metadata on a [`NotificationEvent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V1TrapMeta {
+    /// v1 Trap-PDU enterprise OID.
+    pub enterprise: Oid,
+    /// v1 Trap-PDU agent address.
+    pub agent_addr: IpAddr,
+    /// v1 Trap-PDU generic trap.
+    pub generic_trap: i32,
+    /// v1 Trap-PDU specific trap.
+    pub specific_trap: i32,
+    /// v1 Trap-PDU timestamp.
+    pub timestamp: u32,
+}
+
+/// SNMPv3 metadata on a [`NotificationEvent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V3EventMeta {
+    /// `"3"` for v3 events.
+    pub snmp_version: String,
+    /// v3 user name.
+    pub username: String,
+    /// v3 security level label.
+    pub security_level: String,
+    /// v3 ScopedPDU contextEngineID.
+    pub context_engine_id: Vec<u8>,
+    /// v3 ScopedPDU contextName.
+    pub context_name: Vec<u8>,
+    /// v3 authoritative engine ID.
+    pub authoritative_engine_id: Vec<u8>,
+    /// v3 authoritative engine boots.
+    pub authoritative_engine_boots: u32,
+    /// v3 authoritative engine time.
+    pub authoritative_engine_time: u32,
+}
+
+/// Structured inbound notification event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationEvent {
-    /// The PDU request id.
-    pub request_id: u32,
+    /// The PDU request id (`0` for v1 traps).
+    pub request_id: i32,
     /// v1/v2c community (bytewise); `None` for v3.
     pub community: Option<Vec<u8>>,
     /// The sending peer address; `None` for offline decodes.
     pub source_address: Option<SocketAddr>,
     /// `"trap"` | `"snmpv2-trap"` | `"inform-request"`.
     pub pdu_type: String,
-    /// The notification varbinds (already enriched per §5.2 when a bundle is
-    /// present).
+    /// The notification varbinds (enriched when a bundle is present).
     pub varbinds: Vec<VarBind>,
     /// The `snmpTrapOID.0` value, when carried.
     pub notification_oid: Option<Oid>,
@@ -89,32 +109,10 @@ pub struct NotificationEvent {
     pub uptime: Option<u32>,
     /// Declared member bindings, when a bundle resolves the notification.
     pub member_bindings: Vec<NotificationMemberBinding>,
-    /// `"3"` for v3 events, `None` otherwise.
-    pub snmp_version: Option<String>,
-    /// v3 user name.
-    pub username: Option<String>,
-    /// v3 security level label.
-    pub security_level: Option<String>,
-    /// v3 ScopedPDU contextEngineID.
-    pub context_engine_id: Option<Vec<u8>>,
-    /// v3 ScopedPDU contextName.
-    pub context_name: Option<Vec<u8>>,
-    /// v3 authoritative engine ID.
-    pub authoritative_engine_id: Option<Vec<u8>>,
-    /// v3 authoritative engine boots.
-    pub authoritative_engine_boots: Option<u32>,
-    /// v3 authoritative engine time.
-    pub authoritative_engine_time: Option<u32>,
-    /// v1 Trap-PDU enterprise.
-    pub enterprise: Option<Oid>,
-    /// v1 Trap-PDU agent address (dotted string).
-    pub agent_addr: Option<String>,
-    /// v1 Trap-PDU generic trap.
-    pub generic_trap: Option<i32>,
-    /// v1 Trap-PDU specific trap.
-    pub specific_trap: Option<i32>,
-    /// v1 Trap-PDU timestamp.
-    pub timestamp: Option<u32>,
+    /// SNMPv1 Trap-PDU metadata (`Some` for v1 traps).
+    pub v1: Option<V1TrapMeta>,
+    /// SNMPv3 metadata (`Some` for v3 events).
+    pub v3: Option<V3EventMeta>,
 }
 
 impl NotificationEvent {
@@ -136,276 +134,214 @@ impl NotificationEvent {
         self.pdu_type == "inform-request"
     }
 
-    /// Builds the JSON-safe dict representation of this event, matching the
-    /// reference's `to_dict()` shape (events.py:94–157).
+    /// Builds the JSON-safe dict representation of this event.
+    #[cfg(feature = "mib")]
     #[must_use]
     pub fn to_dict(&self) -> serde_json::Value {
-        let mut payload = serde_json::Map::new();
-        payload.insert("request_id".to_string(), serde_json::json!(self.request_id));
-        payload.insert(
-            "community".to_string(),
-            opt_string(self.community.as_deref().map(community_to_string)),
-        );
-        payload.insert("source_host".to_string(), opt_string(self.source_host()));
-        payload.insert(
-            "source_port".to_string(),
-            self.source_port()
-                .map(|p| serde_json::json!(p))
-                .unwrap_or(serde_json::Value::Null),
-        );
-        payload.insert("pdu_type".to_string(), serde_json::json!(self.pdu_type));
-        payload.insert(
-            "notification_oid".to_string(),
-            opt_string(self.notification_oid.as_ref().map(Oid::display)),
-        );
-        payload.insert(
-            "notification_name".to_string(),
-            opt_string(self.notification_name.clone()),
-        );
-        payload.insert(
-            "notification_description".to_string(),
-            opt_string(self.notification_description.clone()),
-        );
-        payload.insert(
-            "uptime".to_string(),
-            self.uptime
-                .map(|v| serde_json::json!(v))
-                .unwrap_or(serde_json::Value::Null),
-        );
-        payload.insert(
-            "varbinds".to_string(),
-            serde_json::Value::Array(self.varbinds.iter().map(varbind_to_dict).collect()),
-        );
-        payload.insert(
-            "member_bindings".to_string(),
-            serde_json::Value::Array(
-                self.member_bindings
-                    .iter()
-                    .map(member_binding_to_dict)
-                    .collect(),
-            ),
-        );
-        // v1 Trap-PDU fields, present only when the source is a v1 trap.
-        if let Some(enterprise) = &self.enterprise {
-            payload.insert(
-                "enterprise".to_string(),
-                serde_json::json!(enterprise.display()),
-            );
+        let varbinds: Vec<_> = self.varbinds.iter().map(varbind_to_dict).collect();
+        let member_bindings: Vec<_> = self
+            .member_bindings
+            .iter()
+            .map(member_binding_to_dict)
+            .collect();
+        serde_json::to_value(NotificationDictJson {
+            common: self.common_json(varbinds, member_bindings),
+            source_host: self.source_host(),
+            source_port: self.source_port(),
+            notification_oid: self.notification_oid.as_ref().map(Oid::display),
+            notification_name: self.notification_name.as_deref(),
+            notification_description: self.notification_description.as_deref(),
+            uptime: self.uptime,
+        })
+        .expect("NotificationDictJson serializes cleanly")
+    }
+
+    /// Builds the CLI JSON payload using caller-supplied varbind/member views.
+    #[cfg(feature = "cli")]
+    pub(crate) fn to_cli_json<V: serde::Serialize, M: serde::Serialize>(
+        &self,
+        varbinds: Vec<V>,
+        member_bindings: Vec<M>,
+    ) -> serde_json::Value {
+        serde_json::to_value(NotificationCliJson {
+            common: self.common_json(varbinds, member_bindings),
+            source_address: self.source_address.map(|addr| SourceAddressJson {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            }),
+            notification_oid: self.notification_oid.as_ref().map(Oid::display),
+            notification_name: self.notification_name.as_deref(),
+            notification_description: self.notification_description.as_deref(),
+            uptime: self.uptime,
+        })
+        .expect("NotificationCliJson serializes cleanly")
+    }
+
+    #[cfg(feature = "mib")]
+    fn common_json<V: serde::Serialize, M: serde::Serialize>(
+        &self,
+        varbinds: Vec<V>,
+        member_bindings: Vec<M>,
+    ) -> NotificationCommonJson<'_, V, M> {
+        NotificationCommonJson {
+            request_id: self.request_id,
+            community: self
+                .community
+                .as_deref()
+                .map(crate::util::community_to_string),
+            pdu_type: &self.pdu_type,
+            varbinds,
+            member_bindings,
+            v1: self.v1.as_ref().map(|v1| V1TrapJson {
+                enterprise: v1.enterprise.display(),
+                agent_addr: v1.agent_addr.to_string(),
+                generic_trap: v1.generic_trap,
+                specific_trap: v1.specific_trap,
+                timestamp: v1.timestamp,
+            }),
+            v3: self.v3.as_ref().map(|v3| V3EventJson {
+                snmp_version: &v3.snmp_version,
+                username: &v3.username,
+                security_level: &v3.security_level,
+                context_engine_id: crate::util::encode_hex(&v3.context_engine_id),
+                context_name: crate::util::encode_hex(&v3.context_name),
+                authoritative_engine_id: crate::util::encode_hex(&v3.authoritative_engine_id),
+                authoritative_engine_boots: v3.authoritative_engine_boots,
+                authoritative_engine_time: v3.authoritative_engine_time,
+            }),
         }
-        if let Some(agent_addr) = &self.agent_addr {
-            payload.insert("agent_addr".to_string(), serde_json::json!(agent_addr));
-        }
-        if let Some(generic_trap) = self.generic_trap {
-            payload.insert("generic_trap".to_string(), serde_json::json!(generic_trap));
-        }
-        if let Some(specific_trap) = self.specific_trap {
-            payload.insert(
-                "specific_trap".to_string(),
-                serde_json::json!(specific_trap),
-            );
-        }
-        if let Some(timestamp) = self.timestamp {
-            payload.insert("timestamp".to_string(), serde_json::json!(timestamp));
-        }
-        // v3 fields, present only for v3 events.
-        if let Some(snmp_version) = &self.snmp_version {
-            payload.insert("snmp_version".to_string(), serde_json::json!(snmp_version));
-        }
-        if let Some(username) = &self.username {
-            payload.insert("username".to_string(), serde_json::json!(username));
-        }
-        if let Some(security_level) = &self.security_level {
-            payload.insert(
-                "security_level".to_string(),
-                serde_json::json!(security_level),
-            );
-        }
-        if let Some(context_engine_id) = &self.context_engine_id {
-            payload.insert(
-                "context_engine_id".to_string(),
-                serde_json::json!(hex(context_engine_id)),
-            );
-        }
-        if let Some(context_name) = &self.context_name {
-            payload.insert(
-                "context_name".to_string(),
-                serde_json::json!(hex(context_name)),
-            );
-        }
-        if let Some(authoritative_engine_id) = &self.authoritative_engine_id {
-            payload.insert(
-                "authoritative_engine_id".to_string(),
-                serde_json::json!(hex(authoritative_engine_id)),
-            );
-        }
-        if let Some(boots) = self.authoritative_engine_boots {
-            payload.insert(
-                "authoritative_engine_boots".to_string(),
-                serde_json::json!(boots),
-            );
-        }
-        if let Some(time) = self.authoritative_engine_time {
-            payload.insert(
-                "authoritative_engine_time".to_string(),
-                serde_json::json!(time),
-            );
-        }
-        serde_json::Value::Object(payload)
     }
 }
 
-impl Serialize for NotificationEvent {
+#[cfg(all(feature = "serde", feature = "mib"))]
+impl serde::Serialize for NotificationEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // JSON parity is the contract: the reference's to_dict() shape is
-        // reproduced exactly, and any serde target (JSON, etc.) sees the same
-        // dict.
         serde_json::Value::serialize(&self.to_dict(), serializer)
     }
 }
 
-/// Converts a low-level v1/v2c notification message into the public event
-/// model (events.py:160–173). MIB enrichment (names, member bindings) applies
-/// when a bundle is supplied.
+/// Converts a low-level v1/v2c notification message into the public event model.
 pub fn notification_event_from_message(
     message: &SnmpMessage,
     source_address: Option<SocketAddr>,
-    bundle: Option<&MibBundle>,
+    #[cfg(feature = "mib")] bundle: Option<&MibBundle>,
 ) -> Result<NotificationEvent, ProtocolError> {
     notification_event_from_pdu(
         &message.pdu,
-        message.pdu.request_id,
+        message.pdu.request_id(),
         Some(message.community.clone()),
         source_address,
+        #[cfg(feature = "mib")]
         bundle,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
         None,
     )
 }
 
-/// Converts a decoded v3 notification envelope into the public event model
-/// (events.py:176–197).
+/// Converts a decoded v3 notification envelope into the public event model.
+#[cfg(feature = "v3")]
 pub fn notification_event_from_v3_envelope(
     envelope: &V3NotificationEnvelope,
     source_address: Option<SocketAddr>,
-    bundle: Option<&MibBundle>,
+    #[cfg(feature = "mib")] bundle: Option<&MibBundle>,
 ) -> Result<NotificationEvent, ProtocolError> {
-    // Strict UTF-8, matching the reference's `.decode("utf-8")` (events.py:
-    // 190): a non-UTF-8 username raises instead of being lossily replaced.
-    // (Unreachable through the listener/offline paths, since the envelope only
-    // exists for a user whose name already matched the configured UTF-8 user.)
     let username = String::from_utf8(envelope.view.usm_params.username.clone())
         .map_err(|_| ProtocolError::new("username is not valid UTF-8"))?;
+    let v3 = V3EventMeta {
+        snmp_version: "3".to_string(),
+        username,
+        security_level: envelope.security_level.clone(),
+        context_engine_id: envelope.context_engine_id.clone(),
+        context_name: envelope.context_name.clone(),
+        authoritative_engine_id: envelope.view.usm_params.engine_id.clone(),
+        authoritative_engine_boots: envelope.view.usm_params.engine_boots.max(0) as u32,
+        authoritative_engine_time: envelope.view.usm_params.engine_time.max(0) as u32,
+    };
     notification_event_from_pdu(
         &envelope.pdu,
-        envelope.pdu.request_id,
+        envelope.pdu.request_id(),
         None,
         source_address,
+        #[cfg(feature = "mib")]
         bundle,
-        Some("3".to_string()),
-        Some(username),
-        Some(envelope.security_level.clone()),
-        Some(envelope.context_engine_id.clone()),
-        Some(envelope.context_name.clone()),
-        Some(envelope.view.usm_params.engine_id.clone()),
-        Some(envelope.view.usm_params.engine_boots.max(0) as u32),
-        Some(envelope.view.usm_params.engine_time.max(0) as u32),
+        Some(v3),
     )
 }
 
-/// Decodes a BER-encoded trap or inform message (events.py:200–226).
-///
-/// When `user` is omitted, the SNMPv2c path is used. Supplying `user=...`
-/// switches the function to strict SNMPv3 USM decode with a fresh one-shot
-/// codec.
+/// Decodes a BER-encoded trap or inform message.
 pub fn decode_notification(
     data: &[u8],
     source_address: Option<SocketAddr>,
-    user: Option<&UsmUser>,
-    bundle: Option<&MibBundle>,
+    #[cfg(feature = "v3")] user: Option<&UsmUser>,
+    #[cfg(feature = "mib")] bundle: Option<&MibBundle>,
 ) -> Result<NotificationEvent, Error> {
-    match user {
-        None => {
-            let message = decode_message(data)?;
-            Ok(notification_event_from_message(
-                &message,
+    #[cfg(feature = "v3")]
+    if let Some(user) = user {
+        let decoded = crate::notify::v3_path::V3DecodedDatagram::decode(data)?;
+        let codec = UsmModel::new(
+            user.clone(),
+            Vec::new(),
+            None,
+            std::sync::Arc::new(SystemClock),
+            std::sync::Arc::new(SystemRng),
+        );
+        return match decode_v3_notification_message(&decoded, user, &codec)? {
+            Some(envelope) => Ok(notification_event_from_v3_envelope(
+                &envelope,
                 source_address,
+                #[cfg(feature = "mib")]
                 bundle,
-            )?)
-        }
-        Some(user) => {
-            let decoded = crate::notify::v3_path::V3DecodedDatagram::decode(data)?;
-            let codec = UsmModel::new(
-                user.clone(),
-                Vec::new(),
-                None,
-                std::sync::Arc::new(SystemClock),
-                std::sync::Arc::new(SystemRng),
-            );
-            match decode_v3_notification_message(&decoded, user, &codec)? {
-                Some(envelope) => Ok(notification_event_from_v3_envelope(
-                    &envelope,
-                    source_address,
-                    bundle,
-                )?),
-                None => Err(Error::Protocol(ProtocolError::new(
-                    "Message is not a valid SNMPv3 trap or inform for the configured user",
-                ))),
-            }
-        }
+            )?),
+            None => Err(Error::Protocol(ProtocolError::new(
+                "Message is not a valid SNMPv3 trap or inform for the configured user",
+            ))),
+        };
     }
+
+    let message = decode_message(data)?;
+    Ok(notification_event_from_message(
+        &message,
+        source_address,
+        #[cfg(feature = "mib")]
+        bundle,
+    )?)
 }
 
-/// The shared event builder (events.py:229–295).
-#[allow(clippy::too_many_arguments)]
 fn notification_event_from_pdu(
     pdu: &Pdu,
-    request_id: u32,
+    request_id: i32,
     community: Option<Vec<u8>>,
     source_address: Option<SocketAddr>,
-    bundle: Option<&MibBundle>,
-    snmp_version: Option<String>,
-    username: Option<String>,
-    security_level: Option<String>,
-    context_engine_id: Option<Vec<u8>>,
-    context_name: Option<Vec<u8>>,
-    authoritative_engine_id: Option<Vec<u8>>,
-    authoritative_engine_boots: Option<u32>,
-    authoritative_engine_time: Option<u32>,
+    #[cfg(feature = "mib")] bundle: Option<&MibBundle>,
+    v3: Option<V3EventMeta>,
 ) -> Result<NotificationEvent, ProtocolError> {
-    let pdu_type = pdu_type_name(pdu.kind).ok_or_else(|| {
-        ProtocolError::new(format!("Unsupported notification PDU type: {:?}", pdu.kind))
+    let kind = pdu.kind();
+    let pdu_type = pdu_type_name(kind).ok_or_else(|| {
+        ProtocolError::new(format!("Unsupported notification PDU type: {kind:?}"))
     })?;
 
-    // Enrichment: with a bundle the varbinds carry symbolic names, enum
-    // labels, and units; without one only the raw display string is set
-    // (render.py:19–60).
-    let varbinds = crate::mib::render::enrich_varbinds(bundle, pdu.varbinds.clone());
+    #[cfg(feature = "mib")]
+    let varbinds = crate::mib::render::enrich_varbinds(bundle, pdu.varbinds().to_vec());
+    #[cfg(not(feature = "mib"))]
+    let varbinds = pdu.varbinds().to_vec();
+
     let notification_oid = extract_notification_oid(&varbinds);
     let uptime = extract_uptime(&varbinds);
+
+    #[cfg(feature = "mib")]
     let (notification_name, notification_description, member_bindings) =
         notification_metadata(bundle, notification_oid.as_ref(), &varbinds);
+    #[cfg(not(feature = "mib"))]
+    let (notification_name, notification_description, member_bindings) = (None, None, Vec::new());
 
-    let (enterprise, agent_addr, generic_trap, specific_trap, timestamp) = match pdu.kind {
-        PduKind::Trap => {
-            let trap = pdu
-                .v1_trap
-                .as_ref()
-                .ok_or_else(|| ProtocolError::new("Trap PDU requires v1_trap fields"))?;
-            (
-                Some(trap.enterprise.clone()),
-                Some(trap.agent_addr.to_string()),
-                Some(i32::from(trap.generic_trap)),
-                Some(trap.specific_trap),
-                Some(trap.timestamp),
-            )
-        }
-        _ => (None, None, None, None, None),
+    let v1 = match pdu {
+        Pdu::V1Trap { fields, .. } => Some(V1TrapMeta {
+            enterprise: fields.enterprise.clone(),
+            agent_addr: IpAddr::V4(fields.agent_addr),
+            generic_trap: i32::from(fields.generic_trap),
+            specific_trap: fields.specific_trap,
+            timestamp: fields.timestamp,
+        }),
+        _ => None,
     };
 
     Ok(NotificationEvent {
@@ -419,26 +355,12 @@ fn notification_event_from_pdu(
         notification_description,
         uptime,
         member_bindings,
-        snmp_version,
-        username,
-        security_level,
-        context_engine_id,
-        context_name,
-        authoritative_engine_id,
-        authoritative_engine_boots,
-        authoritative_engine_time,
-        enterprise,
-        agent_addr,
-        generic_trap,
-        specific_trap,
-        timestamp,
+        v1,
+        v3,
     })
 }
 
-/// Resolves the notification metadata (name, description, member bindings)
-/// from the loaded bundle (events.py:315–341). Without a bundle, or when the
-/// notification OID does not resolve exactly to a `NOTIFICATION-TYPE`, the
-/// name alone (or nothing) is produced.
+#[cfg(feature = "mib")]
 fn notification_metadata(
     bundle: Option<&MibBundle>,
     notification_oid: Option<&Oid>,
@@ -455,7 +377,7 @@ fn notification_metadata(
         Ok(match_) => match_,
         Err(_) => return (None, None, Vec::new()),
     };
-    if match_.matched_oid != *notification_oid || !match_.suffix.arcs().is_empty() {
+    if match_.matched_oid != *notification_oid || !match_.suffix.is_empty() {
         return (
             Some(bundle.display_symbolic_from_match(&match_)),
             None,
@@ -478,10 +400,7 @@ fn notification_metadata(
     )
 }
 
-/// Binds declared notification members to the received payload varbinds
-/// (events.py:348–367). The auto sysUpTime.0 / snmpTrapOID.0 varbinds are
-/// excluded; each declared member binds to the payload varbind at its index
-/// (or `None` when the sender omitted it).
+#[cfg(feature = "mib")]
 fn build_member_bindings(
     declared_members: &Option<Vec<MibMemberRef>>,
     varbinds: &[VarBind],
@@ -511,20 +430,18 @@ fn build_member_bindings(
         .collect()
 }
 
-/// The `snmpTrapOID.0` ObjectIdentifier value, if carried (events.py:298–305).
 fn extract_notification_oid(varbinds: &[VarBind]) -> Option<Oid> {
     varbinds.iter().find_map(|varbind| {
         if varbind.oid.arcs() == SNMP_TRAP_OID_INSTANCE_OID
             && let SnmpValue::ObjectIdentifier(oid) = &varbind.value
         {
-            Some(oid.clone())
+            Some((**oid).clone())
         } else {
             None
         }
     })
 }
 
-/// The `sysUpTime.0` TimeTicks value, if carried (events.py:308–312).
 fn extract_uptime(varbinds: &[VarBind]) -> Option<u32> {
     varbinds.iter().find_map(|varbind| {
         if varbind.oid.arcs() == SYS_UPTIME_INSTANCE_OID
@@ -537,46 +454,109 @@ fn extract_uptime(varbinds: &[VarBind]) -> Option<u32> {
     })
 }
 
-/// The reference's community decoding (message.py:95–97): UTF-8 first, then
-/// latin-1 (each byte becomes the codepoint with that value).
-fn community_to_string(community: &[u8]) -> String {
-    match std::str::from_utf8(community) {
-        Ok(text) => text.to_string(),
-        Err(_) => community.iter().map(|&byte| char::from(byte)).collect(),
-    }
+#[cfg(feature = "mib")]
+#[derive(serde::Serialize)]
+struct V1TrapJson {
+    enterprise: String,
+    agent_addr: String,
+    generic_trap: i32,
+    specific_trap: i32,
+    timestamp: u32,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+#[cfg(feature = "mib")]
+#[derive(serde::Serialize)]
+struct V3EventJson<'a> {
+    snmp_version: &'a str,
+    username: &'a str,
+    security_level: &'a str,
+    context_engine_id: String,
+    context_name: String,
+    authoritative_engine_id: String,
+    authoritative_engine_boots: u32,
+    authoritative_engine_time: u32,
 }
 
-fn opt_string(value: Option<String>) -> serde_json::Value {
-    value
-        .map(serde_json::Value::String)
-        .unwrap_or(serde_json::Value::Null)
+#[cfg(feature = "mib")]
+#[derive(serde::Serialize)]
+struct NotificationCommonJson<'a, V, M> {
+    request_id: i32,
+    community: Option<String>,
+    pdu_type: &'a str,
+    varbinds: Vec<V>,
+    member_bindings: Vec<M>,
+    #[serde(flatten)]
+    v1: Option<V1TrapJson>,
+    #[serde(flatten)]
+    v3: Option<V3EventJson<'a>>,
 }
 
-/// The reference's varbind dict (events.py:110–118): `oid`, `display_name`,
-/// `value_type`, `value`.
+#[cfg(feature = "mib")]
+#[derive(serde::Serialize)]
+struct NotificationDictJson<'a, V, M> {
+    #[serde(flatten)]
+    common: NotificationCommonJson<'a, V, M>,
+    source_host: Option<String>,
+    source_port: Option<u16>,
+    notification_oid: Option<String>,
+    notification_name: Option<&'a str>,
+    notification_description: Option<&'a str>,
+    uptime: Option<u32>,
+}
+
+#[cfg(feature = "cli")]
+#[derive(serde::Serialize)]
+struct SourceAddressJson {
+    host: String,
+    port: u16,
+}
+
+#[cfg(feature = "cli")]
+#[derive(serde::Serialize)]
+struct NotificationCliJson<'a, V, M> {
+    #[serde(flatten)]
+    common: NotificationCommonJson<'a, V, M>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_address: Option<SourceAddressJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notification_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notification_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notification_description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uptime: Option<u32>,
+}
+
+#[cfg(feature = "mib")]
 fn varbind_to_dict(varbind: &VarBind) -> serde_json::Value {
+    let display_value = varbind
+        .display_value()
+        .map(str::to_string)
+        .unwrap_or_else(|| varbind.value.to_string());
     serde_json::json!({
         "oid": varbind.oid_str(),
-        "display_name": varbind.display_name,
+        "display_name": varbind.display_name(),
         "value_type": varbind.value_type(),
-        "value": varbind.display_value,
+        "value": display_value,
     })
 }
 
-/// The reference's member-binding dict (events.py:119–129): `symbolic`, `oid`,
-/// `value_type`, `value`.
+#[cfg(feature = "mib")]
 fn member_binding_to_dict(binding: &NotificationMemberBinding) -> serde_json::Value {
     match &binding.varbind {
-        Some(varbind) => serde_json::json!({
-            "symbolic": binding.symbolic,
-            "oid": varbind.oid_str(),
-            "value_type": varbind.value_type(),
-            "value": varbind.display_value,
-        }),
+        Some(varbind) => {
+            let display_value = varbind
+                .display_value()
+                .map(str::to_string)
+                .unwrap_or_else(|| varbind.value.to_string());
+            serde_json::json!({
+                "symbolic": binding.symbolic,
+                "oid": varbind.oid_str(),
+                "value_type": varbind.value_type(),
+                "value": display_value,
+            })
+        }
         None => serde_json::json!({
             "symbolic": binding.symbolic,
             "oid": serde_json::Value::Null,
@@ -590,8 +570,10 @@ fn member_binding_to_dict(binding: &NotificationMemberBinding) -> serde_json::Va
 mod tests {
     use super::*;
     use crate::codec::message::SnmpVersion;
-    use crate::codec::pdu::V1TrapFields;
+    use crate::codec::pdu::{StandardPduKind, V1TrapFields};
+    #[cfg(feature = "v3")]
     use crate::security::usm::kdf::{AuthProtocol, PrivProtocol};
+    #[cfg(feature = "v3")]
     use crate::security::usm::{AuthKey, PrivKey};
     use crate::types::oid::Oid;
     use std::net::Ipv4Addr;
@@ -600,31 +582,30 @@ mod tests {
         Oid::from_arcs(arcs).unwrap()
     }
 
+    #[cfg(feature = "v3")]
     fn trap_message() -> SnmpMessage {
         SnmpMessage {
             version: SnmpVersion::V2c,
             community: b"public".to_vec(),
-            pdu: Pdu {
-                kind: PduKind::SnmpV2Trap,
-                request_id: 42,
-                error_status: 0,
-                error_index: 0,
-                varbinds: vec![
+            pdu: Pdu::standard(
+                StandardPduKind::SnmpV2Trap,
+                42,
+                vec![
                     VarBind::new(oid(&SYS_UPTIME_INSTANCE_OID), SnmpValue::TimeTicks(123)),
                     VarBind::new(
                         oid(&SNMP_TRAP_OID_INSTANCE_OID),
-                        SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3])),
+                        SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 6, 3, 1, 1, 5, 3]))),
                     ),
                     VarBind::new(
                         oid(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 1, 7]),
                         SnmpValue::Integer(7),
                     ),
                 ],
-                v1_trap: None,
-            },
+            ),
         }
     }
 
+    #[cfg(feature = "mib")]
     #[test]
     fn to_dict_matches_reference_without_bundle() {
         let event = notification_event_from_message(
@@ -645,26 +626,21 @@ mod tests {
         assert_eq!(d["uptime"], 123);
         assert_eq!(d["varbinds"].as_array().unwrap().len(), 3);
         assert_eq!(d["member_bindings"].as_array().unwrap().len(), 0);
-        // v1/v3-only keys are absent.
         assert!(d.get("enterprise").is_none());
         assert!(d.get("snmp_version").is_none());
-        // JSON round-trips without error.
-        let _ = serde_json::to_string(&event).unwrap();
+        #[cfg(feature = "serde")]
+        {
+            let _ = serde_json::to_string(&event).unwrap();
+        }
     }
 
+    #[cfg(feature = "mib")]
     #[test]
     fn to_dict_without_source_address() {
         let message = SnmpMessage {
             version: SnmpVersion::V2c,
             community: b"mgmt".to_vec(),
-            pdu: Pdu {
-                kind: PduKind::SnmpV2Trap,
-                request_id: 1,
-                error_status: 0,
-                error_index: 0,
-                varbinds: Vec::new(),
-                v1_trap: None,
-            },
+            pdu: Pdu::standard(StandardPduKind::SnmpV2Trap, 1, Vec::new()),
         };
         let event = notification_event_from_message(&message, None, None).unwrap();
         let d = event.to_dict();
@@ -674,6 +650,7 @@ mod tests {
         assert_eq!(d["member_bindings"].as_array().unwrap().len(), 0);
     }
 
+    #[cfg(feature = "mib")]
     #[test]
     fn to_dict_varbind_fields_without_bundle() {
         let event = notification_event_from_message(&trap_message(), None, None).unwrap();
@@ -690,33 +667,45 @@ mod tests {
         let message = SnmpMessage {
             version: SnmpVersion::V1,
             community: b"public".to_vec(),
-            pdu: Pdu {
-                kind: PduKind::Trap,
-                request_id: 0,
-                error_status: 0,
-                error_index: 0,
-                varbinds: vec![VarBind::new(
-                    oid(&SYS_UPTIME_INSTANCE_OID),
-                    SnmpValue::TimeTicks(10),
-                )],
-                v1_trap: Some(V1TrapFields {
+            pdu: Pdu::v1_trap(
+                V1TrapFields {
                     enterprise: oid(&[1, 3, 6, 1, 4, 1, 999]),
                     agent_addr: Ipv4Addr::new(192, 0, 2, 1),
                     generic_trap: 6,
                     specific_trap: 1,
                     timestamp: 10,
-                }),
-            },
+                },
+                vec![VarBind::new(
+                    oid(&SYS_UPTIME_INSTANCE_OID),
+                    SnmpValue::TimeTicks(10),
+                )],
+            ),
         };
-        let event = notification_event_from_message(&message, None, None).unwrap();
+        let event = notification_event_from_message(
+            &message,
+            None,
+            #[cfg(feature = "mib")]
+            None,
+        )
+        .unwrap();
         assert_eq!(event.pdu_type, "trap");
-        let d = event.to_dict();
-        assert_eq!(d["enterprise"], "1.3.6.1.4.1.999");
-        assert_eq!(d["agent_addr"], "192.0.2.1");
-        assert_eq!(d["generic_trap"], 6);
-        assert_eq!(d["specific_trap"], 1);
-        assert_eq!(d["timestamp"], 10);
-        assert!(d.get("snmp_version").is_none());
+        let v1 = event.v1.as_ref().unwrap();
+        assert_eq!(v1.enterprise, oid(&[1, 3, 6, 1, 4, 1, 999]));
+        assert_eq!(v1.agent_addr, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(v1.generic_trap, 6);
+        assert_eq!(v1.specific_trap, 1);
+        assert_eq!(v1.timestamp, 10);
+        assert!(event.v3.is_none());
+        #[cfg(feature = "mib")]
+        {
+            let d = event.to_dict();
+            assert_eq!(d["enterprise"], "1.3.6.1.4.1.999");
+            assert_eq!(d["agent_addr"], "192.0.2.1");
+            assert_eq!(d["generic_trap"], 6);
+            assert_eq!(d["specific_trap"], 1);
+            assert_eq!(d["timestamp"], 10);
+            assert!(d.get("snmp_version").is_none());
+        }
     }
 
     #[test]
@@ -724,59 +713,52 @@ mod tests {
         let message = SnmpMessage {
             version: SnmpVersion::V2c,
             community: b"public".to_vec(),
-            pdu: Pdu {
-                kind: PduKind::GetRequest,
-                request_id: 8,
-                error_status: 0,
-                error_index: 0,
-                varbinds: Vec::new(),
-                v1_trap: None,
-            },
+            pdu: Pdu::standard(StandardPduKind::GetRequest, 8, Vec::new()),
         };
-        let err = notification_event_from_message(&message, None, None).unwrap_err();
+        let err = notification_event_from_message(
+            &message,
+            None,
+            #[cfg(feature = "mib")]
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.message.contains("Unsupported notification PDU type"),
             "{err}"
         );
     }
 
+    #[cfg(feature = "v3")]
     #[test]
     fn decode_notification_rejects_v2c_message_with_v3_user() {
-        // A v2c message must fail the v3 path with a "version 3" protocol error.
         let message = trap_message();
         let encoded = crate::codec::message::encode_message(&message).unwrap();
         let user = UsmUser::new(
             "notify".to_string(),
-            AuthProtocol::None_,
-            AuthKey::Passphrase(Vec::new()),
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
+            AuthProtocol::None,
+            AuthKey::passphrase(Vec::new()),
+            PrivProtocol::None,
+            PrivKey::passphrase(Vec::new()),
         )
         .unwrap();
-        let err = decode_notification(&encoded, None, Some(&user), None).unwrap_err();
+        let err = decode_notification(
+            &encoded,
+            None,
+            Some(&user),
+            #[cfg(feature = "mib")]
+            None,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("version 3"), "{err}");
     }
 
+    #[cfg(feature = "v3")]
     #[test]
     fn decode_notification_v3_wrong_user_raises_protocol_error() {
-        let user = UsmUser::new(
-            "notify".to_string(),
-            AuthProtocol::None_,
-            AuthKey::Passphrase(Vec::new()),
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
-        )
-        .unwrap();
-        let other = UsmUser::new(
-            "someone-else".to_string(),
-            AuthProtocol::None_,
-            AuthKey::Passphrase(Vec::new()),
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
-        )
-        .unwrap();
+        let user = UsmUser::no_auth_no_priv("notify");
+        let other = UsmUser::no_auth_no_priv("someone-else");
         let model = UsmModel::new(
-            other.clone(),
+            other,
             b"alerts".to_vec(),
             Some(crate::security::usm::UsmLocalEngine {
                 engine_id: [vec![0x80, 0x00, 0x01, 0x02, 0x03], vec![0x44; 12]].concat(),
@@ -787,16 +769,16 @@ mod tests {
             std::sync::Arc::new(SystemRng),
         );
         let raw = model
-            .wrap_pdu(&Pdu {
-                kind: PduKind::SnmpV2Trap,
-                request_id: 77,
-                error_status: 0,
-                error_index: 0,
-                varbinds: Vec::new(),
-                v1_trap: None,
-            })
+            .wrap_pdu(&Pdu::standard(StandardPduKind::SnmpV2Trap, 77, Vec::new()))
             .unwrap();
-        let err = decode_notification(&raw, None, Some(&user), None).unwrap_err();
+        let err = decode_notification(
+            &raw,
+            None,
+            Some(&user),
+            #[cfg(feature = "mib")]
+            None,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("configured user"), "{err}");
     }
 }

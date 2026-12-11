@@ -39,22 +39,15 @@ fn sys_uptime_vb(value: SnmpValue) -> VarBind {
 
 fn pdu(
     kind: PduKind,
-    request_id: u32,
+    request_id: i32,
     error_status: i32,
     error_index: i32,
     varbinds: Vec<VarBind>,
 ) -> Pdu {
-    Pdu {
-        kind,
-        request_id,
-        error_status,
-        error_index,
-        varbinds,
-        v1_trap: None,
-    }
+    Pdu::from_kind(kind, request_id, error_status, error_index, varbinds).unwrap()
 }
 
-fn get_pdu(request_id: u32) -> Pdu {
+fn get_pdu(request_id: i32) -> Pdu {
     pdu(
         PduKind::GetRequest,
         request_id,
@@ -73,20 +66,16 @@ fn message(version: SnmpVersion, community: &[u8], pdu: Pdu) -> SnmpMessage {
 }
 
 fn trap_pdu(generic_trap: u8, specific_trap: i32, agent_addr: Ipv4Addr, timestamp: u32) -> Pdu {
-    Pdu {
-        kind: PduKind::Trap,
-        request_id: 0,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![sys_uptime_vb(SnmpValue::TimeTicks(timestamp))],
-        v1_trap: Some(V1TrapFields {
+    Pdu::v1_trap(
+        V1TrapFields {
             enterprise: oid(&[1, 3, 6, 1, 4, 1, 999]),
             agent_addr,
             generic_trap,
             specific_trap,
             timestamp,
-        }),
-    }
+        },
+        vec![sys_uptime_vb(SnmpValue::TimeTicks(timestamp))],
+    )
 }
 
 fn etlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -141,13 +130,13 @@ fn snmp_get_message_roundtrip() {
     let decoded = decode_message(&encode_message(&message).unwrap()).unwrap();
     assert_eq!(decoded.version, SnmpVersion::V1);
     assert_eq!(decoded.community, b"public");
-    assert_eq!(decoded.pdu.kind, PduKind::GetRequest);
-    assert_eq!(decoded.pdu.request_id, 123);
+    assert_eq!(decoded.pdu.kind(), PduKind::GetRequest);
+    assert_eq!(decoded.pdu.request_id(), 123);
     assert_eq!(
-        decoded.pdu.varbinds[0].oid,
+        decoded.pdu.varbinds()[0].oid,
         oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0])
     );
-    assert_eq!(decoded.pdu.varbinds[0].value, SnmpValue::Null);
+    assert_eq!(decoded.pdu.varbinds()[0].value, SnmpValue::Null);
 }
 
 #[test]
@@ -170,11 +159,11 @@ fn snmp_response_message_roundtrip() {
         ),
     );
     let decoded = decode_message(&encode_message(&message).unwrap()).unwrap();
-    assert_eq!(decoded.pdu.kind, PduKind::Response);
-    assert_eq!(decoded.pdu.request_id, 99);
-    assert_eq!(decoded.pdu.varbinds[0].value, SnmpValue::TimeTicks(12345));
+    assert_eq!(decoded.pdu.kind(), PduKind::Response);
+    assert_eq!(decoded.pdu.request_id(), 99);
+    assert_eq!(decoded.pdu.varbinds()[0].value, SnmpValue::TimeTicks(12345));
     assert_eq!(
-        decoded.pdu.varbinds[1].value,
+        decoded.pdu.varbinds()[1].value,
         SnmpValue::OctetString(b"eth0".to_vec())
     );
 }
@@ -221,7 +210,7 @@ fn encode_value_roundtrip_for_supported_types() {
         (SnmpValue::OctetString(b"eth0".to_vec()), "040465746830"),
         (SnmpValue::Null, "0500"),
         (
-            SnmpValue::ObjectIdentifier(oid(&[1, 3, 6, 1, 4, 1, 128])),
+            SnmpValue::ObjectIdentifier(Box::new(oid(&[1, 3, 6, 1, 4, 1, 128]))),
             "06072b060104018100",
         ),
         (
@@ -256,13 +245,10 @@ fn decode_value_rejects_unsupported_tag() {
 }
 
 #[test]
-fn decode_value_accepts_non_minimal_signed_integer() {
-    // asn1.py applies minimality only to unsigned content; `02 02 00 01` is a
-    // valid signed 1 (see also tests/rasn_pins.rs).
-    assert_eq!(
-        decode_value(&hex("02020001")).unwrap(),
-        SnmpValue::Integer(1)
-    );
+fn decode_value_rejects_non_minimal_signed_integer() {
+    // X.690 §8.3.2 requires minimal signed INTEGER encoding.
+    assert!(decode_value(&hex("02020001")).is_err());
+    assert!(decode_value(&hex("0202ff80")).is_err());
 }
 
 #[test]
@@ -321,27 +307,11 @@ fn decode_value_rejects_overwidth_signed_integer() {
 }
 
 #[test]
-fn bulk_field_getters_saturate_negative_raw_values() {
-    // Architecture §5.3: getters saturate negative raw values to 0 (no
-    // reference coverage — pins our own type contract).
-    let pdu = Pdu {
-        kind: PduKind::GetBulkRequest,
-        request_id: 7,
-        error_status: -5,
-        error_index: -3,
-        varbinds: Vec::new(),
-        v1_trap: None,
-    };
+fn bulk_field_getters_return_configured_values() {
+    let pdu = Pdu::bulk(7, 0, 0, Vec::new());
     assert_eq!(pdu.non_repeaters(), 0);
     assert_eq!(pdu.max_repetitions(), 0);
-    let pdu = Pdu {
-        kind: PduKind::GetBulkRequest,
-        request_id: 7,
-        error_status: 2,
-        error_index: 10,
-        varbinds: Vec::new(),
-        v1_trap: None,
-    };
+    let pdu = Pdu::bulk(7, 2, 10, Vec::new());
     assert_eq!(pdu.non_repeaters(), 2);
     assert_eq!(pdu.max_repetitions(), 10);
 }
@@ -513,8 +483,8 @@ fn decode_pdu_accepts_report_tag() {
     // authoritative byte test.
     let payload = [sint(1106), sint(0), sint(0), etlv(0x30, &[])].concat();
     let decoded = decode_pdu(&etlv(0xA8, &payload)).unwrap();
-    assert_eq!(decoded.kind, PduKind::Report);
-    assert_eq!(decoded.request_id, 1106);
+    assert_eq!(decoded.kind(), PduKind::Report);
+    assert_eq!(decoded.request_id(), 1106);
 }
 
 #[test]
@@ -642,10 +612,10 @@ fn v1_get_request_roundtrip_and_golden_bytes() {
     let decoded = decode_message(&encoded).unwrap();
     assert_eq!(decoded.version, SnmpVersion::V1);
     assert_eq!(decoded.community, b"public");
-    assert_eq!(decoded.pdu.kind, PduKind::GetRequest);
-    assert_eq!(decoded.pdu.request_id, 123);
-    assert_eq!(decoded.pdu.varbinds[0].oid, oid(SYS_UPTIME_OID));
-    assert_eq!(decoded.pdu.varbinds[0].value, SnmpValue::Null);
+    assert_eq!(decoded.pdu.kind(), PduKind::GetRequest);
+    assert_eq!(decoded.pdu.request_id(), 123);
+    assert_eq!(decoded.pdu.varbinds()[0].oid, oid(SYS_UPTIME_OID));
+    assert_eq!(decoded.pdu.varbinds()[0].value, SnmpValue::Null);
 }
 
 #[test]
@@ -677,11 +647,14 @@ fn v1_get_response_roundtrip_and_golden_bytes() {
     );
     let decoded = decode_message(&encoded).unwrap();
     assert_eq!(decoded.version, SnmpVersion::V1);
-    assert_eq!(decoded.pdu.kind, PduKind::Response);
-    assert_eq!(decoded.pdu.request_id, 99);
-    assert_eq!(decoded.pdu.varbinds[0].value, SnmpValue::TimeTicks(123456));
+    assert_eq!(decoded.pdu.kind(), PduKind::Response);
+    assert_eq!(decoded.pdu.request_id(), 99);
     assert_eq!(
-        decoded.pdu.varbinds[1].value,
+        decoded.pdu.varbinds()[0].value,
+        SnmpValue::TimeTicks(123456)
+    );
+    assert_eq!(
+        decoded.pdu.varbinds()[1].value,
         SnmpValue::OctetString(b"eth0".to_vec())
     );
 }
@@ -703,14 +676,19 @@ fn v1_trap_roundtrip_and_golden_bytes() {
     );
     let decoded = decode_message(&encoded).unwrap();
     assert_eq!(decoded.version, SnmpVersion::V1);
-    assert_eq!(decoded.pdu.kind, PduKind::Trap);
-    let trap = decoded.pdu.v1_trap.as_ref().unwrap();
+    assert_eq!(decoded.pdu.kind(), PduKind::Trap);
+    let Pdu::V1Trap {
+        fields: ref trap, ..
+    } = decoded.pdu
+    else {
+        panic!("expected V1Trap")
+    };
     assert_eq!(trap.enterprise, oid(&[1, 3, 6, 1, 4, 1, 999]));
     assert_eq!(trap.agent_addr, Ipv4Addr::new(192, 0, 2, 1));
     assert_eq!(trap.generic_trap, 0);
     assert_eq!(trap.specific_trap, 0);
     assert_eq!(trap.timestamp, 123456);
-    assert_eq!(decoded.pdu.varbinds[0].oid, oid(SYS_UPTIME_OID));
+    assert_eq!(decoded.pdu.varbinds()[0].oid, oid(SYS_UPTIME_OID));
 }
 
 #[test]
@@ -722,14 +700,22 @@ fn v1_trap_datagram_decodes_from_raw_bytes() {
     ));
     let decoded = decode_message(&raw).unwrap();
     assert_eq!(decoded.version, SnmpVersion::V1);
-    assert_eq!(decoded.pdu.kind, PduKind::Trap);
-    let trap = decoded.pdu.v1_trap.as_ref().unwrap();
+    assert_eq!(decoded.pdu.kind(), PduKind::Trap);
+    let Pdu::V1Trap {
+        fields: ref trap, ..
+    } = decoded.pdu
+    else {
+        panic!("expected V1Trap")
+    };
     assert_eq!(trap.enterprise, oid(&[1, 3, 6, 1, 4, 1, 999]));
     assert_eq!(trap.agent_addr, Ipv4Addr::new(203, 0, 113, 7));
     assert_eq!(trap.generic_trap, 1);
     assert_eq!(trap.specific_trap, 5);
     assert_eq!(trap.timestamp, 654321);
-    assert_eq!(decoded.pdu.varbinds[0].value, SnmpValue::TimeTicks(654321));
+    assert_eq!(
+        decoded.pdu.varbinds()[0].value,
+        SnmpValue::TimeTicks(654321)
+    );
 }
 
 #[test]
@@ -741,16 +727,28 @@ fn v1_trap_roundtrip_for_each_generic_trap() {
             trap_pdu(generic_trap, 0, Ipv4Addr::new(192, 0, 2, 1), 123456),
         );
         let decoded = decode_message(&encode_message(&message).unwrap()).unwrap();
-        assert_eq!(decoded.pdu.kind, PduKind::Trap);
+        assert_eq!(decoded.pdu.kind(), PduKind::Trap);
         assert_eq!(
-            decoded.pdu.v1_trap.as_ref().unwrap().generic_trap,
+            match &decoded.pdu {
+                Pdu::V1Trap { fields, .. } => fields.generic_trap,
+                _ => panic!(),
+            },
             generic_trap
         );
         assert_eq!(
-            decoded.pdu.v1_trap.as_ref().unwrap().enterprise,
+            match &decoded.pdu {
+                Pdu::V1Trap { fields, .. } => fields.enterprise.clone(),
+                _ => panic!(),
+            },
             oid(&[1, 3, 6, 1, 4, 1, 999])
         );
-        assert_eq!(decoded.pdu.v1_trap.as_ref().unwrap().timestamp, 123456);
+        assert_eq!(
+            match &decoded.pdu {
+                Pdu::V1Trap { fields, .. } => fields.timestamp,
+                _ => panic!(),
+            },
+            123456
+        );
     }
 }
 
@@ -773,7 +771,7 @@ fn encode_rejects_generic_trap_out_of_range() {
         .unwrap_err();
         assert_eq!(
             err.message,
-            format!("generic-trap {generic_trap} must be between 0 and 6")
+            format!("Unsupported generic-trap value {generic_trap}")
         );
     }
 }
@@ -794,7 +792,7 @@ fn raw_trap_payload(generic_trap: u8, specific_trap: u8, agent_addr: &[u8]) -> V
 fn decode_rejects_generic_trap_out_of_range() {
     let raw = etlv(0xA4, &raw_trap_payload(7, 5, &[0xCB, 0x00, 0x71, 0x07]));
     let err = decode_pdu(&raw).unwrap_err();
-    assert_eq!(err.message, "generic-trap 7 must be between 0 and 6");
+    assert_eq!(err.message, "Unsupported generic-trap value 7");
 }
 
 #[test]
@@ -805,7 +803,7 @@ fn encode_rejects_negative_specific_trap() {
         trap_pdu(6, -1, Ipv4Addr::new(192, 0, 2, 1), 123456),
     );
     let err = encode_message(&message).unwrap_err();
-    assert_eq!(err.message, "specific-trap -1 cannot be negative");
+    assert_eq!(err.message, "specific-trap out of range: -1");
 }
 
 #[test]
@@ -813,7 +811,7 @@ fn decode_rejects_negative_specific_trap() {
     // 0xFF as INTEGER content decodes to -1.
     let raw = etlv(0xA4, &raw_trap_payload(1, 0xFF, &[0xCB, 0x00, 0x71, 0x07]));
     let err = decode_pdu(&raw).unwrap_err();
-    assert_eq!(err.message, "specific-trap -1 cannot be negative");
+    assert_eq!(err.message, "specific-trap out of range: -1");
 }
 
 #[test]
@@ -840,7 +838,7 @@ fn v1_community_bytes_roundtrip() {
     );
     let decoded = decode_message(&encode_message(&message).unwrap()).unwrap();
     assert_eq!(decoded.community, vec![0xFF, 0xFE]);
-    assert_eq!(decoded.pdu.kind, PduKind::Trap);
+    assert_eq!(decoded.pdu.kind(), PduKind::Trap);
 }
 
 // ── test_v3_wire.py offset vectors (78/202/302) ─────────────────────────────
@@ -927,4 +925,102 @@ fn encode_message_rejects_v3_version() {
         err.message.contains("codec::v3 envelope"),
         "unexpected message: {err}"
     );
+}
+
+// ── Phase 1 BER/ASN.1 & PDU version edge-case matrix ─────────────────────────
+
+#[test]
+fn ber_rejects_0xff_and_overflow_lengths_and_empty_tlvs() {
+    // Empty input
+    assert!(decode_value(&[]).is_err());
+    // Indefinite / 0xFF length (X.690 §8.1.3.5)
+    assert!(decode_value(&hex("04ff00")).is_err());
+    // 9-byte length overflowing usize on 64-bit
+    assert!(decode_value(&hex("0489010000000000000000")).is_err());
+    // Truncated length & truncated content
+    assert!(decode_value(&hex("0481")).is_err());
+    assert!(decode_value(&hex("04056162")).is_err());
+    // Trailing bytes after TLV
+    assert!(decode_value(&hex("05000500")).is_err());
+}
+
+#[test]
+fn oid_rejects_leading_0x80_base128_and_leading_plus() {
+    // Non-canonical base-128 subidentifier with leading 0x80
+    assert!(decode_value(&hex("06042b068001")).is_err());
+    // Leading '+' in OID string
+    assert!(Oid::parse("+1.3.6.1").is_err());
+    assert!(Oid::parse("1.+3.6.1").is_err());
+}
+
+#[test]
+fn unsigned_rejects_more_than_9_bytes_and_non_minimal() {
+    // 17-byte Counter64 (> 9 bytes) must be rejected cleanly
+    let mut overlong = vec![0x46, 0x11];
+    overlong.extend_from_slice(&[0x00; 16]);
+    overlong.push(0x01);
+    assert!(decode_value(&overlong).is_err());
+}
+
+#[test]
+fn decode_message_enforces_v1_v2c_pdu_and_value_compatibility() {
+    let v1_trap_pdu = trishul_snmp::codec::pdu::Pdu::v1_trap(
+        trishul_snmp::codec::pdu::V1TrapFields {
+            enterprise: Oid::parse("1.3.6.1.4.1.9999").unwrap(),
+            agent_addr: std::net::Ipv4Addr::LOCALHOST,
+            generic_trap: 6,
+            specific_trap: 1,
+            timestamp: 100,
+        },
+        Vec::new(),
+    );
+    let trap_wire = encode_message(&trishul_snmp::codec::message::SnmpMessage {
+        version: SnmpVersion::V1,
+        community: b"public".to_vec(),
+        pdu: v1_trap_pdu,
+    });
+    let v1_with_counter64 = encode_message(&trishul_snmp::codec::message::SnmpMessage {
+        version: SnmpVersion::V1,
+        community: b"public".to_vec(),
+        pdu: trishul_snmp::codec::pdu::Pdu::response(
+            1,
+            0,
+            0,
+            vec![VarBind::new(
+                Oid::parse("1.3.6.1.2.1.1.3.0").unwrap(),
+                SnmpValue::Counter64(42),
+            )],
+        ),
+    });
+    if let Ok(bytes) = v1_with_counter64 {
+        assert!(
+            decode_message(&bytes).is_err(),
+            "v1 Response with Counter64 must be rejected"
+        );
+    }
+    if let Ok(mut bytes) = trap_wire
+        && let Some(pos) = bytes.windows(3).position(|w| w == [0x02, 0x01, 0x00])
+    {
+        bytes[pos + 2] = 0x01;
+        assert!(
+            decode_message(&bytes).is_err(),
+            "v2c with v1 Trap must be rejected"
+        );
+    }
+}
+
+#[test]
+fn decode_pdu_accepts_negative_request_id() {
+    // GetRequest (0xa0) with request-id = -1 (02 01 ff), error-status = 0, error-index = 0, empty varbinds
+    // RFC 3416 defines request-id as Integer32 (signed 32-bit).
+    let pdu_bytes = hex("a00b0201ff0201000201003000");
+    let msg_bytes = [
+        vec![0x30, (3 + 8 + pdu_bytes.len()) as u8],
+        hex("020101"),           // v2c
+        hex("04067075626c6963"), // "public"
+        pdu_bytes,
+    ]
+    .concat();
+    let decoded = decode_message(&msg_bytes).unwrap();
+    assert_eq!(decoded.pdu.request_id(), -1);
 }

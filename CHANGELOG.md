@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-10
+
+### Added
+
+- **Modular feature flags**: `v3`, `mib`, `cli` (all in `default`), plus `serde` and `tracing` (`default-features = false` compiles a lightweight v1/v2c core without crypto, JSON, or CLI dependencies).
+- **Zero-copy BER codec & `CompactOid`**: `Oid` uses inline stack storage (`SmallVec`-style up to 16 arcs, `<= 56` bytes), `BerWriter` encodes directly in reverse into a single `Vec<u8>`, and `BerReader` borrows slices without intermediate allocations.
+- **Shared-socket `TransportPool`**: `Manager::with_transport_pool` multiplexes many targets over a single UDP socket, avoiding per-target socket exhaustion in large fleet polling.
+- **Fleet-wide `UsmKeyCache`**: `V3Config::with_key_cache` shares derived `Ku` keys across sessions using identical passphrases, avoiding repeated 1 MiB RFC 3414 KDF runs.
+- **Typed `ErrorStatus` & `SnmpValue` ergonomics**: `ErrorStatus` enum covering RFC 3416 codes `0..=18`, `SnmpValue::Integer(i32)` and `Box<Oid>`, lazy `VarBindEnrichment`, and `From` / `Display` / `AsRef` conversions.
+- **Python PyO3 bindings (`crates/trishul-snmp-py` / `trishul-snmp-rs`)**: Zero-`unsafe` ABI3 (Python 3.10+) `cdylib` extension exposing `V2cClient`, `V3Client`, `SharedPoller`, and OID/BER codec helpers with GIL release during Tokio I/O, `maturin` wheel builds, and `pytest` suite.
+- **RFC crypto KATs, Criterion benchmarks, `proptest` & `cargo-fuzz`**: RFC 3414/4231/7860/NIST SP 800-38A test vectors, 5 Criterion benchmark suites under `benches/`, expanded `proptest` round-trip/truncation/bit-flip properties, 7 `cargo-fuzz` targets under `fuzz/`, and `examples/{v3_get,mib_walk,responder}.rs`.
+
+### Changed
+
+- **Encapsulated builders (`0.1.x` → `0.2.0`)**: `V1Config`, `V2cConfig`, `V3Config`, `ResponderConfig`, and `ListenerConfig` use constructors and `with_*` builder methods; `Target::try_from` replaces fallible `From` conversions; `Pdu::request_id` is `i32`; `AuthProtocol::None_` renamed to `AuthProtocol::None`; `Error` is `#[non_exhaustive]` with `TransportError::Io(Arc<std::io::Error>)`.
+- **De-flaked test suite & hardened CI**: `tokio::test(start_paused = true)` + `Notify` synchronization, `#[ignore]` gating for `net-snmp` `snmpd` conformance tests, `Swatinem/rust-cache@v2`, `--locked`, `RUSTDOCFLAGS="-D warnings"`, feature-matrix checks, `cargo-deny` (`deny.toml`), `cargo-llvm-cov`, and `.github/dependabot.yml`.
+
+### Security
+
+- **RFC 3414 USM & replay hardening**: Strict `engine_id` and time-window enforcement on responder and `InformRequest` listener paths, `authNoPriv` `usmStatsNotInTimeWindows` REPORT emission per RFC 3414 §3.2.7a/8b, `msg_id` and engine-length validation during discovery, forward-latching replay guard with integer-second arithmetic, and `Zeroizing` wrappers on key material and passphrases.
+- **Symlink-safe MIB loader & bounded allocations**: Indefinite-length BER rejection, `MAX_PDU_VARBINDS` and `MAX_SNMP_STRING_BYTES` caps, and strict JSON MIB bundle schema/size bounds.
+
 ## [0.1.1] - 2026-10-06
 
 ### Added

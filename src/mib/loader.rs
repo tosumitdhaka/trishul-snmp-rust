@@ -1,11 +1,11 @@
-//! Bundle loading entry points (← mib/loader.py)
+//! Bundle loading entry points
 //!
 //! `load_bundle` accepts a module JSON file or a bundle directory. A directory
 //! may carry an optional `manifest.json` inventory (with the `schema_version`
 //! gate) and an optional `oid_index.json` accelerator sidecar; without a
 //! manifest every `*.json` module file except the two sidecars is loaded in
 //! sorted name order. Duplicate module names are rejected deterministically,
-//! naming both conflicting files (loader.py:47–72).
+//! naming both conflicting files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -18,11 +18,11 @@ use crate::mib::registry::{OidIndexEntry, RegistryInner};
 use crate::types::oid::Oid;
 
 /// The two sidecar filenames excluded from manifest-less directory discovery
-/// (loader.py:22).
+///.
 const SIDECAR_FILENAMES: [&str; 2] = ["manifest.json", "oid_index.json"];
 
 /// Loads a bundle from a module JSON file or a directory of module JSON files
-/// (loader.py:31–44).
+///.
 pub fn load_bundle(path: impl AsRef<Path>) -> Result<MibBundle, Error> {
     let source = expanduser(path.as_ref());
     if source.is_file() {
@@ -47,14 +47,14 @@ pub fn load_bundle(path: impl AsRef<Path>) -> Result<MibBundle, Error> {
 }
 
 /// A discovered bundle directory: the module files to load plus the optional
-/// accelerator index (loader.py:25–29).
+/// accelerator index.
 struct LoadedDirectory {
     module_paths: Vec<PathBuf>,
     oid_index: BTreeMap<Oid, OidIndexEntry>,
 }
 
 /// Loads module files into a registry, rejecting duplicate module names
-/// (loader.py:47–72).
+///.
 fn build_registry(
     module_paths: &[PathBuf],
     oid_index: BTreeMap<Oid, OidIndexEntry>,
@@ -87,7 +87,7 @@ fn load_module_json(path: &Path) -> Result<MibModuleRecord, BundleError> {
 }
 
 /// Discovers a bundle directory's module files and optional accelerator
-/// (loader.py:80–102).
+///.
 fn discover_directory(path: &Path) -> Result<LoadedDirectory, BundleError> {
     let manifest_path = path.join("manifest.json");
     let module_paths = if manifest_path.exists() {
@@ -115,7 +115,7 @@ fn discover_directory(path: &Path) -> Result<LoadedDirectory, BundleError> {
     })
 }
 
-/// Sorted `*.json` module files excluding the sidecars (loader.py:86–92).
+/// Sorted `*.json` module files excluding the sidecars.
 fn directory_module_paths(path: &Path) -> Result<Vec<PathBuf>, BundleError> {
     let entries = fs::read_dir(path).map_err(|e| BundleError::Load(e.to_string()))?;
     let mut paths = Vec::new();
@@ -131,10 +131,10 @@ fn directory_module_paths(path: &Path) -> Result<Vec<PathBuf>, BundleError> {
     Ok(paths)
 }
 
-/// Reads the manifest and resolves its module inventory (loader.py:105–143).
+/// Reads the manifest and resolves its module inventory.
 ///
 /// Containment follows symlinks: `fs::canonicalize` resolves the module path
-/// the way Python's `Path.resolve()` does (loader.py:128–133), so a manifest
+/// the way Python's `Path.resolve()` does, so a manifest
 /// entry pointing through a symlink at a file outside the bundle directory is
 /// rejected. For paths that do not exist yet (checked after containment),
 /// canonicalization fails and a lexical normalization is used instead —
@@ -217,7 +217,7 @@ fn module_paths_from_manifest(
     Ok(module_paths)
 }
 
-/// Extracts a module filename from a manifest entry (loader.py:146–156).
+/// Extracts a module filename from a manifest entry.
 fn manifest_module_filename(
     entry: &serde_json::Value,
     manifest_path: &Path,
@@ -238,7 +238,7 @@ fn manifest_module_filename(
     })
 }
 
-/// Loads the `oid_index.json` accelerator sidecar (loader.py:159–186).
+/// Loads the `oid_index.json` accelerator sidecar.
 fn load_oid_index(path: &Path) -> Result<BTreeMap<Oid, OidIndexEntry>, BundleError> {
     let payload = read_json(path)?;
     if !payload.is_object() {
@@ -302,7 +302,7 @@ fn load_oid_index(path: &Path) -> Result<BTreeMap<Oid, OidIndexEntry>, BundleErr
     Ok(normalized)
 }
 
-/// Reads and JSON-parses a bundle artifact (loader.py:189–196). Missing files
+/// Reads and JSON-parses a bundle artifact. Missing files
 /// and malformed JSON map to the reference's messages.
 fn read_json(path: &Path) -> Result<serde_json::Value, BundleError> {
     let text = match fs::read_to_string(path) {
@@ -327,7 +327,7 @@ fn read_json(path: &Path) -> Result<serde_json::Value, BundleError> {
 }
 
 /// Lexically normalizes a path (`Path::resolve`-like, without touching the
-/// filesystem) for the manifest in-bundle containment check (loader.py:129).
+/// filesystem) for the manifest in-bundle containment check.
 fn lexical_resolve(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -342,11 +342,14 @@ fn lexical_resolve(path: &Path) -> PathBuf {
     out
 }
 
-/// `~`/`~/…` expansion for the bundle path (loader.py:32). On unix the
+/// `~`/`~/…` expansion for the bundle path. On unix the
 /// reference's `Path.expanduser()` `~user` form is also handled (§8); on
 /// non-unix the documented `~`/`~/`-only limitation stays.
 #[cfg(unix)]
 fn expanduser(path: &Path) -> PathBuf {
+    if !path.to_string_lossy().starts_with('~') {
+        return path.to_path_buf();
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     expanduser_with(path, home.as_deref(), &passwd)
@@ -378,7 +381,7 @@ fn expanduser_with(path: &Path, home: Option<&Path>, passwd_content: &str) -> Pa
     path.to_path_buf()
 }
 
-/// `~`/`~/…` expansion for the bundle path (loader.py:32); the reference's
+/// `~`/`~/…` expansion for the bundle path; the reference's
 /// `~user` form needs the pwd module, so the documented limitation stays on
 /// non-unix (§8).
 #[cfg(not(unix))]

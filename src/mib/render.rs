@@ -1,4 +1,4 @@
-//! Enum/BITS/units enrichment (← mib/render.py)
+//! Enum/BITS/units enrichment
 //!
 //! `enrich_varbinds` attaches the symbolic name and value-rendering metadata
 //! to each varbind when a bundle is available: enum labels render as
@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 
 use crate::mib::MibBundle;
 use crate::types::value::SnmpValue;
-use crate::types::varbind::{OidMatch, VarBind};
+use crate::types::varbind::{OidMatch, VarBind, VarBindEnrichment};
 
 /// Attaches symbolic names and value metadata when a bundle is available
-/// (render.py:19–60).
+///.
 pub fn enrich_varbinds(bundle: Option<&MibBundle>, varbinds: Vec<VarBind>) -> Vec<VarBind> {
     if bundle.is_none() {
         // Fresh varbinds, exactly like render.py:22–30: enrichment fields are
@@ -22,45 +22,47 @@ pub fn enrich_varbinds(bundle: Option<&MibBundle>, varbinds: Vec<VarBind>) -> Ve
         // stale metadata), only the raw display string is populated.
         return varbinds
             .into_iter()
-            .map(|varbind| VarBind {
-                matched: None,
-                display_name: None,
-                display_value: Some(varbind.value.to_string()),
-                enum_label: None,
-                units: None,
-                ..varbind
+            .map(|mut varbind| {
+                let dv = varbind.value.to_string();
+                varbind.enrichment = Some(Box::new(VarBindEnrichment {
+                    display_value: Some(dv),
+                    ..Default::default()
+                }));
+                varbind
             })
             .collect();
     }
     let bundle = bundle.expect("checked above");
 
     let mut enriched = Vec::with_capacity(varbinds.len());
-    for varbind in varbinds {
+    for mut varbind in varbinds {
         let match_ = bundle.lookup(&varbind.oid).ok();
-        let metadata = match_
+        let node = match_
             .as_ref()
-            .and_then(|_| bundle.lookup_metadata(&varbind.oid));
+            .and_then(|m| bundle.resolve_node(&m.module, &m.symbol));
         let enum_label = match (&varbind.value, &match_) {
-            (SnmpValue::Integer(value), Some(match_)) => resolve_enum_label(bundle, match_, *value),
+            (SnmpValue::Integer(value), Some(match_)) => {
+                resolve_enum_label(bundle, match_, i64::from(*value))
+            }
             _ => None,
         };
         let display_name = match_
             .as_ref()
             .map(|m| bundle.display_symbolic_from_match(m));
         let display_value = render_value(bundle, &varbind, match_.as_ref(), enum_label.as_deref());
-        enriched.push(VarBind {
+        varbind.enrichment = Some(Box::new(VarBindEnrichment {
             matched: match_,
             display_name,
             display_value: Some(display_value),
             enum_label,
-            units: metadata.and_then(|m| m.units.clone()),
-            ..varbind
-        });
+            units: node.and_then(|n| n.units.clone()),
+        }));
+        enriched.push(varbind);
     }
     enriched
 }
 
-/// The rendered value text for a varbind (render.py:69–90).
+/// The rendered value text for a varbind.
 fn render_value(
     bundle: &MibBundle,
     varbind: &VarBind,
@@ -69,7 +71,7 @@ fn render_value(
 ) -> String {
     match &varbind.value {
         SnmpValue::ObjectIdentifier(oid) => bundle
-            .translate(&oid.display())
+            .display_symbolic(oid)
             .unwrap_or_else(|_| varbind.value.to_string()),
         SnmpValue::Integer(value) if enum_label.is_some() => {
             format!("{}({value})", enum_label.expect("checked above"))
@@ -90,7 +92,7 @@ fn render_value(
     }
 }
 
-/// Resolves the enum label for an INTEGER value (render.py:93–113): the node's
+/// Resolves the enum label for an INTEGER value: the node's
 /// inline `enums` map first, then the node's enum constraints, then the
 /// imported textual convention's enum constraints.
 fn resolve_enum_label(bundle: &MibBundle, match_: &OidMatch, value: i64) -> Option<String> {
@@ -114,7 +116,7 @@ fn resolve_enum_label(bundle: &MibBundle, match_: &OidMatch, value: i64) -> Opti
 }
 
 /// Resolves `(label, bit)` pairs for set bits when `match_` owns a BITS
-/// object (render.py:129–156). BITS octet strings encode bit 0 as the most
+/// object. BITS octet strings encode bit 0 as the most
 /// significant bit of the first byte. `None` for non-BITS objects.
 fn resolve_bits_labels(
     bundle: &MibBundle,
@@ -141,7 +143,7 @@ fn resolve_bits_labels(
     Some(labels)
 }
 
-/// Resolves the label→bit map for a BITS object (render.py:159–174): the
+/// Resolves the label→bit map for a BITS object: the
 /// node's inline `enums` when it is a BITS node, the node's bits constraints,
 /// or the imported textual convention's bits constraints.
 fn bits_enum_map(
@@ -163,7 +165,7 @@ fn bits_enum_map(
     None
 }
 
-/// Whether `node` is a BITS object (render.py:177–185): inline BITS syntax or
+/// Whether `node` is a BITS object: inline BITS syntax or
 /// bits constraints, or a textual convention whose base type is BITS.
 fn is_bits_node(bundle: &MibBundle, match_: &OidMatch, node: &crate::mib::model::MibNode) -> bool {
     if node.syntax.as_deref() == Some("BITS")
@@ -181,12 +183,12 @@ fn is_bits_node(bundle: &MibBundle, match_: &OidMatch, node: &crate::mib::model:
         || constraint_kind(type_record.constraints.as_ref()) == Some("bits")
 }
 
-/// The `kind` field of a constraint object (render.py:188–192).
+/// The `kind` field of a constraint object.
 fn constraint_kind(constraints: Option<&serde_json::Value>) -> Option<&str> {
     constraints?.as_object()?.get("kind")?.as_str()
 }
 
-/// Builds a label→number map from enum/bits constraint data (render.py:
+// Builds a label→number map from enum/bits constraint data (render.py:
 /// 195–212).
 fn constraint_enum_map(constraints: Option<&serde_json::Value>) -> Option<BTreeMap<String, i64>> {
     let kind = constraint_kind(constraints)?;
@@ -209,7 +211,7 @@ fn constraint_enum_map(constraints: Option<&serde_json::Value>) -> Option<BTreeM
 }
 
 /// Extracts a `[label, number]` pair from one constraint-data item, skipping
-/// malformed items the way the reference does (render.py:204–211). Numbers
+/// malformed items the way the reference does. Numbers
 /// accept JSON booleans (`isinstance(item[1], int)` in Python — `true` is an
 /// int subclass, so `["up", true]` maps `up` → 1).
 fn constraint_pair(item: &serde_json::Value) -> Option<(String, i64)> {
@@ -224,14 +226,14 @@ fn constraint_pair(item: &serde_json::Value) -> Option<(String, i64)> {
     Some((label.to_string(), number?))
 }
 
-/// Resolves the label for `value` from a label→number map (render.py:115–126).
+/// Resolves the label for `value` from a label→number map.
 fn enum_label_from_map(enums: &BTreeMap<String, i64>, value: i64) -> Option<String> {
     enums
         .iter()
         .find_map(|(label, number)| (*number == value).then(|| label.clone()))
 }
 
-/// Resolves the label for `value` from an enum constraint (render.py:222–244).
+/// Resolves the label for `value` from an enum constraint.
 fn enum_label_from_constraints(
     constraints: Option<&serde_json::Value>,
     value: i64,
@@ -252,7 +254,7 @@ fn enum_label_from_constraints(
     None
 }
 
-/// The object or notification node behind a match (render.py:215–219).
+/// The object or notification node behind a match.
 fn resolve_node<'a>(
     bundle: &'a MibBundle,
     match_: &OidMatch,
@@ -273,7 +275,7 @@ mod tests {
     use crate::types::oid::Oid;
 
     /// Builds an in-memory bundle from module payloads (the reference's
-    /// `_bundle_from_payloads`, test_mib_internals.py:120–131).
+    // `_bundle_from_payloads`, test_mib_internals.py:120–131).
     fn bundle_from_payloads(payloads: &[&serde_json::Value]) -> MibBundle {
         let mut modules = BTreeMap::new();
         for payload in payloads {
@@ -287,7 +289,7 @@ mod tests {
         )
     }
 
-    /// The reference's `_match` helper (test_mib_internals.py:133–139): a
+    /// The reference's `_match` helper: a
     /// hand-rolled `OidMatch` keyed by symbol.
     fn match_for(symbol: &str, module: &str) -> OidMatch {
         let base_oid = match symbol {
@@ -302,14 +304,14 @@ mod tests {
             module: module.to_string(),
             symbol: symbol.to_string(),
             matched_oid: base_oid,
-            suffix: Oid::empty(),
+            suffix: Vec::new(),
             class_name: None,
             object_type: None,
             nodetype: None,
         }
     }
 
-    /// The APP-MIB payload builder (test_mib_internals.py:_app_payload).
+    /// The APP-MIB payload builder.
     fn app_payload(
         syntax: Option<&str>,
         imports: Option<&serde_json::Value>,
@@ -484,22 +486,22 @@ mod tests {
         // already-enriched varbind resets the stale metadata, keeping only the
         // raw display string.
         let input = VarBind {
-            matched: Some(match_for("status", "APP-MIB")),
-            display_name: Some("APP-MIB::status".to_string()),
-            display_value: Some("stale".to_string()),
-            enum_label: Some("up".to_string()),
-            units: Some("bits".to_string()),
-            ..VarBind::new(
-                Oid::from_arcs(&[1, 3, 6, 1]).unwrap(),
-                SnmpValue::Integer(1),
-            )
+            oid: Oid::from_arcs(&[1, 3, 6, 1]).unwrap(),
+            value: SnmpValue::Integer(1),
+            enrichment: Some(Box::new(crate::types::varbind::VarBindEnrichment {
+                matched: Some(match_for("status", "APP-MIB")),
+                display_name: Some("APP-MIB::status".to_string()),
+                display_value: Some("stale".to_string()),
+                enum_label: Some("up".to_string()),
+                units: Some("bits".to_string()),
+            })),
         };
         let enriched = enrich_varbinds(None, vec![input]);
-        assert_eq!(enriched[0].matched, None);
-        assert_eq!(enriched[0].display_name, None);
-        assert_eq!(enriched[0].display_value.as_deref(), Some("1"));
-        assert_eq!(enriched[0].enum_label, None);
-        assert_eq!(enriched[0].units, None);
+        assert_eq!(enriched[0].matched(), None);
+        assert_eq!(enriched[0].display_name(), None);
+        assert_eq!(enriched[0].display_value(), Some("1"));
+        assert_eq!(enriched[0].enum_label(), None);
+        assert_eq!(enriched[0].units(), None);
     }
 
     #[test]

@@ -10,7 +10,6 @@ use trishul_snmp::time::{Clock, Rng, SystemClock};
 use trishul_snmp::types::oid::Oid;
 use trishul_snmp::types::value::SnmpValue;
 use trishul_snmp::types::varbind::VarBind;
-use zeroize::Zeroizing;
 
 use super::fake::CounterRng;
 
@@ -21,26 +20,26 @@ pub fn make_v3_user(level: &str, username: &str) -> UsmUser {
     match level {
         "noAuthNoPriv" => UsmUser::new(
             username.to_string(),
-            AuthProtocol::None_,
-            AuthKey::Passphrase(Vec::new()),
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
+            AuthProtocol::None,
+            AuthKey::passphrase(Vec::new()),
+            PrivProtocol::None,
+            PrivKey::passphrase(Vec::new()),
         )
         .unwrap(),
         "authNoPriv" => UsmUser::new(
             username.to_string(),
             AuthProtocol::Md5,
-            AuthKey::Localized(Zeroizing::new(vec![0xaa; 16])),
-            PrivProtocol::None_,
-            PrivKey::Passphrase(Vec::new()),
+            AuthKey::localized(vec![0xaa; 16]),
+            PrivProtocol::None,
+            PrivKey::passphrase(Vec::new()),
         )
         .unwrap(),
         "authPriv" => UsmUser::new(
             username.to_string(),
             AuthProtocol::Md5,
-            AuthKey::Localized(Zeroizing::new(vec![0xaa; 16])),
+            AuthKey::localized(vec![0xaa; 16]),
             PrivProtocol::Aes128,
-            PrivKey::Passphrase(b"privpassword12345".to_vec()),
+            PrivKey::passphrase(b"privpassword12345".to_vec()),
         )
         .unwrap(),
         _ => panic!("unexpected test security level: {level}"),
@@ -53,9 +52,9 @@ pub fn make_passphrase_user() -> UsmUser {
     UsmUser::new(
         "listener".to_string(),
         AuthProtocol::Md5,
-        AuthKey::Passphrase(b"authpassword1".to_vec()),
+        AuthKey::passphrase(b"authpassword1".to_vec()),
         PrivProtocol::Aes128,
-        PrivKey::Passphrase(b"privpassword1".to_vec()),
+        PrivKey::passphrase(b"privpassword1".to_vec()),
     )
     .unwrap()
 }
@@ -76,7 +75,7 @@ pub fn make_local_engine(fill: u8, boots: u32, time: u32) -> UsmLocalEngine {
 pub fn make_raw_notification(
     user: &UsmUser,
     pdu_type: PduKind,
-    request_id: u32,
+    request_id: i32,
     local_engine: Option<UsmLocalEngine>,
     peer_engine: Option<UsmLocalEngine>,
 ) -> Vec<u8> {
@@ -90,17 +89,17 @@ pub fn make_raw_notification(
     if let Some(peer) = peer_engine {
         model.adopt_engine_state(peer.engine_id, peer.engine_boots, peer.engine_time);
     }
-    let pdu = Pdu {
-        kind: pdu_type,
+    let pdu = Pdu::from_kind(
+        pdu_type,
         request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![VarBind::new(
+        0,
+        0,
+        vec![VarBind::new(
             Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
             SnmpValue::Integer(7),
         )],
-        v1_trap: None,
-    };
+    )
+    .unwrap();
     model.wrap_pdu(&pdu).unwrap()
 }
 

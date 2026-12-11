@@ -1,35 +1,220 @@
-//! Walk stop rules (← walk.py)
+//! Subtree walk stop rules and streaming walker.
 
+use std::collections::VecDeque;
 use std::future::Future;
 
+use crate::codec::message::SnmpVersion;
 use crate::error::Error;
+use crate::manager::Manager;
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::{ErrorStatus, Response, VarBind};
 
-/// Options controlling subtree walks (← walk.py:walk, bulkwalk).
+/// Options controlling subtree walks.
 #[derive(Clone, Copy, Debug)]
 pub struct WalkOptions {
     /// Use GETBULK (v2c+). Ignored for v1, which always GETNEXTs.
     pub bulk: bool,
-    /// GETBULK repetition count (default 10).
+    /// GETBULK repetition count (default 25).
     pub max_repetitions: u32,
+    /// Optional cap on total yielded varbinds (`None` = unlimited).
+    pub max_varbinds: Option<usize>,
+    /// Optional cap on total SNMP round-trips (`None` = unlimited).
+    pub max_requests: Option<usize>,
 }
 
 impl Default for WalkOptions {
     fn default() -> Self {
         Self {
             bulk: true,
-            max_repetitions: 10,
+            max_repetitions: 25,
+            max_varbinds: None,
+            max_requests: None,
         }
     }
 }
 
-/// Walks a subtree, implementing the reference stop rules verbatim
-/// (← walk.py:36, 79–105).
-///
-/// `request_fn(current_oid, max_repetitions)` performs one GETNEXT
-/// (`None`) or GETBULK (`Some(n)`) and returns the response.
+impl WalkOptions {
+    /// Sets whether GETBULK is used on v2c/v3.
+    #[must_use]
+    pub fn with_bulk(mut self, bulk: bool) -> Self {
+        self.bulk = bulk;
+        self
+    }
+
+    /// Sets the GETBULK `max_repetitions` count.
+    #[must_use]
+    pub fn with_max_repetitions(mut self, max_repetitions: u32) -> Self {
+        self.max_repetitions = max_repetitions;
+        self
+    }
+
+    /// Caps the maximum number of varbinds yielded by the walk.
+    #[must_use]
+    pub fn with_max_varbinds(mut self, max_varbinds: usize) -> Self {
+        self.max_varbinds = Some(max_varbinds);
+        self
+    }
+
+    /// Caps the maximum number of SNMP request round-trips performed.
+    #[must_use]
+    pub fn with_max_requests(mut self, max_requests: usize) -> Self {
+        self.max_requests = Some(max_requests);
+        self
+    }
+}
+
+/// Async streaming subtree walker returned by [`Manager::walk_stream`].
+pub struct WalkStream<'a> {
+    manager: &'a Manager,
+    root: Oid,
+    current: Oid,
+    bulk: bool,
+    max_repetitions: u32,
+    max_varbinds: Option<usize>,
+    max_requests: Option<usize>,
+    v1: bool,
+    yielded: usize,
+    requests: usize,
+    buffer: VecDeque<VarBind>,
+    done: bool,
+}
+
+impl<'a> WalkStream<'a> {
+    pub(crate) fn new(manager: &'a Manager, root: Oid, opts: WalkOptions) -> Result<Self, Error> {
+        let v1 = manager.version() == SnmpVersion::V1;
+        let bulk = !v1 && opts.bulk;
+        if bulk && opts.max_repetitions == 0 {
+            return Err(Error::InvalidInput(
+                "max_repetitions must be greater than 0 for GETBULK walk".to_string(),
+            ));
+        }
+        Ok(Self {
+            manager,
+            current: root.clone(),
+            root,
+            bulk,
+            max_repetitions: opts.max_repetitions,
+            max_varbinds: opts.max_varbinds,
+            max_requests: opts.max_requests,
+            v1,
+            yielded: 0,
+            requests: 0,
+            buffer: VecDeque::new(),
+            done: false,
+        })
+    }
+
+    /// Yields the next varbind in the subtree, or `None` when the walk ends.
+    pub async fn next(&mut self) -> Option<Result<VarBind, Error>> {
+        if self.max_varbinds.is_some_and(|cap| self.yielded >= cap) {
+            self.done = true;
+            return None;
+        }
+        if let Some(vb) = self.buffer.pop_front() {
+            self.yielded += 1;
+            return Some(Ok(vb));
+        }
+        if self.done {
+            return None;
+        }
+
+        loop {
+            if self.max_requests.is_some_and(|cap| self.requests >= cap) {
+                self.done = true;
+                return None;
+            }
+            self.requests += 1;
+
+            let max_reps = if self.bulk {
+                Some(self.max_repetitions)
+            } else {
+                None
+            };
+            let response = match self.manager.get_oid(&self.current, max_reps).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    self.done = true;
+                    return Some(Err(err));
+                }
+            };
+
+            if response.error_status != ErrorStatus::NoError {
+                if self.bulk
+                    && response.error_status == ErrorStatus::TooBig
+                    && self.max_repetitions > 1
+                {
+                    self.max_repetitions = (self.max_repetitions / 2).max(1);
+                    continue;
+                }
+                self.done = true;
+                if self.v1 && response.error_status == ErrorStatus::NoSuchName {
+                    return None;
+                }
+                return Some(Err(Error::WalkAborted {
+                    status: response.error_status,
+                    index: response.error_index,
+                }));
+            }
+            if response.varbinds.is_empty() {
+                self.done = true;
+                return None;
+            }
+
+            let mut stop = false;
+            let mut progressed = false;
+            for varbind in response.varbinds {
+                if varbind.value == SnmpValue::EndOfMibView {
+                    stop = true;
+                    break;
+                }
+                if !varbind.oid.starts_with(&self.root) {
+                    stop = true;
+                    break;
+                }
+                let prev_oid = if progressed {
+                    &self.buffer.back().expect("progressed").oid
+                } else {
+                    &self.current
+                };
+                if varbind.oid < *prev_oid {
+                    stop = true;
+                    break;
+                }
+                if varbind.oid == *prev_oid {
+                    continue;
+                }
+                self.buffer.push_back(varbind);
+                progressed = true;
+            }
+            if progressed && let Some(last) = self.buffer.back() {
+                self.current = last.oid.clone();
+            }
+
+            if stop || !progressed {
+                self.done = true;
+            }
+            if let Some(vb) = self.buffer.pop_front() {
+                self.yielded += 1;
+                return Some(Ok(vb));
+            }
+            if self.done {
+                return None;
+            }
+        }
+    }
+
+    /// Collects all remaining varbinds from the stream.
+    pub async fn collect_all(mut self) -> Result<Vec<VarBind>, Error> {
+        let mut results: Vec<VarBind> = Vec::new();
+        while let Some(item) = self.next().await {
+            results.push(item?);
+        }
+        Ok(results)
+    }
+}
+
+/// Walks a subtree using a caller-supplied request closure.
 ///
 /// Termination is decided on these signals, in order:
 /// - an error status: for v1, `NoSuchName` ends the walk cleanly; any other
@@ -50,14 +235,19 @@ where
     F: Fn(&Oid, Option<u32>) -> Fut,
     Fut: Future<Output = Result<Response, Error>> + Send,
 {
-    let mut results = Vec::new();
+    let mut results: Vec<VarBind> = Vec::new();
     let mut current = root.clone();
+    let mut current_max_reps = max_repetitions;
 
     loop {
         let response =
-            request_fn(&current, if bulk { Some(max_repetitions) } else { None }).await?;
+            request_fn(&current, if bulk { Some(current_max_reps) } else { None }).await?;
 
         if response.error_status != ErrorStatus::NoError {
+            if bulk && response.error_status == ErrorStatus::TooBig && current_max_reps > 1 {
+                current_max_reps = (current_max_reps / 2).max(1);
+                continue;
+            }
             if v1 && response.error_status == ErrorStatus::NoSuchName {
                 break;
             }
@@ -72,7 +262,7 @@ where
 
         let mut stop = false;
         let mut progressed = false;
-        for varbind in &response.varbinds {
+        for varbind in response.varbinds {
             if varbind.value == SnmpValue::EndOfMibView {
                 stop = true;
                 break;
@@ -81,26 +271,26 @@ where
                 stop = true;
                 break;
             }
-            if varbind.oid < current {
-                // Backtrack: the agent walked outside the subtree and came
-                // back. Reference walks terminate here rather than loop.
+            let prev_oid = if progressed {
+                &results.last().expect("progressed").oid
+            } else {
+                &current
+            };
+            if varbind.oid < *prev_oid {
                 stop = true;
                 break;
             }
-            if varbind.oid == current {
-                // Echo quirk: agent returns the requested OID unchanged.
+            if varbind.oid == *prev_oid {
                 continue;
             }
-            results.push(varbind.clone());
-            current = varbind.oid.clone();
+            results.push(varbind);
             progressed = true;
+        }
+        if progressed && let Some(last) = results.last() {
+            current = last.oid.clone();
         }
 
         if stop || !progressed {
-            // ``stop`` is terminal. ``not progressed`` means the response only
-            // echoed the requested OID back — zero progress, so terminate
-            // instead of looping against an agent that never advances
-            // (walk.py:99–105).
             break;
         }
     }
@@ -201,9 +391,6 @@ mod tests {
     #[tokio::test]
     async fn skips_echo_varbind_inside_a_progressing_response() {
         let root = oid(&[1, 3, 6, 1, 2, 1, 1, 3]);
-        // One response carrying an echo of the requested OID PLUS a real
-        // successor: the echo is dropped, the walk continues from the
-        // successor.
         let successor = oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]);
         let responses = vec![
             response(vec![
@@ -235,7 +422,6 @@ mod tests {
     #[tokio::test]
     async fn terminates_on_zero_progress_echo() {
         let root = oid(&[1, 3, 6, 1, 2, 1, 1, 3]);
-        // Agent only ever echoes the requested OID: zero progress, no loop.
         let request_fn = |_current: &Oid, _max: Option<u32>| async move {
             Ok(response(vec![vb(
                 &[1, 3, 6, 1, 2, 1, 1, 3],
@@ -322,7 +508,6 @@ mod tests {
     #[tokio::test]
     async fn stops_on_no_progress_after_two_rounds() {
         let root = oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]);
-        // Agent keeps returning the same OID forever.
         let request_fn = |_current: &Oid, _max: Option<u32>| async move {
             Ok(response(vec![vb(
                 &[1, 3, 6, 1, 2, 1, 1, 3, 0],

@@ -15,8 +15,6 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use trishul_snmp::codec::message::SnmpVersion;
-use trishul_snmp::codec::pdu::PduKind;
 use trishul_snmp::manager::Manager;
 use trishul_snmp::manager::walk::WalkOptions;
 use trishul_snmp::security::usm::kdf::{AuthProtocol, PrivProtocol};
@@ -25,7 +23,6 @@ use trishul_snmp::types::oid::Oid;
 use trishul_snmp::types::value::SnmpValue;
 use trishul_snmp::types::varbind::ErrorStatus;
 
-const AGENT_PORT: u16 = 1161;
 const SYSTEM_ROOT: &str = "1.3.6.1.2.1.1";
 const SYS_UPTIME_INSTANCE: &str = "1.3.6.1.2.1.1.3.0";
 const SYS_DESCR_INSTANCE: &str = "1.3.6.1.2.1.1.1.0";
@@ -41,7 +38,7 @@ fn manifest_dir() -> PathBuf {
 
 /// Builds the v1/v2c-only agent config from the fixture (drops the v3 users,
 /// notification sinks, and extra listeners; forces the single 1161 endpoint).
-fn adapted_conf() -> String {
+fn adapted_conf(port: u16) -> String {
     let fixture = std::fs::read_to_string(manifest_dir().join("fixtures/snmpd/snmpd.conf"))
         .expect("fixtures/snmpd/snmpd.conf must exist");
     let relevant = fixture
@@ -50,7 +47,7 @@ fn adapted_conf() -> String {
         .filter(|line| line.starts_with("rocommunity ") || line.starts_with("engineID "))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{relevant}\nagentaddress 127.0.0.1:{AGENT_PORT}\n")
+    format!("{relevant}\nagentaddress 127.0.0.1:{port}\n")
 }
 
 /// Builds the v3-only agent config: engineID + every `createUser`/`rouser`
@@ -152,9 +149,9 @@ impl Drop for AgentGuard {
     }
 }
 
-fn spawn_snmpd(conf: &str, name: &str) -> Option<(AgentGuard, PathBuf)> {
-    let workdir = manifest_dir().join(format!("target/snmpd-conformance/{name}"));
-    std::fs::create_dir_all(&workdir).ok()?;
+fn spawn_snmpd(conf: &str, name: &str) -> Option<(AgentGuard, common::mib::TempDir)> {
+    let tempdir = common::mib::TempDir::new(&format!("snmpd-conformance-{name}"));
+    let workdir = tempdir.path();
     let conf_path = workdir.join("snmpd.conf");
     std::fs::write(&conf_path, conf).ok()?;
     let child = Command::new("snmpd")
@@ -172,25 +169,21 @@ fn spawn_snmpd(conf: &str, name: &str) -> Option<(AgentGuard, PathBuf)> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    Some((AgentGuard(child), workdir))
+    Some((AgentGuard(child), tempdir))
 }
 
-/// Spawns the adapted agent; returns the child plus the working directory.
-fn spawn_agent() -> Option<(AgentGuard, PathBuf)> {
-    spawn_snmpd(&adapted_conf(), "main")
+/// Spawns the adapted agent on an OS-assigned port; returns the child plus temp dir.
+fn spawn_agent(port: u16) -> Option<(AgentGuard, common::mib::TempDir)> {
+    spawn_snmpd(&adapted_conf(port), "main")
 }
 
 /// Polls the agent until it answers a v2c GET or the deadline expires.
-async fn wait_for_agent(timeout: Duration) -> bool {
+async fn wait_for_agent(port: u16, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
-        let Ok(manager) = common::try_connect_v2c_manager_with(
-            AGENT_PORT,
-            "public",
-            Duration::from_millis(200),
-            0,
-        )
-        .await
+        let Ok(manager) =
+            common::try_connect_v2c_manager_with(port, "public", Duration::from_millis(200), 0)
+                .await
         else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
@@ -204,21 +197,23 @@ async fn wait_for_agent(timeout: Duration) -> bool {
 }
 
 #[tokio::test]
+#[ignore = "requires net-snmp snmpd (run with TSNMP_SNMPD=1 --ignored)"]
 async fn conformance_v1_v2c_get_getnext_getbulk_walk() {
     if !gate_open() {
         eprintln!("TSNMP_SNMPD unset: skipping snmpd conformance suite");
         return;
     }
 
-    let (agent, _workdir) = spawn_agent().expect("snmpd must be available and spawnable");
-    let ready = wait_for_agent(Duration::from_secs(10)).await;
+    let port = v3_effective_port(0);
+    let (agent, _workdir) = spawn_agent(port).expect("snmpd must be available and spawnable");
+    let ready = wait_for_agent(port, Duration::from_secs(10)).await;
     if !ready {
         agent.kill();
-        panic!("snmpd agent did not become ready on 127.0.0.1:{AGENT_PORT}");
+        panic!("snmpd agent did not become ready on 127.0.0.1:{port}");
     }
 
-    let v2c = common::test_v2c_manager_with(AGENT_PORT, "public", Duration::from_secs(1), 1).await;
-    let v1 = common::test_v1_manager_with(AGENT_PORT, "public", Duration::from_secs(1), 1).await;
+    let v2c = common::test_v2c_manager_with(port, "public", Duration::from_secs(1), 1).await;
+    let v1 = common::test_v1_manager_with(port, "public", Duration::from_secs(1), 1).await;
 
     // v2c GETs over the system subtree.
     let uptime = v2c
@@ -285,6 +280,7 @@ async fn conformance_v1_v2c_get_getnext_getbulk_walk() {
             WalkOptions {
                 bulk: true,
                 max_repetitions: 10,
+                ..Default::default()
             },
         )
         .await
@@ -305,6 +301,7 @@ async fn conformance_v1_v2c_get_getnext_getbulk_walk() {
             WalkOptions {
                 bulk: false,
                 max_repetitions: 10,
+                ..Default::default()
             },
         )
         .await
@@ -328,6 +325,7 @@ async fn conformance_v1_v2c_get_getnext_getbulk_walk() {
 }
 
 #[tokio::test]
+#[ignore = "requires net-snmp snmpd (run with TSNMP_SNMPD=1 --ignored)"]
 async fn conformance_v3_authnopriv_matrix() {
     if !gate_open() {
         eprintln!("TSNMP_SNMPD unset: skipping snmpd v3 conformance suite");
@@ -402,6 +400,7 @@ async fn conformance_v3_authnopriv_matrix() {
 }
 
 #[tokio::test]
+#[ignore = "requires net-snmp snmpd (run with TSNMP_SNMPD=1 --ignored)"]
 async fn conformance_v3_authpriv_matrix() {
     if !gate_open() {
         eprintln!("TSNMP_SNMPD unset: skipping snmpd v3 authPriv conformance suite");
@@ -546,14 +545,6 @@ async fn conformance_v3_authpriv_matrix() {
     eprintln!("conformance: v3 authPriv matrix passed against live snmpd");
 }
 
-#[test]
-fn version_marker_compiles() {
-    let _ = SnmpVersion::V1;
-    let _ = SnmpVersion::V2c;
-    let _ = SnmpVersion::V3;
-    let _ = PduKind::GetRequest;
-}
-
 // ── Responder inverse direction (real net-snmp clients → trishul responder) ──
 //
 // Port of test_snmpd_integration.py:466–619 — the plan.md Phase 7 gate: the
@@ -570,29 +561,29 @@ fn responder_objects() -> Vec<(
     use trishul_snmp::target::Target;
     vec![
         (
-            Target::from("1.3.6.1.2.1.1.1.0"),
+            "1.3.6.1.2.1.1.1.0".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::OctetString(
                 b"trishul-responder integration agent".to_vec(),
             )),
         ),
         (
-            Target::from("1.3.6.1.2.1.1.3.0"),
+            "1.3.6.1.2.1.1.3.0".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::TimeTicks(123456)),
         ),
         (
-            Target::from("1.3.6.1.2.1.2.2.1.1.1"),
+            "1.3.6.1.2.1.2.2.1.1.1".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::Integer(1)),
         ),
         (
-            Target::from("1.3.6.1.2.1.2.2.1.1.2"),
+            "1.3.6.1.2.1.2.2.1.1.2".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::Integer(2)),
         ),
         (
-            Target::from("1.3.6.1.2.1.2.2.1.2.1"),
+            "1.3.6.1.2.1.2.2.1.2.1".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::OctetString(b"eth0".to_vec())),
         ),
         (
-            Target::from("1.3.6.1.2.1.2.2.1.2.2"),
+            "1.3.6.1.2.1.2.2.1.2.2".parse::<Target>().unwrap(),
             ObjectValue::Static(SnmpValue::OctetString(b"eth1".to_vec())),
         ),
     ]
@@ -647,7 +638,7 @@ async fn spawn_responder_agent() -> (
             host: "127.0.0.1".to_string(),
             port: 0,
             communities: Some(vec![b"public".to_vec()]),
-            objects: responder_objects(),
+            backend: trishul_snmp::responder::ResponderBackend::InMemory(responder_objects()),
             ..Default::default()
         })
         .await
@@ -662,6 +653,7 @@ async fn spawn_responder_agent() -> (
 }
 
 #[tokio::test]
+#[ignore = "requires net-snmp snmpd (run with TSNMP_SNMPD=1 --ignored)"]
 async fn conformance_responder_real_snmpget() {
     if !gate_open() {
         eprintln!("TSNMP_SNMPD unset: skipping responder net-snmp conformance");
@@ -723,6 +715,7 @@ async fn conformance_responder_real_snmpget() {
 }
 
 #[tokio::test]
+#[ignore = "requires net-snmp snmpd (run with TSNMP_SNMPD=1 --ignored)"]
 async fn conformance_responder_real_snmpwalk() {
     if !gate_open() {
         eprintln!("TSNMP_SNMPD unset: skipping responder net-snmp conformance");
@@ -767,6 +760,7 @@ async fn conformance_responder_real_snmpwalk() {
 }
 
 #[tokio::test]
+#[ignore = "requires net-snmp snmpd (run with TSNMP_SNMPD=1 --ignored)"]
 async fn conformance_responder_real_snmpget_missing_oid() {
     if !gate_open() {
         eprintln!("TSNMP_SNMPD unset: skipping responder net-snmp conformance");
@@ -815,18 +809,15 @@ const COLDSTART_OID: &str = "1.3.6.1.6.3.1.1.5.1";
 /// inform (the v2c inform ack path); snmpd would otherwise retry it
 /// (test_snmpd_integration.py:369–419).
 #[tokio::test]
+#[ignore = "requires net-snmp snmpd (run with TSNMP_SNMPD=1 --ignored)"]
 async fn conformance_snmpd_coldstart_notifications() {
     if !gate_open() {
         eprintln!("TSNMP_SNMPD unset: skipping snmpd coldStart notification suite");
         return;
     }
     let listener = trishul_snmp::notify::listener::NotificationListener::bind(
-        trishul_snmp::notify::listener::ListenerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            communities: Some(vec![b"public".to_vec()]),
-            ..Default::default()
-        },
+        trishul_snmp::notify::listener::ListenerConfig::v2c("127.0.0.1", 0)
+            .with_communities(vec![b"public".to_vec()]),
     )
     .await
     .expect("bind the notification listener");
@@ -871,10 +862,8 @@ async fn conformance_snmpd_coldstart_notifications() {
     let v1 = &events["trap"];
     assert_eq!(v1.community.as_deref(), Some(b"public".as_slice()));
     assert_eq!(v1.source_host().as_deref(), Some("127.0.0.1"));
-    assert_eq!(v1.generic_trap, Some(0)); // coldStart
-    assert!(v1.enterprise.is_some(), "v1 enterprise present");
-    assert!(v1.agent_addr.is_some(), "v1 agent_addr present");
-    assert!(v1.timestamp.is_some(), "v1 Trap-PDU sysUpTime present");
+    let v1_meta = v1.v1.as_ref().expect("v1 trap metadata");
+    assert_eq!(v1_meta.generic_trap, 0); // coldStart
 
     // v2c trap (test_snmpd_integration.py:437–445).
     let v2c = &events["snmpv2-trap"];
@@ -905,7 +894,7 @@ async fn conformance_snmpd_coldstart_notifications() {
 // ── v3 conformance helpers ──────────────────────────────────────────────────
 
 fn v3_user(username: &str, auth: AuthProtocol) -> UsmUser {
-    v3_authpriv_user(username, auth, PrivProtocol::None_)
+    v3_authpriv_user(username, auth, PrivProtocol::None)
 }
 
 /// An authPriv user matching the fixture's createUser rows
@@ -914,9 +903,9 @@ fn v3_authpriv_user(username: &str, auth: AuthProtocol, priv_protocol: PrivProto
     UsmUser::new(
         username.to_string(),
         auth,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
         priv_protocol,
-        PrivKey::Passphrase(b"privpassword12345".to_vec()),
+        PrivKey::passphrase(b"privpassword12345".to_vec()),
     )
     .unwrap()
 }
@@ -928,10 +917,10 @@ fn v3_config(port: u16, user: UsmUser) -> V3Config {
         user,
         context_name: Vec::new(),
         local_engine: None,
-        bundle: None,
         timeout: Duration::from_secs(1),
         retries: 1,
         clock: Arc::new(trishul_snmp::time::SystemClock),
         rng: Arc::new(trishul_snmp::time::SystemRng),
+        key_cache: None,
     }
 }

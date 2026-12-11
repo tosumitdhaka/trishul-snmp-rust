@@ -1,0 +1,61 @@
+[package]
+name = "trishul-snmp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+trishul-snmp = { path = ".." }
+
+[[bin]]
+name = "decode_message"
+path = "fuzz_targets/decode_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_pdu"
+path = "fuzz_targets/decode_pdu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_value"
+path = "fuzz_targets/decode_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_v3"
+path = "fuzz_targets/decode_v3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "usm_unwrap"
+path = "fuzz_targets/usm_unwrap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oid_and_mib"
+path = "fuzz_targets/oid_and_mib.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "notify_decode"
+path = "fuzz_targets/notify_decode.rs"
+test = false
+doc = false
+bench = false

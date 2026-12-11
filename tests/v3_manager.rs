@@ -9,17 +9,16 @@ use std::time::Duration;
 
 use common::agent::{AgentUsm, FakeAgent, object_logic, usm_agent_model};
 
-use trishul_snmp::codec::message::SnmpVersion;
 use trishul_snmp::codec::pdu::PduKind;
 use trishul_snmp::codec::v3::decode_v3_message;
 use trishul_snmp::manager::Manager;
 use trishul_snmp::manager::walk::WalkOptions;
-use trishul_snmp::notify::sender::{Notifier, V1TrapSpec};
+use trishul_snmp::notify::sender::Notifier;
 use trishul_snmp::security::usm::kdf::{AuthProtocol, PrivProtocol};
 use trishul_snmp::security::usm::{AuthKey, PrivKey, UsmLocalEngine, UsmUser, V3Config};
 use trishul_snmp::types::oid::Oid;
 use trishul_snmp::types::value::SnmpValue;
-use trishul_snmp::types::varbind::{ErrorStatus, VarBind};
+use trishul_snmp::types::varbind::ErrorStatus;
 
 const ENGINE_ID: [u8; 11] = [
     0x80, 0x00, 0x1f, 0x88, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -29,9 +28,9 @@ fn user(username: &str, auth: AuthProtocol) -> UsmUser {
     UsmUser::new(
         username.to_string(),
         auth,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
-        PrivProtocol::None_,
-        PrivKey::Passphrase(Vec::new()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
+        PrivProtocol::None,
+        PrivKey::passphrase(Vec::new()),
     )
     .unwrap()
 }
@@ -43,11 +42,11 @@ fn v3_config(port: u16, user: UsmUser) -> V3Config {
         user,
         context_name: Vec::new(),
         local_engine: None,
-        bundle: None,
         timeout: Duration::from_millis(300),
         retries: 0,
         clock: Arc::new(trishul_snmp::time::SystemClock),
         rng: Arc::new(trishul_snmp::time::SystemRng),
+        key_cache: None,
     }
 }
 
@@ -98,7 +97,7 @@ async fn v3_manager_connects_and_gets() {
     );
     assert_ne!(response.request_id, 0);
     // The manager discovered the agent's engine.
-    let model = match &*manager.session.security {
+    let model = match &**manager.session().security() {
         trishul_snmp::security::SecurityModel::Usm(model) => model,
         _ => unreachable!(),
     };
@@ -163,15 +162,87 @@ async fn v3_auth_roundtrip_across_protocol_matrix() {
     }
 }
 
+fn priv_user(username: &str, auth: AuthProtocol, priv_proto: PrivProtocol) -> UsmUser {
+    UsmUser::new(
+        username.to_string(),
+        auth,
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
+        priv_proto,
+        PrivKey::passphrase(b"privpassword12345".to_vec()),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
-async fn v3_wrong_community_is_not_applicable() {
-    // A v3 manager never accepts community answers; only the v3 agent replies.
+async fn v3_auth_priv_roundtrip_across_cipher_matrix() {
+    for (auth, priv_proto) in [
+        (AuthProtocol::Md5, PrivProtocol::Aes128),
+        (AuthProtocol::Sha256, PrivProtocol::Aes128),
+        (AuthProtocol::Sha256, PrivProtocol::Aes192),
+        (AuthProtocol::Sha256, PrivProtocol::Aes256),
+        (AuthProtocol::Sha1, PrivProtocol::Des3Ede),
+    ] {
+        let u = priv_user("simulator", auth, priv_proto);
+        let (agent, port) = v3_agent(&u).await;
+        let manager = Manager::connect_v3(v3_config(port, u)).await.unwrap();
+        let response = manager.get(vec!["1.3.6.1.2.1.1.3.0"]).await.unwrap();
+        assert_eq!(response.error_status, ErrorStatus::NoError);
+        assert_eq!(response.varbinds[0].value, SnmpValue::TimeTicks(12345));
+        agent.stop();
+    }
+}
+
+#[tokio::test]
+async fn v3_no_auth_no_priv_roundtrip() {
+    let u = UsmUser::new(
+        "anon".to_string(),
+        AuthProtocol::None,
+        AuthKey::passphrase(Vec::new()),
+        PrivProtocol::None,
+        PrivKey::passphrase(Vec::new()),
+    )
+    .unwrap();
+    let (agent, port) = v3_agent(&u).await;
+    let manager = Manager::connect_v3(v3_config(port, u)).await.unwrap();
+    let response = manager.get(vec!["1.3.6.1.2.1.1.1.0"]).await.unwrap();
+    assert_eq!(
+        response.varbinds[0].value,
+        SnmpValue::OctetString(b"v3 agent".to_vec())
+    );
+    agent.stop();
+}
+
+#[tokio::test]
+async fn v3_wrong_auth_key_times_out_or_rejects() {
+    let agent_user = user("simulator", AuthProtocol::Sha256);
+    let (agent, port) = v3_agent(&agent_user).await;
+    let bad_user = UsmUser::new(
+        "simulator".to_string(),
+        AuthProtocol::Sha256,
+        AuthKey::passphrase(b"wrongpassword12345".to_vec()),
+        PrivProtocol::None,
+        PrivKey::passphrase(Vec::new()),
+    )
+    .unwrap();
+    let mut cfg = v3_config(port, bad_user);
+    cfg.timeout = Duration::from_millis(80);
+    let manager = Manager::connect_v3(cfg).await.unwrap();
+    let err = manager.get(vec!["1.3.6.1.2.1.1.1.0"]).await.unwrap_err();
+    assert!(matches!(err, trishul_snmp::Error::Timeout { .. }));
+    agent.stop();
+}
+
+#[tokio::test]
+async fn v3_ignores_stray_v2c_community_packet() {
+    // A v3 manager must ignore v2c community responses (NotForUs) and accept
+    // only the valid authenticated v3 response.
     let (agent, port) = v3_agent(&user("simulator", AuthProtocol::Sha256)).await;
     let manager = Manager::connect_v3(v3_config(port, user("simulator", AuthProtocol::Sha256)))
         .await
         .unwrap();
     let response = manager.get(vec!["1.3.6.1.2.1.1.1.0"]).await.unwrap();
     assert_eq!(response.error_status, ErrorStatus::NoError);
+    assert!(agent.received().len() >= 2);
     agent.stop();
 }
 
@@ -244,15 +315,49 @@ async fn v3_notifier_send_inform_after_connect_discovery() {
         .await
         .unwrap();
     assert_eq!(response.error_status, ErrorStatus::NoError);
-    assert!(notifier.session.dispatcher.issued_request_ids().is_empty());
+    assert!(
+        notifier
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty()
+    );
     agent.stop();
 }
 
 #[tokio::test]
-async fn v1_trap_spec_is_unaffected_by_v3() {
-    let _ = V1TrapSpec::default();
-    let _ = SnmpVersion::V3;
-    let _: Option<VarBind> = None;
-    let _: Option<PduKind> = None;
-    let _ = SnmpValue::Null;
+async fn v3_manager_ipv6_loopback_roundtrip() {
+    let u = user("v6user", AuthProtocol::Sha256);
+    let objects = vec![(
+        common::oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]),
+        SnmpValue::OctetString(b"v3 ipv6 agent".to_vec()),
+    )];
+    let model = usm_agent_model(u.clone(), ENGINE_ID.to_vec(), 1, 1000);
+    let Ok((agent, port)) = FakeAgent::spawn_configured(
+        common::agent::multi_object_logic(objects, false),
+        common::agent::FakeAgentConfig {
+            host: "::1".to_string(),
+            usm: Some(AgentUsm {
+                model: Arc::new(model),
+                engine_id: ENGINE_ID.to_vec(),
+                engine_boots: 1,
+                engine_time: 1000,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    else {
+        return; // IPv6 loopback disabled in kernel
+    };
+    let mut cfg = v3_config(port, u);
+    cfg.host = "::1".to_string();
+    let manager = Manager::connect_v3(cfg).await.unwrap();
+    let response = manager.get(vec!["1.3.6.1.2.1.1.1.0"]).await.unwrap();
+    assert_eq!(response.error_status, ErrorStatus::NoError);
+    assert_eq!(
+        response.varbinds[0].value,
+        SnmpValue::OctetString(b"v3 ipv6 agent".to_vec())
+    );
+    agent.stop();
 }

@@ -12,7 +12,6 @@ use trishul_snmp::security::usm::{AuthKey, PrivKey, UsmModel, UsmUser};
 use trishul_snmp::types::oid::Oid;
 use trishul_snmp::types::value::SnmpValue;
 use trishul_snmp::types::varbind::{ErrorStatus, Response, VarBind};
-use zeroize::Zeroizing;
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -41,9 +40,9 @@ fn vendored_model() -> UsmModel {
     let user = UsmUser::new(
         "simulator".to_string(),
         AuthProtocol::Sha256,
-        AuthKey::Passphrase(b"authpassword12345".to_vec()),
+        AuthKey::passphrase(b"authpassword12345".to_vec()),
         PrivProtocol::Des3Ede,
-        PrivKey::Localized(Zeroizing::new(fixture_hex("key-material.hex"))),
+        PrivKey::localized(fixture_hex("key-material.hex")),
     )
     .unwrap();
     let model = UsmModel::new(
@@ -79,9 +78,9 @@ fn vendored_3des_datagram_decrypts_to_expected_scoped_pdu() {
     .expect("vendored ciphertext decrypts");
     let (_eid, _ctx, pdu) = trishul_snmp::codec::v3::decode_scoped_pdu(&plaintext)
         .expect("decrypted ScopedPDU is a valid BER PDU");
-    assert_eq!(pdu.request_id, 0x0102_0304);
-    assert_eq!(pdu.varbinds.len(), 1);
-    assert_eq!(pdu.varbinds[0].value, SnmpValue::TimeTicks(12345));
+    assert_eq!(pdu.request_id(), 0x0102_0304);
+    assert_eq!(pdu.varbinds().len(), 1);
+    assert_eq!(pdu.varbinds()[0].value, SnmpValue::TimeTicks(12345));
 }
 
 #[test]
@@ -91,10 +90,10 @@ fn vendored_3des_datagram_survives_full_model_unwrap() {
     let datagram = fixture_hex("datagram.hex");
     let model = vendored_model();
     match model.unwrap_message(&datagram) {
-        trishul_snmp::error::UnwrapOutcome::Ok(pdu) => {
-            assert_eq!(pdu.request_id, 0x0102_0304);
+        trishul_snmp::security::UnwrapOutcome::Ok(pdu) => {
+            assert_eq!(pdu.request_id(), 0x0102_0304);
             assert_eq!(
-                pdu.varbinds[0].value,
+                pdu.varbinds()[0].value,
                 SnmpValue::TimeTicks(12345),
                 "sysUpTime.0 recovered"
             );
@@ -118,7 +117,7 @@ fn vendored_3des_datagram_decrypts_with_plain_tripledes_primitive() {
     let ciphertext = &view.msg_data_bytes[2..];
     let plaintext = tripledes_decrypt(&material, ciphertext, &salt).unwrap();
     let decoded = trishul_snmp::codec::v3::decode_scoped_pdu(&plaintext).unwrap();
-    assert_eq!(decoded.2.request_id, 0x0102_0304);
+    assert_eq!(decoded.2.request_id(), 0x0102_0304);
 }
 
 /// Structural assertion helper: the recovered response shape (used to pin the

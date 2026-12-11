@@ -1,0 +1,26 @@
+[package]
+name = "trishul-snmp-py"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Python (PyO3) bindings for trishul-snmp — native Rust async SNMP toolkit"
+repository = "https://github.com/tosumitdhaka/trishul-snmp-rust"
+publish = false
+
+[lib]
+name = "trishul_snmp_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+trishul-snmp = { path = "../..", default-features = false, features = ["v3", "mib"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[workspace]

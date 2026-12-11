@@ -1,9 +1,9 @@
-//! Clap definitions + env secrets (← cli/main.py + common.py)
+//! Clap definitions + env secrets
 //!
 //! The 11 subcommands and every flag of the reference CLI, modeled with clap 4
 //! derive. Flag-mixing validation is deliberately NOT expressed as clap
 //! conflicts: the reference parses everything with argparse and validates in
-//! `parse_cli_security`/`validate_trap_version_flags` (common.py), surfacing
+//! `parse_cli_security`/`validate_trap_version_flags`, surfacing
 //! `tsnmp: <message>` with exit code 1. Porting that behavior verbatim keeps
 //! the pinned error strings and exit codes (docs/cli.md; §8 deviations); clap
 //! stays permissive and `cli/common.rs` validates.
@@ -25,7 +25,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// The 11 subcommands (plan.md Phase 8; cli/main.py:76–195).
+/// The 11 subcommands.
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Translate numeric OIDs and symbolic names using a compiled bundle
@@ -56,13 +56,13 @@ pub enum Command {
     Version,
 }
 
-/// SNMP version / community / USM options (common.py `_add_security_options`
+// SNMP version / community / USM options (common.py `_add_security_options`
 /// minus `--context-name`, which the listener and decode commands do not
 /// carry; minus the repeatable `--community`, which is listener-specific).
 ///
 /// The manual `Default` mirrors the clap `default_value`s so unit tests
 /// construct the same shape clap produces.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 pub struct SecurityArgs {
     /// SNMP version for live operations (default: 2c)
     #[arg(
@@ -88,11 +88,21 @@ impl Default for SecurityArgs {
     }
 }
 
-/// The v3 USM options (common.py `_add_v3_usm_options`).
+impl std::fmt::Debug for SecurityArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityArgs")
+            .field("snmp_version", &self.snmp_version)
+            .field("community", &self.community.as_ref().map(|_| "<redacted>"))
+            .field("usm", &self.usm)
+            .finish()
+    }
+}
+
+/// The v3 USM options.
 ///
 /// The manual `Default` mirrors the clap `default_value`s so unit tests
 /// construct the same shape clap produces.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 pub struct UsmArgs {
     /// SNMPv3 username
     #[arg(long)]
@@ -140,8 +150,22 @@ impl Default for UsmArgs {
     }
 }
 
+impl std::fmt::Debug for UsmArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsmArgs")
+            .field("username", &self.username)
+            .field("auth_protocol", &self.auth_protocol)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
+            .field("auth_key_env", &self.auth_key_env)
+            .field("priv_protocol", &self.priv_protocol)
+            .field("priv_key", &self.priv_key.as_ref().map(|_| "<redacted>"))
+            .field("priv_key_env", &self.priv_key_env)
+            .finish()
+    }
+}
+
 /// The SNMPv3 sender-authoritative engine inputs for trap send flows
-/// (common.py `add_local_engine_options`).
+///.
 #[derive(Args, Debug, Clone, Default)]
 pub struct LocalEngineArgs {
     /// SNMPv3 sender local engine-id as hex bytes
@@ -157,8 +181,8 @@ pub struct LocalEngineArgs {
 
 /// The inform command's hidden local-engine options: parsed (so the reference's
 /// "--local-engine-* options are only valid for SNMPv3 trap" rejection is
-/// reachable) but suppressed from help (common.py `add_local_engine_options`
-/// with `hidden=True`, cli/main.py:147).
+// reachable) but suppressed from help (common.py `add_local_engine_options`
+// with `hidden=True`, cli/main.py:147).
 #[derive(Args, Debug, Clone, Default)]
 pub struct HiddenLocalEngineArgs {
     #[arg(long, hide = true)]
@@ -169,7 +193,7 @@ pub struct HiddenLocalEngineArgs {
     pub local_engine_time: Option<i64>,
 }
 
-/// SNMPv1 Trap-PDU fields for the trap command (common.py
+// SNMPv1 Trap-PDU fields for the trap command (common.py
 /// `add_v1_trap_options`).
 #[derive(Args, Debug, Clone, Default)]
 pub struct V1TrapArgs {
@@ -190,7 +214,7 @@ pub struct V1TrapArgs {
     pub timestamp: Option<u32>,
 }
 
-/// Options common to the live manager commands (common.py `add_live_options`).
+/// Options common to the live manager commands.
 #[derive(Args, Debug, Clone)]
 pub struct LiveArgs {
     /// Target agent hostname or IP address
@@ -274,7 +298,7 @@ pub struct BulkWalkArgs {
     pub max_repetitions: u32,
 }
 
-/// Options common to the outbound notification commands (common.py
+// Options common to the outbound notification commands (common.py
 /// `add_notifier_options` plus the notification positional and the
 /// `_add_notification_send_arguments` flags).
 #[derive(Args, Debug, Clone)]
@@ -336,7 +360,7 @@ pub struct InformArgs {
     pub local_engine: HiddenLocalEngineArgs,
 }
 
-/// `listen` options (common.py `add_listener_options`).
+/// `listen` options.
 #[derive(Args, Debug, Clone)]
 pub struct ListenArgs {
     /// Listener bind hostname or IP address (default: 0.0.0.0)
@@ -375,8 +399,8 @@ pub struct ListenArgs {
     pub json: bool,
 }
 
-/// `decode-notification` options (common.py `add_decode_security_options` +
-/// the input group from cli/main.py:167–192).
+// `decode-notification` options (common.py `add_decode_security_options` +
+// the input group from cli/main.py:167–192).
 #[derive(Args, Debug, Clone)]
 pub struct DecodeArgs {
     /// SNMP version of the encoded notification (default: 2c)

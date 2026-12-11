@@ -1,10 +1,10 @@
-//! Symbol/OID indexes (← mib/registry.py:149–303)
+//! Symbol/OID indexes
 //!
 //! The in-memory indexes built over loaded module records: symbol → OID,
 //! node OID → (module, symbol), and the optional sidecar accelerator
 //! (`oid_index.json`). `lookup_oid` implements the longest-prefix semantics
-//! (registry.py:183–217) and `display_symbolic` the user-facing `.0`-scalar
-//! display policy (registry.py:219–236, 280–302).
+//! and `display_symbolic` the user-facing `.0`-scalar
+//! display policy.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -14,7 +14,7 @@ use crate::types::oid::Oid;
 use crate::types::varbind::OidMatch;
 
 /// Value-rendering metadata for an object owning a binding OID
-/// (registry.py:134–147): the ordered label→number mapping for INTEGER/BITS
+///: the ordered label→number mapping for INTEGER/BITS
 /// inline constraints, the SMIv2 UNITS clause, and the SYNTAX name. All three
 /// are `None` when the source module did not provide them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub struct NodeValueMetadata {
     pub syntax: Option<String>,
 }
 
-/// A sidecar `oid_index.json` entry (registry.py:128–132).
+/// A sidecar `oid_index.json` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OidIndexEntry {
     /// Module owning the accelerated OID.
@@ -36,7 +36,7 @@ pub struct OidIndexEntry {
     pub symbol: String,
 }
 
-/// In-memory indexes over loaded MIB modules (registry.py:149–303).
+/// In-memory indexes over loaded MIB modules.
 #[derive(Debug)]
 pub(crate) struct RegistryInner {
     modules: BTreeMap<String, MibModuleRecord>,
@@ -50,7 +50,7 @@ pub(crate) struct RegistryInner {
 }
 
 impl RegistryInner {
-    /// Builds the indexes over the loaded modules (registry.py:152–169).
+    /// Builds the indexes over the loaded modules.
     pub(crate) fn new(
         modules: BTreeMap<String, MibModuleRecord>,
         oid_index: BTreeMap<Oid, OidIndexEntry>,
@@ -77,7 +77,7 @@ impl RegistryInner {
     }
 
     /// Resolves `MODULE::symbol` to the node's numeric OID
-    /// (registry.py:175–181).
+    ///.
     pub(crate) fn resolve_node_oid(
         &self,
         module: &str,
@@ -94,7 +94,7 @@ impl RegistryInner {
     }
 
     /// Returns an object or notification node by exact module/symbol
-    /// (registry.py:253–255).
+    ///.
     pub(crate) fn resolve_node(&self, module: &str, symbol: &str) -> Option<&MibNode> {
         let record = self.modules.get(module)?;
         record
@@ -104,7 +104,7 @@ impl RegistryInner {
     }
 
     /// Returns a type record from the local module or imported modules
-    /// (registry.py:238–251). The first import that names `type_name` decides
+    ///. The first import that names `type_name` decides
     /// (a missing record there yields `None`, exactly like the reference).
     pub(crate) fn resolve_type(&self, module: &str, type_name: &str) -> Option<&MibTypeRecord> {
         let record = self.modules.get(module)?;
@@ -122,19 +122,19 @@ impl RegistryInner {
         None
     }
 
-    /// Finds the closest known object for `oid` (registry.py:183–217):
+    /// Finds the closest known object for `oid`:
     /// exact match first (sidecar accelerator, then the node index), then
     /// longest-prefix match, then `UnknownOidError`.
     pub(crate) fn lookup_oid(&self, oid: &Oid) -> Result<OidMatch, TranslationError> {
         if let Some(node) = self.lookup_exact(oid) {
-            return Ok(Self::match_for_node(oid, node, Oid::empty()));
+            return Ok(Self::match_for_node(oid, node, Vec::new()));
         }
 
         let arcs = oid.arcs();
         for prefix_len in (1..arcs.len()).rev() {
-            let prefix = Oid::from_arcs_unchecked(arcs[..prefix_len].to_vec());
+            let prefix = Oid::from_arcs_unchecked(&arcs[..prefix_len]);
             if let Some(node) = self.lookup_exact(&prefix) {
-                let suffix = Oid::from_arcs_unchecked(arcs[prefix_len..].to_vec());
+                let suffix = arcs[prefix_len..].to_vec();
                 return Ok(Self::match_for_node(oid, node, suffix));
             }
         }
@@ -145,19 +145,35 @@ impl RegistryInner {
     }
 
     /// Renders a numeric OID using the user-facing symbolic display policy
-    /// (registry.py:229–232).
+    ///.
     pub(crate) fn display_symbolic(&self, oid: &Oid) -> Result<String, TranslationError> {
         let match_ = self.lookup_oid(oid)?;
         Ok(self.display_symbolic_from_match(&match_))
     }
 
-    /// Renders a resolved OID match (registry.py:234–236).
+    /// Renders a resolved OID match without cloning `OidMatch` in the common case.
     pub(crate) fn display_symbolic_from_match(&self, match_: &OidMatch) -> String {
-        self.display_match(match_).symbolic()
+        let arcs = match_.oid.arcs();
+        if match_.suffix.is_empty()
+            && match_.object_type.as_deref() == Some("OBJECT IDENTIFIER")
+            && arcs.last() == Some(&0)
+        {
+            let parent_oid = Oid::from_arcs_unchecked(&arcs[..arcs.len() - 1]);
+            if let Some(parent) = self
+                .node_oids
+                .get(&parent_oid)
+                .and_then(|(module, symbol)| self.resolve_node(module, symbol))
+                && parent.object_type == "OBJECT-TYPE"
+                && parent.nodetype.as_deref() == Some("scalar")
+            {
+                return format!("{}::{}.0", parent.module, parent.name);
+            }
+        }
+        match_.symbolic()
     }
 
     /// Resolves value-rendering metadata for the object owning `oid`
-    /// (registry.py:257–272). `None` when no object matches.
+    ///. `None` when no object matches.
     pub(crate) fn lookup_metadata(&self, oid: &Oid) -> Option<NodeValueMetadata> {
         let match_ = self.lookup_oid(oid).ok()?;
         let node = self.resolve_node(&match_.module, &match_.symbol)?;
@@ -169,7 +185,7 @@ impl RegistryInner {
     }
 
     /// Iterates object nodes, optionally filtered by module and object type
-    /// (bundle.py:56–69).
+    ///.
     pub(crate) fn iter_objects<'a>(
         &'a self,
         module: Option<&str>,
@@ -183,7 +199,7 @@ impl RegistryInner {
     }
 
     /// Iterates notification nodes, optionally filtered by module
-    /// (bundle.py:71–79).
+    ///.
     pub(crate) fn iter_notifications<'a>(
         &'a self,
         module: Option<&str>,
@@ -195,7 +211,7 @@ impl RegistryInner {
     }
 
     /// Case-insensitive substring search over node names and descriptions
-    /// (bundle.py:82–110).
+    ///.
     pub(crate) fn search(
         &self,
         query: &str,
@@ -237,7 +253,7 @@ impl RegistryInner {
     }
 
     /// Exact lookup through the sidecar accelerator first, then the node index
-    /// (registry.py:274–278).
+    ///.
     fn lookup_exact(&self, oid: &Oid) -> Option<&MibNode> {
         if let Some(entry) = self.oid_index.get(oid) {
             return self.resolve_node(&entry.module, &entry.symbol);
@@ -247,8 +263,8 @@ impl RegistryInner {
             .and_then(|(module, symbol)| self.resolve_node(module, symbol))
     }
 
-    /// Builds the `OidMatch` view for a resolved node (registry.py:190–215).
-    fn match_for_node(oid: &Oid, node: &MibNode, suffix: Oid) -> OidMatch {
+    /// Builds the `OidMatch` view for a resolved node.
+    fn match_for_node(oid: &Oid, node: &MibNode, suffix: Vec<u32>) -> OidMatch {
         OidMatch {
             oid: oid.clone(),
             module: node.module.clone(),
@@ -260,41 +276,60 @@ impl RegistryInner {
             nodetype: node.nodetype.clone(),
         }
     }
+}
 
-    /// Applies the display policy: an exact `OBJECT IDENTIFIER` ending in `.0`
-    /// whose parent is a `scalar` `OBJECT-TYPE` renders as the parent with a
-    /// `.0` suffix (registry.py:280–302).
-    fn display_match(&self, match_: &OidMatch) -> OidMatch {
-        let arcs = match_.oid.arcs();
-        if !match_.suffix.arcs().is_empty()
-            || match_.object_type.as_deref() != Some("OBJECT IDENTIFIER")
-            || arcs.is_empty()
-            || arcs.last() != Some(&0)
-        {
-            return match_.clone();
-        }
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
 
-        let parent_oid = Oid::from_arcs_unchecked(arcs[..arcs.len() - 1].to_vec());
-        let Some(parent) = self
-            .node_oids
-            .get(&parent_oid)
-            .and_then(|(module, symbol)| self.resolve_node(module, symbol))
-        else {
-            return match_.clone();
-        };
-        if parent.object_type != "OBJECT-TYPE" || parent.nodetype.as_deref() != Some("scalar") {
-            return match_.clone();
-        }
+    use serde_json::json;
 
-        OidMatch {
-            oid: match_.oid.clone(),
-            module: parent.module.clone(),
-            symbol: parent.name.clone(),
-            matched_oid: parent.oid.clone(),
-            suffix: Oid::from_arcs_unchecked(vec![0]),
-            class_name: Some(parent.class_name.clone()),
-            object_type: Some(parent.object_type.clone()),
-            nodetype: parent.nodetype.clone(),
-        }
+    use super::*;
+    use crate::mib::model::normalize_module_payload;
+    use crate::mib::model::tests::test_base_module;
+
+    fn sample_registry() -> RegistryInner {
+        let mut payload = test_base_module("SAMPLE-MIB", &json!({}));
+        payload["objects"] = json!({
+            "sampleScalar": {
+                "oid": "1.3.6.1.4.1.99999.1",
+                "class": "objecttype",
+                "object_type": "OBJECT-TYPE",
+                "nodetype": "scalar",
+                "syntax": "Integer32",
+                "units": "items",
+                "enums": {"ok": 1, "fail": 2},
+                "description": "Sample scalar counter"
+            }
+        });
+        let record = normalize_module_payload(&payload, Path::new("SAMPLE-MIB.json")).unwrap();
+        let mut modules = BTreeMap::new();
+        modules.insert("SAMPLE-MIB".to_string(), record);
+        RegistryInner::new(modules, BTreeMap::new())
+    }
+
+    #[test]
+    fn registry_resolves_symbols_longest_prefix_and_metadata() {
+        let reg = sample_registry();
+        let node_oid = reg.resolve_node_oid("SAMPLE-MIB", "sampleScalar").unwrap();
+        assert_eq!(node_oid.display(), "1.3.6.1.4.1.99999.1");
+        assert!(reg.resolve_node_oid("SAMPLE-MIB", "missing").is_err());
+
+        let instance_oid = Oid::from_arcs(&[1, 3, 6, 1, 4, 1, 99999, 1, 0]).unwrap();
+        let matched = reg.lookup_oid(&instance_oid).unwrap();
+        assert_eq!(matched.symbolic(), "SAMPLE-MIB::sampleScalar.0");
+        assert_eq!(
+            reg.display_symbolic(&instance_oid).unwrap(),
+            "SAMPLE-MIB::sampleScalar.0"
+        );
+
+        let meta = reg.lookup_metadata(&instance_oid).unwrap();
+        assert_eq!(meta.units.as_deref(), Some("items"));
+        assert_eq!(meta.syntax.as_deref(), Some("Integer32"));
+        assert_eq!(meta.enums.unwrap().get("ok"), Some(&1));
+
+        let hits = reg.search("counter", Some("SAMPLE-MIB"), None, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "sampleScalar");
     }
 }

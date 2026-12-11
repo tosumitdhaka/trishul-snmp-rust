@@ -13,18 +13,18 @@ use trishul_snmp::codec::v3::{
     MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, decode_v3_message,
     encode_v3_message,
 };
-use trishul_snmp::error::{Error, UnwrapOutcome};
+use trishul_snmp::error::Error;
 use trishul_snmp::notify::event::decode_notification;
 use trishul_snmp::notify::v3_path::{
     V3DecodedDatagram, V3NotificationEnvelope, decode_v3_notification_message,
     encode_inform_response,
 };
+use trishul_snmp::security::UnwrapOutcome;
 use trishul_snmp::security::usm::kdf::{AuthProtocol, PrivProtocol};
 use trishul_snmp::security::usm::{AuthKey, PrivKey, UsmModel, UsmUser};
 use trishul_snmp::types::oid::Oid;
 use trishul_snmp::types::value::SnmpValue;
 use trishul_snmp::types::varbind::VarBind;
-use zeroize::Zeroizing;
 
 fn oid(arcs: &[u32]) -> Oid {
     Oid::from_arcs(arcs).unwrap()
@@ -47,18 +47,18 @@ fn decode(raw: &[u8], user: &UsmUser) -> Result<Option<V3NotificationEnvelope>, 
 }
 
 /// `_make_notification_pdu` (test_v3_notification_decode.py:76–83).
-fn notification_pdu(pdu_type: PduKind, request_id: u32) -> Pdu {
-    Pdu {
-        kind: pdu_type,
+fn notification_pdu(pdu_type: PduKind, request_id: i32) -> Pdu {
+    Pdu::from_kind(
+        pdu_type,
         request_id,
-        error_status: 0,
-        error_index: 0,
-        varbinds: vec![VarBind::new(
+        0,
+        0,
+        vec![VarBind::new(
             oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]),
             SnmpValue::Null,
         )],
-        v1_trap: None,
-    }
+    )
+    .unwrap()
 }
 
 /// `_make_message` (test_v3_notification_decode.py:86–99).
@@ -86,9 +86,9 @@ fn sha256_user(username: &str) -> UsmUser {
     UsmUser::new(
         username.to_string(),
         AuthProtocol::Sha256,
-        AuthKey::Localized(Zeroizing::new(vec![0xaa; 32])),
-        PrivProtocol::None_,
-        PrivKey::Passphrase(Vec::new()),
+        AuthKey::localized(vec![0xaa; 32]),
+        PrivProtocol::None,
+        PrivKey::passphrase(Vec::new()),
     )
     .unwrap()
 }
@@ -353,20 +353,15 @@ fn decode_notification_v3_builds_public_event() {
     )
     .unwrap();
     assert_eq!(event.community, None);
-    assert_eq!(event.snmp_version.as_deref(), Some("3"));
-    assert_eq!(event.username.as_deref(), Some("notifyuser"));
-    assert_eq!(event.security_level.as_deref(), Some("authNoPriv"));
-    assert_eq!(
-        event.context_engine_id.as_deref(),
-        Some(receiver_engine.engine_id.as_slice())
-    );
-    assert_eq!(event.context_name.as_deref(), Some(b"alerts".as_slice()));
-    assert_eq!(
-        event.authoritative_engine_id.as_deref(),
-        Some(receiver_engine.engine_id.as_slice())
-    );
-    assert_eq!(event.authoritative_engine_boots, Some(9));
-    assert_eq!(event.authoritative_engine_time, Some(123));
+    let v3 = event.v3.as_ref().expect("v3 metadata");
+    assert_eq!(v3.snmp_version, "3");
+    assert_eq!(v3.username, "notifyuser");
+    assert_eq!(v3.security_level, "authNoPriv");
+    assert_eq!(v3.context_engine_id, receiver_engine.engine_id);
+    assert_eq!(v3.context_name, b"alerts");
+    assert_eq!(v3.authoritative_engine_id, receiver_engine.engine_id);
+    assert_eq!(v3.authoritative_engine_boots, 9);
+    assert_eq!(v3.authoritative_engine_time, 123);
     assert_eq!(
         event.source_address,
         Some("127.0.0.1:40162".parse().unwrap())
@@ -547,9 +542,9 @@ fn encode_inform_response_authpriv_shape() {
     let unwrapped = response_model.unwrap_message(&response);
     match unwrapped {
         UnwrapOutcome::Ok(pdu) => {
-            assert_eq!(pdu.kind, PduKind::Response);
-            assert_eq!(pdu.request_id, inform_pdu.request_id);
-            assert_eq!(pdu.varbinds, inform_pdu.varbinds);
+            assert_eq!(pdu.kind(), PduKind::Response);
+            assert_eq!(pdu.request_id(), inform_pdu.request_id());
+            assert_eq!(pdu.varbinds(), inform_pdu.varbinds());
         }
         other => panic!("expected Ok, got {other:?}"),
     }
@@ -596,6 +591,6 @@ fn make_raw_notification_and_make_message_agree() {
     let engine = make_local_engine(0x77, 7, 111);
     let raw = make_raw_notification(&user, PduKind::SnmpV2Trap, 7, Some(engine.clone()), None);
     let envelope = decode(&raw, &user).unwrap().expect("envelope");
-    assert_eq!(envelope.pdu.request_id, 7);
+    assert_eq!(envelope.pdu.request_id(), 7);
     assert_eq!(envelope.view.usm_params.engine_id, engine.engine_id);
 }

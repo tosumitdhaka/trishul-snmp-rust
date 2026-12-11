@@ -1,36 +1,133 @@
-//! rasn DER-mode config + remainder shim (← ber.py; see docs/architecture.md §5.3a)
-
-use rasn::de::Decode;
+//! Zero-copy BER/DER slice decoder and single-buffer `BerWriter`.
 
 use crate::error::ProtocolError;
 use crate::types::value::SnmpValue;
 
 pub mod message;
 pub mod pdu;
+pub(crate) mod types_codec;
+#[cfg(any(feature = "v3", test))]
 pub mod v3;
-pub mod validate;
 
-/// Encodes a BER length field (← ber.py:8–15). `usize` cannot be negative,
-/// so the reference's negative rejection is unrepresentable.
-pub(crate) fn encode_length(length: usize) -> Result<Vec<u8>, ProtocolError> {
-    if length < 0x80 {
-        return Ok(vec![length as u8]);
-    }
-    let mut bytes = Vec::new();
-    let mut remaining = length;
-    while remaining > 0 {
-        bytes.push((remaining & 0xFF) as u8);
-        remaining >>= 8;
-    }
-    bytes.reverse();
-    let mut out = vec![0x80 | bytes.len() as u8];
-    out.extend(bytes);
-    Ok(out)
+/// Single-buffer BER encoder supporting nested TLVs without intermediate `Vec` allocations.
+pub(crate) struct BerWriter {
+    buf: Vec<u8>,
+    tracked_offset: Option<usize>,
 }
 
-/// Decodes a BER length field (← ber.py:18–33). Indefinite form (0x80) and
-/// truncated long-form payloads are rejected; non-canonical (long-form for a
-/// short value) octets are accepted — required by test_v3_wire.py:302–327.
+impl BerWriter {
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            tracked_offset: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_byte(&mut self, byte: u8) {
+        self.buf.push(byte);
+    }
+
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    pub(crate) fn write_length(&mut self, length: usize) -> Result<(), ProtocolError> {
+        let (buf, len) = encode_length_stack(length)?;
+        self.buf.extend_from_slice(&buf[..len]);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn write_tlv(&mut self, tag: u8, content: &[u8]) -> Result<(), ProtocolError> {
+        self.buf.push(tag);
+        self.write_length(content.len())?;
+        self.buf.extend_from_slice(content);
+        Ok(())
+    }
+
+    /// Writes a nested TLV in place. Optimistically reserves 1 length byte for
+    /// short-form (< 128); if content exceeds 127 bytes, shifts content right
+    /// within the same buffer and updates `tracked_offset` if set.
+    #[inline]
+    pub(crate) fn write_tlv_with<F>(&mut self, tag: u8, f: F) -> Result<(), ProtocolError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), ProtocolError>,
+    {
+        self.buf.push(tag);
+        self.buf.push(0); // placeholder for short-form length
+        let content_start = self.buf.len();
+        f(self)?;
+        let len = self.buf.len() - content_start;
+        if len < 0x80 {
+            self.buf[content_start - 1] = len as u8;
+        } else {
+            let (len_buf, len_bytes) = encode_length_stack(len)?;
+            let extra = len_bytes - 1;
+            self.buf.resize(self.buf.len() + extra, 0);
+            self.buf
+                .copy_within(content_start..content_start + len, content_start + extra);
+            self.buf[content_start - 1..content_start - 1 + len_bytes]
+                .copy_from_slice(&len_buf[..len_bytes]);
+            if let Some(off) = self.tracked_offset.as_mut()
+                && *off >= content_start
+            {
+                *off += extra;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "v3", test))]
+    #[inline]
+    pub(crate) fn mark_tracked_offset(&mut self) {
+        self.tracked_offset = Some(self.buf.len());
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+
+    #[cfg(any(feature = "v3", test))]
+    #[inline]
+    pub(crate) fn into_parts(self) -> (Vec<u8>, Option<usize>) {
+        (self.buf, self.tracked_offset)
+    }
+}
+
+/// Encodes a BER length field onto a 9-byte stack buffer, returning `(buf, len)`.
+#[inline]
+pub(crate) fn encode_length_stack(length: usize) -> Result<([u8; 9], usize), ProtocolError> {
+    let mut buf = [0u8; 9];
+    if length < 0x80 {
+        buf[0] = length as u8;
+        return Ok((buf, 1));
+    }
+    let be = length.to_be_bytes();
+    let first_nonzero = be
+        .iter()
+        .position(|&b| b != 0)
+        .expect("length >= 0x80 is nonzero");
+    let count = be.len() - first_nonzero;
+    buf[0] = 0x80 | (count as u8);
+    buf[1..1 + count].copy_from_slice(&be[first_nonzero..]);
+    Ok((buf, 1 + count))
+}
+
+/// Encodes a BER length field.
+#[cfg(test)]
+pub(crate) fn encode_length(length: usize) -> Result<Vec<u8>, ProtocolError> {
+    let (buf, len) = encode_length_stack(length)?;
+    Ok(buf[..len].to_vec())
+}
+
+/// Decodes a BER length field. Indefinite form (0x80), 0xFF, and
+/// truncated long-form payloads are rejected.
+#[inline]
 pub(crate) fn decode_length(data: &[u8], offset: usize) -> Result<(usize, usize), ProtocolError> {
     if offset >= data.len() {
         return Err(ProtocolError::new("BER length is truncated"));
@@ -39,6 +136,9 @@ pub(crate) fn decode_length(data: &[u8], offset: usize) -> Result<(usize, usize)
     let offset = offset + 1;
     if first < 0x80 {
         return Ok((usize::from(first), offset));
+    }
+    if first == 0xFF {
+        return Err(ProtocolError::new("Reserved BER length octet 0xFF"));
     }
     let count = usize::from(first & 0x7F);
     if count == 0 {
@@ -52,20 +152,26 @@ pub(crate) fn decode_length(data: &[u8], offset: usize) -> Result<(usize, usize)
     }
     let mut value = 0usize;
     for &byte in &data[offset..end] {
-        value = value.saturating_mul(256) | usize::from(byte);
+        value = value
+            .checked_mul(256)
+            .and_then(|v| v.checked_add(usize::from(byte)))
+            .ok_or_else(|| ProtocolError::new("BER length exceeds usize bounds"))?;
     }
     Ok((value, end))
 }
 
-/// Decodes a BER TLV (single-octet tag), returning `(tag, content, end)`
-/// (← ber.py:36–50).
+#[allow(dead_code)]
 pub(crate) fn encode_tlv(tag: u8, content: &[u8]) -> Result<Vec<u8>, ProtocolError> {
-    let mut tlv = vec![tag];
-    tlv.extend(encode_length(content.len())?);
+    let (len_buf, len_bytes) = encode_length_stack(content.len())?;
+    let mut tlv = Vec::with_capacity(1 + len_bytes + content.len());
+    tlv.push(tag);
+    tlv.extend_from_slice(&len_buf[..len_bytes]);
     tlv.extend_from_slice(content);
     Ok(tlv)
 }
 
+/// Decodes a BER TLV (single-octet tag), returning `(tag, content, end)`.
+#[inline]
 pub(crate) fn decode_tlv(data: &[u8], offset: usize) -> Result<(u8, &[u8], usize), ProtocolError> {
     if offset >= data.len() {
         return Err(ProtocolError::new("BER tag is truncated"));
@@ -79,7 +185,55 @@ pub(crate) fn decode_tlv(data: &[u8], offset: usize) -> Result<(u8, &[u8], usize
     Ok((tag, &data[content_offset..end], end))
 }
 
-/// Requires `offset` to point at the end of `data` (← ber.py:53–56).
+/// Decodes a BER TLV at `offset` requiring `tag == expected_tag`.
+#[inline]
+pub(crate) fn expect_tlv<'a>(
+    data: &'a [u8],
+    offset: usize,
+    expected_tag: u8,
+    what: &str,
+) -> Result<(&'a [u8], usize), ProtocolError> {
+    let (tag, content, end) = decode_tlv(data, offset)?;
+    if tag != expected_tag {
+        return Err(ProtocolError::new(format!(
+            "Expected {what}, found 0x{tag:02x}"
+        )));
+    }
+    Ok((content, end))
+}
+
+/// Decodes a BER TLV at offset `0` requiring `tag == expected_tag` and no trailing bytes.
+#[inline]
+pub(crate) fn expect_tlv_exact<'a>(
+    data: &'a [u8],
+    expected_tag: u8,
+    what: &str,
+) -> Result<&'a [u8], ProtocolError> {
+    let (content, end) = expect_tlv(data, 0, expected_tag, what)?;
+    expect_end(data, end)?;
+    Ok(content)
+}
+
+/// Skips a BER TLV at `offset` requiring `tag == expected_tag`, returning `next_offset`.
+#[inline]
+#[cfg_attr(not(feature = "v3"), allow(dead_code))]
+pub(crate) fn skip_tlv(
+    data: &[u8],
+    offset: usize,
+    expected_tag: u8,
+    what: &str,
+) -> Result<usize, ProtocolError> {
+    let (tag, _, end) = decode_tlv(data, offset)?;
+    if tag != expected_tag {
+        return Err(ProtocolError::new(format!(
+            "Expected {what}, found 0x{tag:02x}"
+        )));
+    }
+    Ok(end)
+}
+
+/// Requires `offset` to point at the end of `data`.
+#[inline]
 pub(crate) fn expect_end(data: &[u8], offset: usize) -> Result<(), ProtocolError> {
     if offset != data.len() {
         return Err(ProtocolError::new("Unexpected trailing BER content"));
@@ -87,38 +241,14 @@ pub(crate) fn expect_end(data: &[u8], offset: usize) -> Result<(), ProtocolError
     Ok(())
 }
 
-/// Decodes `T` under rasn's DER decoder options, rejecting trailing content.
-///
-/// DER mode (docs/architecture.md §5.3a item 1) rejects indefinite lengths and
-/// constructed OCTET STRINGs — both accepted by rasn's BER mode and both
-/// rejected by the reference. The remainder shim (item 2) matches the
-/// reference's `expect_end` top-level check (ber.py:53–56), which
-/// `der::decode` alone does not provide.
-pub(crate) fn decode_der<T: Decode>(data: &[u8]) -> Result<T, ProtocolError> {
-    let mut decoder = rasn::ber::de::Decoder::new(data, rasn::ber::de::DecoderOptions::der());
-    let value = T::decode(&mut decoder)
-        .map_err(|e| ProtocolError::at(decoder.decoded_len(), e.to_string()))?;
-    let offset = decoder.decoded_len();
-    if !decoder.remaining().is_empty() {
-        return Err(ProtocolError::at(offset, "Unexpected trailing BER content"));
-    }
-    Ok(value)
-}
-
-/// Encodes a bare `SnmpValue` to its BER TLV (← asn1.py:encode_value).
+/// Encodes a bare `SnmpValue` to its BER TLV.
 pub fn encode_value(value: &SnmpValue) -> Result<Vec<u8>, ProtocolError> {
-    rasn::ber::encode(value).map_err(|e| ProtocolError::new(e.to_string()))
+    types_codec::encode_value_tlv(value)
 }
 
-/// Decodes a bare BER-encoded `SnmpValue`, applying the asn1.py:132–182
-/// strictness rules and rejecting trailing content (← asn1.py:decode_value).
-///
-/// The TLV framing is read with this module's own helpers rather than a rasn
-/// `Any` decode: the reference's `decode_tlv` treats the first octet as the
-/// complete tag (SNMP has no long-form tags), whereas rasn's identifier parser
-/// would consume continuation octets for high-bit tags.
+/// Decodes a bare BER-encoded `SnmpValue`, rejecting trailing content.
 pub fn decode_value(data: &[u8]) -> Result<SnmpValue, ProtocolError> {
-    crate::types::value::decode_value_tlv(data)
+    types_codec::decode_value_tlv(data)
 }
 
 #[cfg(test)]
@@ -127,7 +257,6 @@ mod tests {
 
     #[test]
     fn encode_length_supports_short_and_long_forms() {
-        // The reference's negative rejection is unrepresentable with usize.
         assert_eq!(encode_length(0).unwrap(), vec![0x00]);
         assert_eq!(encode_length(127).unwrap(), vec![0x7F]);
         assert_eq!(encode_length(128).unwrap(), vec![0x81, 0x80]);
@@ -186,8 +315,25 @@ mod tests {
 
     #[test]
     fn decode_tlv_rejects_length_claim_beyond_payload() {
-        // Long-form length claims 16 content bytes but only 1 is present.
         let err = decode_tlv(&[0x04, 0x83, 0x00, 0x00, 0x10, 0xAA], 0).unwrap_err();
         assert_eq!(err.message, "BER content is truncated");
+    }
+
+    #[test]
+    fn ber_writer_handles_long_nested_tlv_and_tracked_offset() {
+        let mut w = BerWriter::with_capacity(256);
+        w.write_tlv_with(0x30, |w| {
+            w.write_tlv_with(0x30, |w| {
+                w.mark_tracked_offset();
+                w.write_bytes(&[0xAA; 12]);
+                Ok(())
+            })?;
+            w.write_bytes(&[0xBB; 130]);
+            Ok(())
+        })
+        .unwrap();
+        let (bytes, offset) = w.into_parts();
+        let offset = offset.unwrap();
+        assert_eq!(&bytes[offset..offset + 12], &[0xAA; 12]);
     }
 }

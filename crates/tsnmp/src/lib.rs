@@ -6,3 +6,12 @@
 //! version and provides the same `tsnmp` CLI binary.
 
 pub use trishul_snmp::*;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alias_reexports_match_upstream_crate() {
+        assert_eq!(crate::VERSION, trishul_snmp::VERSION);
+        let _oid: crate::Oid = "1.3.6.1.2.1.1.3.0".parse().expect("valid OID");
+    }
+}

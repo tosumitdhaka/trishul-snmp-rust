@@ -1,46 +1,55 @@
-//! Pdu, PduKind, V1TrapFields (← pdu.py)
+//! Pdu, PduKind, StandardPduKind, V1TrapFields
 
 use std::net::Ipv4Addr;
 
-use rasn::prelude::*;
-use rasn::types::{Any, Constraints, Identifier, Tag};
-
-use crate::codec::validate::validate_trap_fields;
+use crate::codec::types_codec::{
+    decode_ip_address, decode_oid_content, decode_signed_content, decode_unsigned, decode_value_at,
+    write_oid_tlv, write_signed_tlv, write_unsigned_tlv, write_value_tlv,
+};
+use crate::codec::{BerWriter, decode_tlv, expect_end, expect_tlv};
 use crate::error::ProtocolError;
 use crate::types::oid::Oid;
-use crate::types::value::{SnmpValue, decode_unsigned, encode_unsigned};
 use crate::types::varbind::{ErrorStatus, VarBind};
 
+const TAG_INTEGER: u8 = 0x02;
+const TAG_OBJECT_IDENTIFIER: u8 = 0x06;
 const TAG_SEQUENCE: u8 = 0x30;
 const TAG_IP_ADDRESS: u8 = 0x40;
 const TAG_TIMETICKS: u8 = 0x43;
 
-/// SNMP PDU kinds, one per wire tag 0xA0–0xA8.
-///
-/// `Report` (0xA8) is included — the reference excluded it from its PDU tag
-/// enum and paid with three duplicated hand-parsers; including it removes
-/// ~90 lines of duplication (docs/architecture.md §5.3, §8).
+/// SNMP PDU kinds, one per wire tag 0xA0-0xA8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PduKind {
+    /// GetRequest-PDU (0xA0).
     GetRequest,
+    /// GetNextRequest-PDU (0xA1).
     GetNextRequest,
+    /// Response-PDU (0xA2).
     Response,
+    /// SetRequest-PDU (0xA3).
     SetRequest,
+    /// SNMPv1 Trap-PDU (0xA4).
     Trap,
+    /// GetBulkRequest-PDU (0xA5).
     GetBulkRequest,
+    /// InformRequest-PDU (0xA6).
     InformRequest,
+    /// SNMPv2-Trap-PDU (0xA7).
     SnmpV2Trap,
+    /// Report-PDU (0xA8).
     Report,
 }
 
 impl PduKind {
-    /// The wire tag byte (0xA0–0xA8) for this kind.
+    /// The wire tag byte (0xA0-0xA8) for this kind.
+    #[inline]
     #[must_use]
     pub fn to_raw_tag(self) -> u8 {
         0xA0 + self as u8
     }
 
     /// Maps a wire tag byte to a kind, if supported.
+    #[inline]
     #[must_use]
     pub fn from_raw_tag(tag: u8) -> Option<Self> {
         match tag {
@@ -58,7 +67,41 @@ impl PduKind {
     }
 }
 
-/// v1 Trap-PDU (0xA4, RFC 1157) fields (← pdu.py:57–62).
+/// Standard (non-Bulk, non-v1-Trap) PDU kinds sharing `(request_id, error_status, error_index)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandardPduKind {
+    /// GetRequest-PDU (0xA0).
+    GetRequest,
+    /// GetNextRequest-PDU (0xA1).
+    GetNextRequest,
+    /// Response-PDU (0xA2).
+    Response,
+    /// SetRequest-PDU (0xA3).
+    SetRequest,
+    /// InformRequest-PDU (0xA6).
+    InformRequest,
+    /// SNMPv2-Trap-PDU (0xA7).
+    SnmpV2Trap,
+    /// Report-PDU (0xA8).
+    Report,
+}
+
+impl From<StandardPduKind> for PduKind {
+    #[inline]
+    fn from(kind: StandardPduKind) -> Self {
+        match kind {
+            StandardPduKind::GetRequest => Self::GetRequest,
+            StandardPduKind::GetNextRequest => Self::GetNextRequest,
+            StandardPduKind::Response => Self::Response,
+            StandardPduKind::SetRequest => Self::SetRequest,
+            StandardPduKind::InformRequest => Self::InformRequest,
+            StandardPduKind::SnmpV2Trap => Self::SnmpV2Trap,
+            StandardPduKind::Report => Self::Report,
+        }
+    }
+}
+
+/// v1 Trap-PDU (0xA4, RFC 1157) fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct V1TrapFields {
     /// enterprise OID.
@@ -75,417 +118,492 @@ pub struct V1TrapFields {
 
 /// A decoded/encodable SNMP PDU.
 ///
-/// `request_id` is `u32`: negative INTEGER content on the wire is
-/// reinterpreted as its unsigned image, and no reference test covers negative
-/// ids (§8). `error_status`/`error_index` keep the raw wire values — they
-/// double as GETBULK non-repeaters / max-repetitions.
+/// Algebraic enum ensuring invalid field combinations (such as a v1 `Trap`
+/// without `V1TrapFields` or a `GetRequest` with `V1TrapFields`) are
+/// unrepresentable.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pdu {
-    /// The PDU kind (wire tag).
-    pub kind: PduKind,
-    /// The request id.
-    pub request_id: u32,
-    /// Raw error-status (GETBULK non-repeaters).
-    pub error_status: i32,
-    /// Raw error-index (GETBULK max-repetitions).
-    pub error_index: i32,
-    /// The varbind list.
-    pub varbinds: Vec<VarBind>,
-    /// v1 Trap fields; `Some` iff `kind == Trap`.
-    pub v1_trap: Option<V1TrapFields>,
+pub enum Pdu {
+    /// Standard request/response/notification/report PDU.
+    Standard {
+        /// PDU tag kind.
+        kind: StandardPduKind,
+        /// Request identifier.
+        request_id: i32,
+        /// Error status code.
+        error_status: i32,
+        /// 1-based varbind index of an error, or 0.
+        error_index: i32,
+        /// Variable bindings.
+        varbinds: Vec<VarBind>,
+    },
+    /// SNMPv2c/v3 GetBulkRequest-PDU (0xA5).
+    Bulk {
+        /// Request identifier.
+        request_id: i32,
+        /// Number of non-repeating leading varbinds.
+        non_repeaters: i32,
+        /// Maximum repetitions for each repeating varbind.
+        max_repetitions: i32,
+        /// Variable bindings.
+        varbinds: Vec<VarBind>,
+    },
+    /// SNMPv1 Trap-PDU (0xA4).
+    V1Trap {
+        /// SNMPv1 trap header fields.
+        fields: V1TrapFields,
+        /// Variable bindings.
+        varbinds: Vec<VarBind>,
+    },
 }
 
 impl Pdu {
-    /// GETBULK non-repeaters: the raw `error_status` field, with negative
-    /// values saturated to 0 (§5.3).
+    /// Builds a standard PDU with `error_status = 0` and `error_index = 0`.
     #[must_use]
-    pub fn non_repeaters(&self) -> u32 {
-        u32::try_from(self.error_status).unwrap_or(0)
+    pub fn standard(kind: StandardPduKind, request_id: i32, varbinds: Vec<VarBind>) -> Self {
+        Self::Standard {
+            kind,
+            request_id,
+            error_status: 0,
+            error_index: 0,
+            varbinds,
+        }
     }
 
-    /// GETBULK max-repetitions: the raw `error_index` field, with negative
-    /// values saturated to 0 (§5.3).
+    /// Builds a `Response` PDU.
     #[must_use]
-    pub fn max_repetitions(&self) -> u32 {
-        u32::try_from(self.error_index).unwrap_or(0)
+    pub fn response(
+        request_id: i32,
+        error_status: i32,
+        error_index: i32,
+        varbinds: Vec<VarBind>,
+    ) -> Self {
+        Self::Standard {
+            kind: StandardPduKind::Response,
+            request_id,
+            error_status,
+            error_index,
+            varbinds,
+        }
     }
 
-    pub(crate) fn to_raw(&self) -> Result<RawPdu, ProtocolError> {
-        if self.kind == PduKind::Trap {
-            let trap = self
-                .v1_trap
-                .as_ref()
-                .ok_or_else(|| ProtocolError::new("Trap PDU requires v1_trap fields"))?;
-            validate_trap_fields(i64::from(trap.generic_trap), i64::from(trap.specific_trap))?;
-            return Ok(RawPdu::Trap(RawTrapBody {
-                enterprise: trap.enterprise.clone(),
-                agent_addr: IpAddrWire(trap.agent_addr),
-                generic_trap: i64::from(trap.generic_trap),
-                specific_trap: i64::from(trap.specific_trap),
-                timestamp: TimeTicksWire(trap.timestamp),
-                varbinds: raw_varbinds(self.varbinds.as_slice()),
-            }));
+    /// Builds a `GetBulkRequest` PDU.
+    #[must_use]
+    pub fn bulk(
+        request_id: i32,
+        non_repeaters: i32,
+        max_repetitions: i32,
+        varbinds: Vec<VarBind>,
+    ) -> Self {
+        Self::Bulk {
+            request_id,
+            non_repeaters,
+            max_repetitions,
+            varbinds,
         }
-        if self.v1_trap.is_some() {
-            return Err(ProtocolError::new(
-                "v1_trap fields are only valid for Trap PDUs",
-            ));
-        }
-        let body = RawBody {
-            request_id: i64::from(self.request_id),
-            error_status: i64::from(self.error_status),
-            error_index: i64::from(self.error_index),
-            varbinds: raw_varbinds(self.varbinds.as_slice()),
+    }
+
+    /// Builds a v1 `Trap` PDU.
+    #[must_use]
+    pub fn v1_trap(fields: V1TrapFields, varbinds: Vec<VarBind>) -> Self {
+        Self::V1Trap { fields, varbinds }
+    }
+
+    /// Builds a `Pdu` from a `PduKind` and raw fields.
+    pub fn from_kind(
+        kind: PduKind,
+        request_id: i32,
+        error_status: i32,
+        error_index: i32,
+        varbinds: Vec<VarBind>,
+    ) -> Result<Self, ProtocolError> {
+        let std_kind = match kind {
+            PduKind::GetRequest => StandardPduKind::GetRequest,
+            PduKind::GetNextRequest => StandardPduKind::GetNextRequest,
+            PduKind::Response => StandardPduKind::Response,
+            PduKind::SetRequest => StandardPduKind::SetRequest,
+            PduKind::InformRequest => StandardPduKind::InformRequest,
+            PduKind::SnmpV2Trap => StandardPduKind::SnmpV2Trap,
+            PduKind::Report => StandardPduKind::Report,
+            PduKind::GetBulkRequest => {
+                return Ok(Self::Bulk {
+                    request_id,
+                    non_repeaters: error_status,
+                    max_repetitions: error_index,
+                    varbinds,
+                });
+            }
+            PduKind::Trap => {
+                return Err(ProtocolError::new("Trap PDU requires v1_trap fields"));
+            }
         };
-        Ok(match self.kind {
-            PduKind::GetRequest => RawPdu::Get(body),
-            PduKind::GetNextRequest => RawPdu::GetNext(body),
-            PduKind::Response => RawPdu::Response(body),
-            PduKind::SetRequest => RawPdu::Set(body),
-            PduKind::Trap => unreachable!("handled above"),
-            PduKind::GetBulkRequest => RawPdu::GetBulk(body),
-            PduKind::InformRequest => RawPdu::Inform(body),
-            PduKind::SnmpV2Trap => RawPdu::SnmpV2Trap(body),
-            PduKind::Report => RawPdu::Report(body),
+        Ok(Self::Standard {
+            kind: std_kind,
+            request_id,
+            error_status,
+            error_index,
+            varbinds,
         })
     }
+
+    /// The wire [`PduKind`] of this PDU.
+    #[inline]
+    #[must_use]
+    pub fn kind(&self) -> PduKind {
+        match self {
+            Self::Standard { kind, .. } => (*kind).into(),
+            Self::Bulk { .. } => PduKind::GetBulkRequest,
+            Self::V1Trap { .. } => PduKind::Trap,
+        }
+    }
+
+    /// The request id (`0` for v1 `Trap` PDUs).
+    #[inline]
+    #[must_use]
+    pub fn request_id(&self) -> i32 {
+        match self {
+            Self::Standard { request_id, .. } | Self::Bulk { request_id, .. } => *request_id,
+            Self::V1Trap { .. } => 0,
+        }
+    }
+
+    /// Raw error-status (or `non_repeaters` for `Bulk`, `0` for `V1Trap`).
+    #[inline]
+    #[must_use]
+    pub fn error_status(&self) -> i32 {
+        match self {
+            Self::Standard { error_status, .. } => *error_status,
+            Self::Bulk { non_repeaters, .. } => *non_repeaters,
+            Self::V1Trap { .. } => 0,
+        }
+    }
+
+    /// Raw error-index (or `max_repetitions` for `Bulk`, `0` for `V1Trap`).
+    #[inline]
+    #[must_use]
+    pub fn error_index(&self) -> i32 {
+        match self {
+            Self::Standard { error_index, .. } => *error_index,
+            Self::Bulk {
+                max_repetitions, ..
+            } => *max_repetitions,
+            Self::V1Trap { .. } => 0,
+        }
+    }
+
+    /// GETBULK non-repeaters, with negative values saturated to 0.
+    #[must_use]
+    pub fn non_repeaters(&self) -> u32 {
+        u32::try_from(self.error_status()).unwrap_or(0)
+    }
+
+    /// GETBULK max-repetitions, with negative values saturated to 0.
+    #[must_use]
+    pub fn max_repetitions(&self) -> u32 {
+        u32::try_from(self.error_index()).unwrap_or(0)
+    }
+
+    /// Borrowed varbind slice.
+    #[inline]
+    #[must_use]
+    pub fn varbinds(&self) -> &[VarBind] {
+        match self {
+            Self::Standard { varbinds, .. }
+            | Self::Bulk { varbinds, .. }
+            | Self::V1Trap { varbinds, .. } => varbinds,
+        }
+    }
+
+    /// Mutable reference to the varbind list.
+    #[inline]
+    pub fn varbinds_mut(&mut self) -> &mut Vec<VarBind> {
+        match self {
+            Self::Standard { varbinds, .. }
+            | Self::Bulk { varbinds, .. }
+            | Self::V1Trap { varbinds, .. } => varbinds,
+        }
+    }
+
+    /// Consumes the PDU and returns its varbinds.
+    #[inline]
+    #[must_use]
+    pub fn into_varbinds(self) -> Vec<VarBind> {
+        match self {
+            Self::Standard { varbinds, .. }
+            | Self::Bulk { varbinds, .. }
+            | Self::V1Trap { varbinds, .. } => varbinds,
+        }
+    }
+
+    /// v1 Trap fields if this is [`Pdu::V1Trap`].
+    #[must_use]
+    pub fn v1_trap_fields(&self) -> Option<&V1TrapFields> {
+        match self {
+            Self::V1Trap { fields, .. } => Some(fields),
+            _ => None,
+        }
+    }
 }
 
-/// Encodes a PDU to BER bytes (← pdu.py:encode_pdu).
+/// Validates v1 trap generic-trap (`0..=6`) and specific-trap (`>= 0`, `i32`).
+fn validate_trap_fields(generic_trap: i64, specific_trap: i64) -> Result<(u8, i32), ProtocolError> {
+    let generic = u8::try_from(generic_trap)
+        .ok()
+        .filter(|value| *value <= 6)
+        .ok_or_else(|| {
+            ProtocolError::new(format!("Unsupported generic-trap value {generic_trap}"))
+        })?;
+    let specific = i32::try_from(specific_trap)
+        .ok()
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| {
+            ProtocolError::new(format!("specific-trap out of range: {specific_trap}"))
+        })?;
+    Ok((generic, specific))
+}
+
+#[inline]
+pub(crate) fn write_pdu(writer: &mut BerWriter, pdu: &Pdu) -> Result<(), ProtocolError> {
+    match pdu {
+        Pdu::V1Trap { fields, varbinds } => {
+            validate_trap_fields(
+                i64::from(fields.generic_trap),
+                i64::from(fields.specific_trap),
+            )?;
+            writer.write_tlv_with(PduKind::Trap.to_raw_tag(), |w| {
+                write_oid_tlv(w, &fields.enterprise)?;
+                w.write_byte(TAG_IP_ADDRESS);
+                w.write_byte(0x04);
+                w.write_bytes(&fields.agent_addr.octets());
+                write_signed_tlv(w, TAG_INTEGER, i64::from(fields.generic_trap))?;
+                write_signed_tlv(w, TAG_INTEGER, i64::from(fields.specific_trap))?;
+                write_unsigned_tlv(w, TAG_TIMETICKS, u64::from(fields.timestamp))?;
+                write_varbinds(w, varbinds)
+            })
+        }
+        Pdu::Bulk {
+            request_id,
+            non_repeaters,
+            max_repetitions,
+            varbinds,
+        } => writer.write_tlv_with(PduKind::GetBulkRequest.to_raw_tag(), |w| {
+            write_signed_tlv(w, TAG_INTEGER, i64::from(*request_id))?;
+            write_signed_tlv(w, TAG_INTEGER, i64::from(*non_repeaters))?;
+            write_signed_tlv(w, TAG_INTEGER, i64::from(*max_repetitions))?;
+            write_varbinds(w, varbinds)
+        }),
+        Pdu::Standard {
+            kind,
+            request_id,
+            error_status,
+            error_index,
+            varbinds,
+        } => {
+            let tag = PduKind::from(*kind).to_raw_tag();
+            writer.write_tlv_with(tag, |w| {
+                write_signed_tlv(w, TAG_INTEGER, i64::from(*request_id))?;
+                write_signed_tlv(w, TAG_INTEGER, i64::from(*error_status))?;
+                write_signed_tlv(w, TAG_INTEGER, i64::from(*error_index))?;
+                write_varbinds(w, varbinds)
+            })
+        }
+    }
+}
+
+#[inline]
+fn write_varbinds(writer: &mut BerWriter, varbinds: &[VarBind]) -> Result<(), ProtocolError> {
+    writer.write_tlv_with(TAG_SEQUENCE, |w| {
+        for vb in varbinds {
+            w.write_tlv_with(TAG_SEQUENCE, |w| {
+                write_oid_tlv(w, &vb.oid)?;
+                write_value_tlv(w, &vb.value)
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// Encodes a PDU to BER bytes.
 pub fn encode_pdu(pdu: &Pdu) -> Result<Vec<u8>, ProtocolError> {
-    rasn::ber::encode(&pdu.to_raw()?).map_err(|e| ProtocolError::new(e.to_string()))
+    let mut writer = BerWriter::with_capacity(64 + pdu.varbinds().len() * 32);
+    write_pdu(&mut writer, pdu)?;
+    Ok(writer.into_vec())
 }
 
-/// Decodes a BER-encoded PDU under DER options, with trailing-content
-/// rejection (← pdu.py:decode_pdu). Tag 0xA8 (REPORT) is supported.
+/// Decodes a BER-encoded PDU at `offset`, returning `(pdu, next_offset)`.
+#[inline]
+pub(crate) fn decode_pdu_at(data: &[u8], offset: usize) -> Result<(Pdu, usize), ProtocolError> {
+    let (tag, content, end) = decode_tlv(data, offset)?;
+    let pdu = decode_pdu_content(tag, content)?;
+    Ok((pdu, end))
+}
+
+/// Decodes a PDU from its tag byte and content slice.
+#[inline]
+pub(crate) fn decode_pdu_content(tag: u8, content: &[u8]) -> Result<Pdu, ProtocolError> {
+    let kind = PduKind::from_raw_tag(tag)
+        .ok_or_else(|| ProtocolError::new(format!("Unsupported PDU tag 0x{tag:02x}")))?;
+
+    if kind == PduKind::Trap {
+        let mut inner = 0usize;
+        let (enterprise_bytes, next) =
+            expect_tlv(content, inner, TAG_OBJECT_IDENTIFIER, "OBJECT IDENTIFIER")?;
+        let enterprise = decode_oid_content(enterprise_bytes)?;
+        inner = next;
+
+        let (ip_bytes, next) = expect_tlv(content, inner, TAG_IP_ADDRESS, "IpAddress")?;
+        let agent_addr = decode_ip_address(ip_bytes)?;
+        inner = next;
+
+        let (generic_raw, next) = decode_int64(content, inner)?;
+        inner = next;
+        let (specific_raw, next) = decode_int64(content, inner)?;
+        inner = next;
+        let (generic_trap, specific_trap) = validate_trap_fields(generic_raw, specific_raw)?;
+
+        let (ts_bytes, next) = expect_tlv(content, inner, TAG_TIMETICKS, "TimeTicks")?;
+        let timestamp = decode_unsigned(ts_bytes, u64::from(u32::MAX), "TimeTicks")? as u32;
+        inner = next;
+
+        let (varbinds, next) = decode_varbind_list(content, inner)?;
+        expect_end(content, next)?;
+        return Ok(Pdu::V1Trap {
+            fields: V1TrapFields {
+                enterprise,
+                agent_addr,
+                generic_trap,
+                specific_trap,
+                timestamp,
+            },
+            varbinds,
+        });
+    }
+
+    let mut inner = 0usize;
+    let (req_raw, next) = decode_int64(content, inner)?;
+    let request_id = i32::try_from(req_raw)
+        .map_err(|_| ProtocolError::new(format!("request-id {req_raw} out of i32 range")))?;
+    inner = next;
+
+    let (status_raw, next) = decode_int64(content, inner)?;
+    let error_status = i32::try_from(status_raw)
+        .map_err(|_| ProtocolError::new(format!("error-status {status_raw} out of i32 range")))?;
+    inner = next;
+
+    let (index_raw, next) = decode_int64(content, inner)?;
+    let error_index = i32::try_from(index_raw)
+        .map_err(|_| ProtocolError::new(format!("error-index {index_raw} out of i32 range")))?;
+    inner = next;
+
+    let (varbinds, next) = decode_varbind_list(content, inner)?;
+    expect_end(content, next)?;
+
+    Pdu::from_kind(kind, request_id, error_status, error_index, varbinds)
+}
+
+#[inline]
+fn decode_int64(data: &[u8], offset: usize) -> Result<(i64, usize), ProtocolError> {
+    let (content, next) = expect_tlv(data, offset, TAG_INTEGER, "INTEGER")?;
+    let val = decode_signed_content(content)?;
+    Ok((val, next))
+}
+
+#[inline]
+fn decode_varbind_list(data: &[u8], offset: usize) -> Result<(Vec<VarBind>, usize), ProtocolError> {
+    let (list_content, list_end) = expect_tlv(data, offset, TAG_SEQUENCE, "VarBindList SEQUENCE")?;
+    // Typical VarBind is >= 14 bytes; estimate capacity to avoid reallocs
+    let mut varbinds = Vec::with_capacity((list_content.len() / 16).max(1));
+    let mut pos = 0usize;
+    while pos < list_content.len() {
+        let (vb_content, vb_end) = expect_tlv(list_content, pos, TAG_SEQUENCE, "VarBind SEQUENCE")?;
+        let (oid_bytes, val_offset) =
+            expect_tlv(vb_content, 0, TAG_OBJECT_IDENTIFIER, "OBJECT IDENTIFIER")?;
+        let oid = decode_oid_content(oid_bytes)?;
+        let (value, end_in_vb) = decode_value_at(vb_content, val_offset)?;
+        expect_end(vb_content, end_in_vb)?;
+        varbinds.push(VarBind::new(oid, value));
+        pos = vb_end;
+    }
+    Ok((varbinds, list_end))
+}
+
+/// Decodes a BER-encoded PDU under DER options, with trailing-content rejection.
 pub fn decode_pdu(data: &[u8]) -> Result<Pdu, ProtocolError> {
-    if data.is_empty() {
-        return Err(ProtocolError::new("BER tag is truncated"));
-    }
-    let tag = data[0];
-    if !(0xA0..=0xA8).contains(&tag) {
-        return Err(ProtocolError::new(format!(
-            "Unsupported PDU tag 0x{tag:02x}"
-        )));
-    }
-    let raw = crate::codec::decode_der::<RawPdu>(data)?;
-    raw.into_pdu()
+    let (pdu, end) = decode_pdu_at(data, 0)?;
+    expect_end(data, end)?;
+    Ok(pdu)
 }
 
-/// Converts a raw PDU error-status integer to the enum (← pdu.py:148–153).
+/// Converts a raw PDU error-status integer to the enum.
 pub fn response_error_status(status: i32) -> Result<ErrorStatus, ProtocolError> {
     ErrorStatus::from_raw(status)
         .ok_or_else(|| ProtocolError::new(format!("Unsupported SNMP error-status value {status}")))
 }
 
-/// IpAddress on the wire (tag 0x40, exactly four octets).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IpAddrWire(Ipv4Addr);
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
 
-impl AsnType for IpAddrWire {
-    const TAG: Tag = Tag::new(Class::Application, 0);
-    const IDENTIFIER: Identifier = Identifier(Some("IpAddress"));
-}
+    use super::*;
+    use crate::types::oid::Oid;
+    use crate::types::value::SnmpValue;
 
-impl Decode for IpAddrWire {
-    fn decode_with_tag_and_constraints<D: Decoder>(
-        decoder: &mut D,
-        tag: Tag,
-        constraints: Constraints,
-    ) -> Result<Self, D::Error> {
-        use rasn::de::Error as _;
-        let codec = decoder.codec();
-        let any = Any::decode_with_tag_and_constraints(decoder, tag, constraints)?;
-        let content = any.as_bytes();
-        if content.len() != 4 {
-            return Err(D::Error::custom(
-                "IpAddress values must contain exactly four octets",
-                codec,
-            ));
-        }
-        Ok(Self(Ipv4Addr::new(
-            content[0], content[1], content[2], content[3],
-        )))
-    }
-}
-
-impl Encode for IpAddrWire {
-    fn encode_with_tag_and_constraints<'b, EN: Encoder<'b>>(
-        &self,
-        encoder: &mut EN,
-        _tag: Tag,
-        _constraints: Constraints,
-        identifier: Identifier,
-    ) -> Result<(), EN::Error> {
-        let mut tlv = vec![TAG_IP_ADDRESS, 0x04];
-        tlv.extend_from_slice(&self.0.octets());
-        encoder
-            .encode_any(Tag::EOC, &Any::new(tlv), identifier)
-            .map(drop)
-    }
-}
-
-/// TimeTicks on the wire (tag 0x43): unsigned, minimally encoded, u32 bound
-/// (← pdu.py:_decode_timeticks_from).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TimeTicksWire(u32);
-
-impl AsnType for TimeTicksWire {
-    const TAG: Tag = Tag::new(Class::Application, 3);
-    const IDENTIFIER: Identifier = Identifier(Some("TimeTicks"));
-}
-
-impl Decode for TimeTicksWire {
-    fn decode_with_tag_and_constraints<D: Decoder>(
-        decoder: &mut D,
-        tag: Tag,
-        constraints: Constraints,
-    ) -> Result<Self, D::Error> {
-        use rasn::de::Error as _;
-        let codec = decoder.codec();
-        let any = Any::decode_with_tag_and_constraints(decoder, tag, constraints)?;
-        let value = decode_unsigned(any.as_bytes(), u64::from(u32::MAX), "TimeTicks")
-            .map_err(|e| D::Error::custom(e.message, codec))?;
-        Ok(Self(value as u32))
-    }
-}
-
-impl Encode for TimeTicksWire {
-    fn encode_with_tag_and_constraints<'b, EN: Encoder<'b>>(
-        &self,
-        encoder: &mut EN,
-        _tag: Tag,
-        _constraints: Constraints,
-        identifier: Identifier,
-    ) -> Result<(), EN::Error> {
-        use rasn::enc::Error as _;
-        let codec = encoder.codec();
-        let content = encode_unsigned(u64::from(self.0), "TimeTicks")
-            .map_err(|e| EN::Error::custom(e.message, codec))?;
-        let mut tlv = vec![TAG_TIMETICKS];
-        tlv.extend(
-            crate::codec::encode_length(content.len())
-                .map_err(|e| EN::Error::custom(e.message, codec))?,
+    #[test]
+    fn pdu_standard_bulk_and_v1_trap_roundtrip() {
+        let oid = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap();
+        let std_pdu = Pdu::standard(
+            StandardPduKind::GetRequest,
+            42,
+            vec![VarBind::new(oid.clone(), SnmpValue::Null)],
         );
-        tlv.extend(content);
-        encoder
-            .encode_any(Tag::EOC, &Any::new(tlv), identifier)
-            .map(drop)
-    }
-}
+        let buf = encode_pdu(&std_pdu).unwrap();
+        let decoded = decode_pdu(&buf).unwrap();
+        assert_eq!(decoded, std_pdu);
 
-/// Standard read/write PDU body: request-id, error-status, error-index,
-/// varbind-list (used by every kind except the v1 Trap-PDU).
-#[derive(AsnType, Decode, Encode)]
-pub(crate) struct RawBody {
-    request_id: i64,
-    error_status: i64,
-    error_index: i64,
-    varbinds: RawVarbindList,
-}
+        let bulk_pdu = Pdu::bulk(77, 1, 10, vec![VarBind::new(oid.clone(), SnmpValue::Null)]);
+        let buf = encode_pdu(&bulk_pdu).unwrap();
+        let decoded_bulk = decode_pdu(&buf).unwrap();
+        assert_eq!(decoded_bulk, bulk_pdu);
+        assert_eq!(decoded_bulk.error_status(), 1);
+        assert_eq!(decoded_bulk.error_index(), 10);
 
-/// v1 Trap-PDU (RFC 1157) body.
-#[derive(AsnType, Decode, Encode)]
-pub(crate) struct RawTrapBody {
-    enterprise: Oid,
-    agent_addr: IpAddrWire,
-    generic_trap: i64,
-    specific_trap: i64,
-    timestamp: TimeTicksWire,
-    varbinds: RawVarbindList,
-}
-
-/// PDU choice: the variant tag (0xA0–0xA8) replaces the body's SEQUENCE tag.
-///
-/// SNMP PDU tags are context-class `[0]`..`[8]` implicit tags on the wire
-/// (RFC 1157 / RFC 3416), not application-class.
-#[derive(AsnType, Decode, Encode)]
-#[rasn(choice)]
-pub(crate) enum RawPdu {
-    #[rasn(tag(Context, 0))]
-    Get(RawBody),
-    #[rasn(tag(Context, 1))]
-    GetNext(RawBody),
-    #[rasn(tag(Context, 2))]
-    Response(RawBody),
-    #[rasn(tag(Context, 3))]
-    Set(RawBody),
-    #[rasn(tag(Context, 4))]
-    Trap(RawTrapBody),
-    #[rasn(tag(Context, 5))]
-    GetBulk(RawBody),
-    #[rasn(tag(Context, 6))]
-    Inform(RawBody),
-    #[rasn(tag(Context, 7))]
-    SnmpV2Trap(RawBody),
-    #[rasn(tag(Context, 8))]
-    Report(RawBody),
-}
-
-/// One varbind: OBJECT IDENTIFIER + value.
-#[derive(AsnType, Decode, Encode)]
-pub(crate) struct RawVarbind {
-    oid: Oid,
-    value: SnmpValue,
-}
-
-/// SEQUENCE OF `RawVarbind` with a manual, strict codec.
-///
-/// rasn's derived `Vec<T>` decode treats a failing element as the end of the
-/// sequence and silently *drops* it — a malformed varbind would disappear
-/// instead of failing the message. The reference errors instead
-/// (pdu.py:_decode_varbind_list). This shim walks the list content strictly
-/// and decodes each element under its own DER decoder, so element framing
-/// errors surface with the reference's messages.
-pub(crate) struct RawVarbindList(pub(crate) Vec<RawVarbind>);
-
-impl AsnType for RawVarbindList {
-    const TAG: Tag = Tag::SEQUENCE;
-    const IDENTIFIER: Identifier = Identifier::SEQUENCE_OF;
-}
-
-impl Decode for RawVarbindList {
-    fn decode_with_tag_and_constraints<D: Decoder>(
-        decoder: &mut D,
-        _tag: Tag,
-        constraints: Constraints,
-    ) -> Result<Self, D::Error> {
-        use rasn::de::Error as _;
-        let codec = decoder.codec();
-        let any = Any::decode_with_tag_and_constraints(decoder, Tag::EOC, constraints)?;
-        let tlv = any.as_bytes();
-        let (tag, content, end) =
-            crate::codec::decode_tlv(tlv, 0).map_err(|e| D::Error::custom(e.message, codec))?;
-        if tag != TAG_SEQUENCE {
-            return Err(D::Error::custom(
-                format!("Expected VarBindList SEQUENCE, found 0x{tag:02x}"),
-                codec,
-            ));
-        }
-        if end != tlv.len() {
-            return Err(D::Error::custom("Unexpected trailing BER content", codec));
-        }
-
-        let mut varbinds = Vec::new();
-        let mut offset = 0;
-        while offset < content.len() {
-            let (element_tag, _element_content, next) =
-                crate::codec::decode_tlv(content, offset)
-                    .map_err(|e| D::Error::custom(e.message, codec))?;
-            if element_tag != TAG_SEQUENCE {
-                return Err(D::Error::custom(
-                    format!("Expected VarBind SEQUENCE, found 0x{element_tag:02x}"),
-                    codec,
-                ));
-            }
-            let element_tlv = &content[offset..next];
-            let mut sub =
-                rasn::ber::de::Decoder::new(element_tlv, rasn::ber::de::DecoderOptions::der());
-            let varbind =
-                RawVarbind::decode(&mut sub).map_err(|e| D::Error::custom(e.to_string(), codec))?;
-            if !sub.remaining().is_empty() {
-                return Err(D::Error::custom("Unexpected trailing BER content", codec));
-            }
-            varbinds.push(varbind);
-            offset = next;
-        }
-        Ok(Self(varbinds))
-    }
-}
-
-impl Encode for RawVarbindList {
-    fn encode_with_tag_and_constraints<'b, EN: Encoder<'b>>(
-        &self,
-        encoder: &mut EN,
-        _tag: Tag,
-        _constraints: Constraints,
-        identifier: Identifier,
-    ) -> Result<(), EN::Error> {
-        use rasn::enc::Error as _;
-        let codec = encoder.codec();
-        let mut content = Vec::new();
-        for varbind in &self.0 {
-            content.extend(
-                rasn::ber::encode(varbind).map_err(|e| EN::Error::custom(e.to_string(), codec))?,
-            );
-        }
-        let mut tlv = vec![TAG_SEQUENCE];
-        tlv.extend(
-            crate::codec::encode_length(content.len())
-                .map_err(|e| EN::Error::custom(e.message, codec))?,
+        let trap = Pdu::v1_trap(
+            V1TrapFields {
+                enterprise: Oid::from_arcs(&[1, 3, 6, 1, 4, 1, 999]).unwrap(),
+                agent_addr: Ipv4Addr::new(192, 0, 2, 1),
+                generic_trap: 6,
+                specific_trap: 42,
+                timestamp: 12345,
+            },
+            vec![VarBind::new(oid, SnmpValue::Integer(7))],
         );
-        tlv.extend(content);
-        encoder
-            .encode_any(Tag::EOC, &Any::new(tlv), identifier)
-            .map(drop)
+        let buf = encode_pdu(&trap).unwrap();
+        let decoded_trap = decode_pdu(&buf).unwrap();
+        assert_eq!(decoded_trap, trap);
     }
-}
 
-impl RawPdu {
-    pub(crate) fn into_pdu(self) -> Result<Pdu, ProtocolError> {
-        Ok(match self {
-            RawPdu::Get(body) => body.into_pdu(PduKind::GetRequest),
-            RawPdu::GetNext(body) => body.into_pdu(PduKind::GetNextRequest),
-            RawPdu::Response(body) => body.into_pdu(PduKind::Response),
-            RawPdu::Set(body) => body.into_pdu(PduKind::SetRequest),
-            RawPdu::Trap(body) => body.into_pdu()?,
-            RawPdu::GetBulk(body) => body.into_pdu(PduKind::GetBulkRequest),
-            RawPdu::Inform(body) => body.into_pdu(PduKind::InformRequest),
-            RawPdu::SnmpV2Trap(body) => body.into_pdu(PduKind::SnmpV2Trap),
-            RawPdu::Report(body) => body.into_pdu(PduKind::Report),
-        })
+    #[test]
+    fn decode_pdu_rejects_trailing_bytes_and_unknown_tag() {
+        let oid = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+        let pdu = Pdu::standard(
+            StandardPduKind::GetNextRequest,
+            1,
+            vec![VarBind::new(oid, SnmpValue::Null)],
+        );
+        let mut buf = encode_pdu(&pdu).unwrap();
+        buf.push(0x00);
+        assert!(decode_pdu(&buf).is_err());
+
+        assert!(decode_pdu(&[0xBF, 0x00]).is_err());
     }
-}
 
-impl RawBody {
-    fn into_pdu(self, kind: PduKind) -> Pdu {
-        Pdu {
-            kind,
-            request_id: self.request_id as u32,
-            error_status: self.error_status as i32,
-            error_index: self.error_index as i32,
-            varbinds: self.varbinds.0.into_iter().map(VarBind::from).collect(),
-            v1_trap: None,
-        }
+    #[test]
+    fn response_error_status_maps_valid_and_rejects_invalid() {
+        assert_eq!(response_error_status(0).unwrap(), ErrorStatus::NoError);
+        assert_eq!(
+            response_error_status(18).unwrap(),
+            ErrorStatus::InconsistentName
+        );
+        assert!(response_error_status(19).is_err());
+        assert!(response_error_status(-1).is_err());
     }
-}
-
-impl RawTrapBody {
-    fn into_pdu(self) -> Result<Pdu, ProtocolError> {
-        let (generic_trap, specific_trap) =
-            validate_trap_fields(self.generic_trap, self.specific_trap)?;
-        Ok(Pdu {
-            kind: PduKind::Trap,
-            request_id: 0,
-            error_status: 0,
-            error_index: 0,
-            varbinds: self.varbinds.0.into_iter().map(VarBind::from).collect(),
-            v1_trap: Some(V1TrapFields {
-                enterprise: self.enterprise,
-                agent_addr: self.agent_addr.0,
-                generic_trap,
-                specific_trap,
-                timestamp: self.timestamp.0,
-            }),
-        })
-    }
-}
-
-impl From<RawVarbind> for VarBind {
-    fn from(raw: RawVarbind) -> Self {
-        Self::new(raw.oid, raw.value)
-    }
-}
-
-impl From<&VarBind> for RawVarbind {
-    fn from(varbind: &VarBind) -> Self {
-        Self {
-            oid: varbind.oid.clone(),
-            value: varbind.value.clone(),
-        }
-    }
-}
-
-fn raw_varbinds(varbinds: &[VarBind]) -> RawVarbindList {
-    RawVarbindList(varbinds.iter().map(RawVarbind::from).collect())
 }

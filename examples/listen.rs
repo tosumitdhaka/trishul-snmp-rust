@@ -26,12 +26,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(3)
         .unwrap_or_else(|| "public".to_string());
 
-    let listener = NotificationListener::bind(ListenerConfig {
-        host,
-        port,
-        communities: Some(vec![community.into_bytes()]),
-        ..Default::default()
-    })
+    let listener = NotificationListener::bind(
+        ListenerConfig::v2c(host, port).with_communities(vec![community.into_bytes()]),
+    )
     .await?;
     println!("listening on {} for one v2c trap...", listener.local_addr());
 

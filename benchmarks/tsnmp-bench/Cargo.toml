@@ -1,9 +1,11 @@
 [package]
 name = "bench-rs"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 default-run = "bench-rs"
+publish = false
 
 [dependencies]
-trishul-snmp = "0.1.0"
-tokio = { version = "1", features = ["full"] }
+trishul-snmp = { path = "../.." }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
