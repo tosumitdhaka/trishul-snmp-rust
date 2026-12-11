@@ -287,6 +287,9 @@ pub struct WalkArgs {
     /// Use GETNEXT rather than GETBULK during the walk
     #[arg(long)]
     pub no_bulk: bool,
+    /// Allow out-of-order OIDs within the subtree (with bounded cycle detection)
+    #[arg(long)]
+    pub allow_non_increasing: bool,
 }
 
 /// `bulkwalk` options.
@@ -299,6 +302,9 @@ pub struct BulkWalkArgs {
     /// Maximum repetitions per bulk request (default: 10)
     #[arg(long, default_value_t = 10)]
     pub max_repetitions: u32,
+    /// Allow out-of-order OIDs within the subtree (with bounded cycle detection)
+    #[arg(long)]
+    pub allow_non_increasing: bool,
 }
 
 // Options common to the outbound notification commands (common.py

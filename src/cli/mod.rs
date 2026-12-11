@@ -121,13 +121,22 @@ async fn handle_walk(args: WalkArgs) -> Result<i32, String> {
         &args.root,
         args.max_repetitions,
         !args.no_bulk,
+        args.allow_non_increasing,
         false,
     )
     .await
 }
 
 async fn handle_bulk_walk(args: BulkWalkArgs) -> Result<i32, String> {
-    run_walk(&args.live, &args.root, args.max_repetitions, true, true).await
+    run_walk(
+        &args.live,
+        &args.root,
+        args.max_repetitions,
+        true,
+        args.allow_non_increasing,
+        true,
+    )
+    .await
 }
 
 async fn run_walk(
@@ -135,12 +144,14 @@ async fn run_walk(
     root: &str,
     max_repetitions: u32,
     bulk: bool,
+    allow_non_increasing: bool,
     use_bulkwalk: bool,
 ) -> Result<i32, String> {
     let manager = connect_live_manager(live).await?;
     let opts = WalkOptions::default()
         .with_bulk(bulk)
-        .with_max_repetitions(max_repetitions);
+        .with_max_repetitions(max_repetitions)
+        .with_allow_non_increasing(allow_non_increasing);
     let varbinds = if use_bulkwalk {
         manager.bulkwalk(root, opts).await
     } else {

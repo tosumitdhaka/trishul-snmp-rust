@@ -69,6 +69,7 @@ fn render_value(
     match_: Option<&OidMatch>,
     enum_label: Option<&str>,
 ) -> String {
+    let display_hint = match_.and_then(|m| resolve_display_hint(bundle, m));
     match &varbind.value {
         SnmpValue::ObjectIdentifier(oid) => bundle
             .display_symbolic(oid)
@@ -76,6 +77,15 @@ fn render_value(
         SnmpValue::Integer(value) if enum_label.is_some() => {
             format!("{}({value})", enum_label.expect("checked above"))
         }
+        SnmpValue::Integer(value) => display_hint
+            .and_then(|hint| format_integer_display_hint(i128::from(*value), hint))
+            .unwrap_or_else(|| varbind.value.to_string()),
+        SnmpValue::Gauge32(value) | SnmpValue::Counter32(value) => display_hint
+            .and_then(|hint| format_integer_display_hint(i128::from(*value), hint))
+            .unwrap_or_else(|| varbind.value.to_string()),
+        SnmpValue::Counter64(value) => display_hint
+            .and_then(|hint| format_integer_display_hint(i128::from(*value), hint))
+            .unwrap_or_else(|| varbind.value.to_string()),
         SnmpValue::OctetString(bytes) if match_.is_some() => {
             let match_ = match_.expect("checked above");
             let bits = resolve_bits_labels(bundle, match_, bytes);
@@ -86,10 +96,249 @@ fn render_value(
                     .collect::<Vec<_>>()
                     .join(" ");
             }
+            if let Some(formatted) =
+                display_hint.and_then(|hint| format_octet_display_hint(bytes, hint))
+            {
+                return formatted;
+            }
             varbind.value.to_string()
         }
         _ => varbind.value.to_string(),
     }
+}
+
+/// Resolves the RFC 2579 `DISPLAY-HINT` clause from the node's textual
+/// convention type record, if any.
+fn resolve_display_hint<'a>(bundle: &'a MibBundle, match_: &OidMatch) -> Option<&'a str> {
+    let node = resolve_node(bundle, match_)?;
+    let syntax = node.syntax.as_deref()?;
+    let type_record = bundle.resolve_type(&match_.module, syntax)?;
+    type_record
+        .display_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+}
+
+/// Formats an integer according to an RFC 2579 §3.1 integer `DISPLAY-HINT`:
+/// `d`, `d-<N>`, `x`, `o`, or `b`. Returns `None` if `hint` is malformed.
+pub(crate) fn format_integer_display_hint(value: i128, hint: &str) -> Option<String> {
+    let hint = hint.trim();
+    if hint == "d" {
+        return Some(value.to_string());
+    }
+    if let Some(scale_str) = hint.strip_prefix("d-") {
+        if scale_str.is_empty() || !scale_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let scale: usize = scale_str.parse().ok()?;
+        if scale == 0 {
+            return Some(value.to_string());
+        }
+        if scale > 38 {
+            return None;
+        }
+        let neg = value < 0;
+        let digits = value.unsigned_abs().to_string();
+        let formatted = if digits.len() <= scale {
+            let zeros = scale - digits.len();
+            format!("0.{}{digits}", "0".repeat(zeros))
+        } else {
+            let split = digits.len() - scale;
+            format!("{}.{}", &digits[..split], &digits[split..])
+        };
+        return Some(if neg {
+            format!("-{formatted}")
+        } else {
+            formatted
+        });
+    }
+    match hint {
+        "x" => {
+            if value < 0 {
+                Some(format!("-{:x}", value.unsigned_abs()))
+            } else {
+                Some(format!("{value:x}"))
+            }
+        }
+        "o" => {
+            if value < 0 {
+                Some(format!("-{:o}", value.unsigned_abs()))
+            } else {
+                Some(format!("{value:o}"))
+            }
+        }
+        "b" => {
+            if value < 0 {
+                Some(format!("-{:b}", value.unsigned_abs()))
+            } else {
+                Some(format!("{value:b}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OctetFormatSpec {
+    repeat_from_octet: bool,
+    length: usize,
+    format: char,
+    separator: Option<char>,
+    terminator: Option<char>,
+}
+
+fn parse_octet_display_hint(hint: &str) -> Option<Vec<OctetFormatSpec>> {
+    let chars: Vec<char> = hint.chars().collect();
+    let mut i = 0;
+    let mut specs = Vec::new();
+    while i < chars.len() {
+        let repeat_from_octet = if chars[i] == '*' {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        let len_start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == len_start {
+            return None;
+        }
+        let len_str: String = chars[len_start..i].iter().collect();
+        let length: usize = len_str.parse().ok()?;
+        if length == 0 {
+            return None;
+        }
+        if i >= chars.len() {
+            return None;
+        }
+        let format = chars[i];
+        if !matches!(format, 'x' | 'd' | 'o' | 'a' | 't') {
+            return None;
+        }
+        i += 1;
+
+        let separator = if i < chars.len() && !chars[i].is_ascii_digit() && chars[i] != '*' {
+            let sep = chars[i];
+            i += 1;
+            Some(sep)
+        } else {
+            None
+        };
+
+        let terminator = if repeat_from_octet
+            && separator.is_some()
+            && i < chars.len()
+            && !chars[i].is_ascii_digit()
+            && chars[i] != '*'
+        {
+            let term = chars[i];
+            i += 1;
+            Some(term)
+        } else {
+            None
+        };
+
+        specs.push(OctetFormatSpec {
+            repeat_from_octet,
+            length,
+            format,
+            separator,
+            terminator,
+        });
+    }
+    if specs.is_empty() { None } else { Some(specs) }
+}
+
+/// Formats an octet string according to an RFC 2579 §3.1 octet-string
+/// `DISPLAY-HINT` (e.g., `1x:` for MAC addresses, `1d.` for IPv4,
+/// `2d-1d-1d,1d:1d:1d.1d` for `DateAndTime`, `255a` for ASCII, `255t` for UTF-8).
+/// Returns `None` if `hint` is malformed or incompatible with `bytes`.
+pub(crate) fn format_octet_display_hint(bytes: &[u8], hint: &str) -> Option<String> {
+    let specs = parse_octet_display_hint(hint.trim())?;
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+
+    let mut out = String::with_capacity(bytes.len() * 3);
+    let mut pos = 0usize;
+    let mut spec_idx = 0usize;
+
+    while pos < bytes.len() {
+        let spec = specs[spec_idx.min(specs.len() - 1)];
+        spec_idx = spec_idx.saturating_add(1);
+
+        let repeat_times = if spec.repeat_from_octet {
+            let count = usize::from(bytes[pos]);
+            pos += 1;
+            count
+        } else {
+            1
+        };
+
+        for rep in 0..repeat_times {
+            if pos >= bytes.len() {
+                break;
+            }
+            let take = spec.length.min(bytes.len() - pos);
+            let slice = &bytes[pos..pos + take];
+            pos += take;
+
+            match spec.format {
+                'x' => {
+                    use std::fmt::Write as _;
+                    for &b in slice {
+                        let _ = write!(out, "{b:02x}");
+                    }
+                }
+                'd' => {
+                    if slice.len() > 16 {
+                        return None;
+                    }
+                    let mut val = 0u128;
+                    for &b in slice {
+                        val = (val << 8) | u128::from(b);
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{val}");
+                }
+                'o' => {
+                    if slice.len() > 16 {
+                        return None;
+                    }
+                    let mut val = 0u128;
+                    for &b in slice {
+                        val = (val << 8) | u128::from(b);
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{val:o}");
+                }
+                'a' => {
+                    if !slice.iter().all(u8::is_ascii) {
+                        return None;
+                    }
+                    out.push_str(std::str::from_utf8(slice).ok()?);
+                }
+                't' => {
+                    out.push_str(std::str::from_utf8(slice).ok()?);
+                }
+                _ => return None,
+            }
+
+            let is_last_rep = rep + 1 == repeat_times;
+            if pos < bytes.len() {
+                if is_last_rep && let Some(term) = spec.terminator {
+                    out.push(term);
+                } else if let Some(sep) = spec.separator {
+                    out.push(sep);
+                }
+            }
+        }
+    }
+
+    Some(out)
 }
 
 /// Resolves the enum label for an INTEGER value: the node's
@@ -588,5 +837,150 @@ mod tests {
             resolve_bits_labels(&tc_bundle, &match_for("portFlags", "APP-MIB"), b"\x80"),
             Some(vec![("red".to_string(), 0)])
         );
+    }
+
+    #[test]
+    fn integer_display_hints_scale_and_format() {
+        assert_eq!(format_integer_display_hint(42, "d").as_deref(), Some("42"));
+        assert_eq!(
+            format_integer_display_hint(1234, "d-2").as_deref(),
+            Some("12.34")
+        );
+        assert_eq!(
+            format_integer_display_hint(-5, "d-2").as_deref(),
+            Some("-0.05")
+        );
+        assert_eq!(
+            format_integer_display_hint(0, "d-2").as_deref(),
+            Some("0.00")
+        );
+        assert_eq!(
+            format_integer_display_hint(1234, "d-0").as_deref(),
+            Some("1234")
+        );
+        assert_eq!(format_integer_display_hint(255, "x").as_deref(), Some("ff"));
+        assert_eq!(
+            format_integer_display_hint(-16, "x").as_deref(),
+            Some("-10")
+        );
+        assert_eq!(format_integer_display_hint(64, "o").as_deref(), Some("100"));
+        assert_eq!(
+            format_integer_display_hint(10, "b").as_deref(),
+            Some("1010")
+        );
+        assert_eq!(format_integer_display_hint(10, "d-"), None);
+        assert_eq!(format_integer_display_hint(10, "z"), None);
+    }
+
+    #[test]
+    fn octet_display_hints_cover_mac_ipv4_datetime_ascii_utf8_and_repeat() {
+        // MAC address: 1x:
+        assert_eq!(
+            format_octet_display_hint(&[0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e], "1x:").as_deref(),
+            Some("00:1a:2b:3c:4d:5e")
+        );
+        // IPv4: 1d.
+        assert_eq!(
+            format_octet_display_hint(&[192, 168, 1, 10], "1d.").as_deref(),
+            Some("192.168.1.10")
+        );
+        // DateAndTime: 2d-1d-1d,1d:1d:1d.1d,1a1d:1d
+        let dt = [0x07, 0xea, 12, 11, 15, 30, 45, 5, b'+', 8, 0];
+        assert_eq!(
+            format_octet_display_hint(&dt, "2d-1d-1d,1d:1d:1d.1d,1a1d:1d").as_deref(),
+            Some("2026-12-11,15:30:45.5,+8:0")
+        );
+        // ASCII & UTF-8
+        assert_eq!(
+            format_octet_display_hint(b"eth0", "255a").as_deref(),
+            Some("eth0")
+        );
+        assert_eq!(
+            format_octet_display_hint("router-α".as_bytes(), "255t").as_deref(),
+            Some("router-α")
+        );
+        // Non-ASCII falls back for 'a'
+        assert_eq!(format_octet_display_hint(&[0xff, 0xfe], "255a"), None);
+        // Invalid UTF-8 falls back for 't'
+        assert_eq!(format_octet_display_hint(&[0xff, 0xfe], "255t"), None);
+        // Repeat indicator '*' with separator and terminator
+        assert_eq!(
+            format_octet_display_hint(&[2, 10, 20, 30, 40], "*1d./1d:").as_deref(),
+            Some("10.20/30:40")
+        );
+        // Malformed hints fall back cleanly
+        assert_eq!(format_octet_display_hint(b"abc", ""), None);
+        assert_eq!(format_octet_display_hint(b"abc", "0x:"), None);
+        assert_eq!(format_octet_display_hint(b"abc", "1q:"), None);
+    }
+
+    #[test]
+    fn enrich_varbinds_applies_display_hints_from_textual_conventions() {
+        let payload = json!({
+            "module": "HINT-MIB",
+            "language": "SMIv2",
+            "generated_by": "trishul-smi",
+            "schema_version": "1.1",
+            "imports": {},
+            "objects": {
+                "tempC": {
+                    "oid": "1.3.6.1.4.1.99999.1",
+                    "object_type": "OBJECT-TYPE",
+                    "class": "objecttype",
+                    "syntax": "TenthsC"
+                },
+                "macAddr": {
+                    "oid": "1.3.6.1.4.1.99999.2",
+                    "object_type": "OBJECT-TYPE",
+                    "class": "objecttype",
+                    "syntax": "MacAddress"
+                },
+                "badHintObj": {
+                    "oid": "1.3.6.1.4.1.99999.3",
+                    "object_type": "OBJECT-TYPE",
+                    "class": "objecttype",
+                    "syntax": "BrokenHint"
+                }
+            },
+            "notifications": {},
+            "types": {
+                "TenthsC": {
+                    "class": "textualconvention",
+                    "base_type": "Integer32",
+                    "display_hint": "d-1"
+                },
+                "MacAddress": {
+                    "class": "textualconvention",
+                    "base_type": "OctetString",
+                    "display_hint": "1x:"
+                },
+                "BrokenHint": {
+                    "class": "textualconvention",
+                    "base_type": "Integer32",
+                    "display_hint": "invalid-hint"
+                }
+            },
+            "module_metadata": {}
+        });
+        let bundle = bundle_from_payloads(&[&payload]);
+        let vbs = vec![
+            VarBind::new(
+                Oid::parse("1.3.6.1.4.1.99999.1.0").unwrap(),
+                SnmpValue::Integer(235),
+            ),
+            VarBind::new(
+                Oid::parse("1.3.6.1.4.1.99999.2.0").unwrap(),
+                SnmpValue::OctetString(vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            ),
+            VarBind::new(
+                Oid::parse("1.3.6.1.4.1.99999.3.0").unwrap(),
+                SnmpValue::Integer(99),
+            ),
+        ];
+        let enriched = enrich_varbinds(Some(&bundle), vbs);
+        assert_eq!(enriched[0].display_value(), Some("23.5"));
+        assert_eq!(enriched[1].display_value(), Some("aa:bb:cc:dd:ee:ff"));
+        // Malformed hint falls back to standard Display
+        assert_eq!(enriched[2].display_value(), Some("99"));
     }
 }
