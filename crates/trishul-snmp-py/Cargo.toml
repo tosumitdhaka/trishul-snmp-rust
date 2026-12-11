@@ -1,6 +1,6 @@
 [package]
 name = "trishul-snmp-py"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Python (PyO3) bindings for trishul-snmp — native Rust async SNMP toolkit"
@@ -8,7 +8,7 @@ repository = "https://github.com/tosumitdhaka/trishul-snmp-rust"
 publish = false
 
 [lib]
-name = "trishul_snmp_rs"
+name = "trishul_snmp_rust"
 crate-type = ["cdylib"]
 
 [dependencies]
