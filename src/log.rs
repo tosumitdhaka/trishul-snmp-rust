@@ -47,7 +47,9 @@ macro_rules! log_warn {
 
 #[cfg(not(feature = "tracing"))]
 macro_rules! log_warn {
-    ($($arg:tt)*) => {};
+    ($($arg:tt)*) => {{
+        let _ = format_args!($($arg)*);
+    }};
 }
 
 #[cfg(feature = "tracing")]

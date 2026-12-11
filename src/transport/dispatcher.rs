@@ -649,6 +649,7 @@ impl RequestDispatcher {
                 );
             }
             UnwrapOutcome::Malformed(err) => {
+                let _ = &err;
                 crate::log::debug!(
                     bytes = data.len(),
                     error = %err,
