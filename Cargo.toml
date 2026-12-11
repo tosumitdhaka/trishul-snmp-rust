@@ -98,6 +98,10 @@ name = "mib"
 harness = false
 required-features = ["mib"]
 
+[[bench]]
+name = "responder"
+harness = false
+
 [dependencies]
 tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros"] }
 thiserror = "2"
