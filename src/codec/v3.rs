@@ -81,6 +81,7 @@ pub fn encode_v3_message(
             username: &usm_params.username,
             priv_params: &usm_params.priv_params,
             msg_data_bytes,
+            msg_data_wrap_octet_string: false,
         },
         &usm_params.auth_params,
     )?;
@@ -98,6 +99,9 @@ pub(crate) struct V3EncodeInput<'a> {
     pub username: &'a [u8],
     pub priv_params: &'a [u8],
     pub msg_data_bytes: &'a [u8],
+    /// When `true`, `msg_data_bytes` is raw ciphertext that must be wrapped in
+    /// an `OCTET STRING` (`0x04`) TLV directly in the output buffer.
+    pub msg_data_wrap_octet_string: bool,
 }
 
 /// Encodes a full SNMPv3 message into a single `BerWriter` buffer with an
@@ -132,15 +136,17 @@ fn encode_v3_message_with_auth_offset_inner(
         username,
         priv_params,
         msg_data_bytes,
+        msg_data_wrap_octet_string,
     } = *input;
-    let cap = 80
+    let expected_body = 64
         + engine_id.len()
         + username.len()
         + auth_params.len()
         + priv_params.len()
-        + msg_data_bytes.len();
-    let mut writer = BerWriter::with_capacity(cap);
-    writer.write_tlv_with(SEQUENCE_TAG, |w| {
+        + msg_data_bytes.len()
+        + if msg_data_wrap_octet_string { 4 } else { 0 };
+    let mut writer = BerWriter::with_capacity(expected_body + 16);
+    writer.write_tlv_with_hint(SEQUENCE_TAG, expected_body, |w| {
         write_signed_tlv(w, INTEGER_TAG, SNMP_V3_VERSION)?;
         w.write_tlv_with(SEQUENCE_TAG, |hw| {
             write_signed_tlv(hw, INTEGER_TAG, msg_id)?;
@@ -161,17 +167,75 @@ fn encode_v3_message_with_auth_offset_inner(
                 uw.write_tlv(OCTET_STRING_TAG, priv_params)
             })
         })?;
-        w.write_bytes(msg_data_bytes);
+        if msg_data_wrap_octet_string {
+            w.write_tlv(OCTET_STRING_TAG, msg_data_bytes)?;
+        } else {
+            w.write_bytes(msg_data_bytes);
+        }
         Ok(())
     })?;
     let (buf, tracked) = writer.into_parts();
     Ok((buf, tracked.unwrap_or(0)))
 }
 
-/// Decodes a full SNMPv3 outer message, deriving `auth_params_offset` from
-/// parser state so non-canonical BER length forms do not shift it
-///.
-pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
+/// Borrowed zero-copy view of decoded USM security parameters.
+#[allow(dead_code)]
+pub(crate) struct UsmSecurityParametersRef<'a> {
+    pub engine_id: &'a [u8],
+    pub engine_boots: i64,
+    pub engine_time: i64,
+    pub username: &'a [u8],
+    pub auth_params: &'a [u8],
+    pub priv_params: &'a [u8],
+}
+
+/// Borrowed zero-copy view of a decoded SNMPv3 outer message.
+#[allow(dead_code)]
+pub(crate) struct V3MessageRef<'a> {
+    pub msg_id: i64,
+    pub msg_max_size: i64,
+    pub msg_flags: u8,
+    pub msg_security_model: i64,
+    pub usm_params: UsmSecurityParametersRef<'a>,
+    pub msg_data_bytes: &'a [u8],
+    pub auth_params_offset: usize,
+}
+
+/// Zero-allocation BER header peek for SNMPv3 `msgID`.
+/// Returns `None` without allocating if `data` is not an SNMPv3 message.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn peek_v3_msg_id(data: &[u8]) -> Option<u32> {
+    let (tag, content, end) = crate::codec::decode_tlv(data, 0).ok()?;
+    if tag != SEQUENCE_TAG || end != data.len() {
+        return None;
+    }
+    let (ver_tag, ver_bytes, offset) = crate::codec::decode_tlv(content, 0).ok()?;
+    if ver_tag != INTEGER_TAG || ver_bytes.is_empty() {
+        return None;
+    }
+    let version = decode_signed_content(ver_bytes).ok()?;
+    if version != SNMP_V3_VERSION {
+        return None;
+    }
+    let (hdr_tag, hdr_content, _) = crate::codec::decode_tlv(content, offset).ok()?;
+    if hdr_tag != SEQUENCE_TAG {
+        return None;
+    }
+    let (id_tag, id_bytes, _) = crate::codec::decode_tlv(hdr_content, 0).ok()?;
+    if id_tag != INTEGER_TAG || id_bytes.is_empty() {
+        return None;
+    }
+    let msg_id = decode_signed_content(id_bytes).ok()?;
+    if !(0..=i64::from(i32::MAX)).contains(&msg_id) {
+        return None;
+    }
+    u32::try_from(msg_id).ok()
+}
+
+/// Zero-copy decoder for a full SNMPv3 outer message, borrowing all byte
+/// fields directly from `data`.
+pub(crate) fn decode_v3_message_ref(data: &[u8]) -> Result<V3MessageRef<'_>, ProtocolError> {
     let content = expect_tlv_exact(data, SEQUENCE_TAG, "SNMPv3 message SEQUENCE")?;
 
     let mut offset = 0usize;
@@ -216,7 +280,7 @@ pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
     // Offsets come from parser state, not re-encoded lengths
     // (v3message.py:113–120). Since expect_tlv_exact verified the outer SEQUENCE
     // spans all of data, the outer content starts at len(data) - len(content).
-    let (usm_params, auth_offset_in_sp) = decode_usm_params_with_offset(sp_content)?;
+    let (usm_params, auth_offset_in_sp) = decode_usm_params_ref_with_offset(sp_content)?;
     if !(0..=i64::from(i32::MAX)).contains(&usm_params.engine_boots) {
         return Err(ProtocolError::new(format!(
             "USM msgAuthoritativeEngineBoots {} out of range 0..=2147483647",
@@ -246,9 +310,9 @@ pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
     let msg_data_start = offset;
     let offset = skip_tlv(content, offset, expected_data_tag, label)?;
     expect_end(content, offset)?;
-    let msg_data_bytes = content[msg_data_start..offset].to_vec();
+    let msg_data_bytes = &content[msg_data_start..offset];
 
-    Ok(V3Message {
+    Ok(V3MessageRef {
         msg_id,
         msg_max_size,
         msg_flags,
@@ -256,6 +320,28 @@ pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
         usm_params,
         msg_data_bytes,
         auth_params_offset,
+    })
+}
+
+/// Decodes a full SNMPv3 outer message, deriving `auth_params_offset` from
+/// parser state so non-canonical BER length forms do not shift it.
+pub fn decode_v3_message(data: &[u8]) -> Result<V3Message, ProtocolError> {
+    let view = decode_v3_message_ref(data)?;
+    Ok(V3Message {
+        msg_id: view.msg_id,
+        msg_max_size: view.msg_max_size,
+        msg_flags: view.msg_flags,
+        msg_security_model: view.msg_security_model,
+        usm_params: UsmSecurityParameters {
+            engine_id: view.usm_params.engine_id.to_vec(),
+            engine_boots: view.usm_params.engine_boots,
+            engine_time: view.usm_params.engine_time,
+            username: view.usm_params.username.to_vec(),
+            auth_params: view.usm_params.auth_params.to_vec(),
+            priv_params: view.usm_params.priv_params.to_vec(),
+        },
+        msg_data_bytes: view.msg_data_bytes.to_vec(),
+        auth_params_offset: view.auth_params_offset,
     })
 }
 
@@ -270,10 +356,9 @@ pub fn encode_scoped_pdu(
             "SNMPv1 Trap-PDU (0xA4) is not valid in SNMPv3",
         ));
     }
-    let mut writer = BerWriter::with_capacity(
-        32 + engine_id.len() + context_name.len() + pdu.varbinds().len() * 32,
-    );
-    writer.write_tlv_with(SEQUENCE_TAG, |w| {
+    let expected_body = 24 + engine_id.len() + context_name.len() + pdu.varbinds().len() * 28;
+    let mut writer = BerWriter::with_capacity(expected_body + 16);
+    writer.write_tlv_with_hint(SEQUENCE_TAG, expected_body, |w| {
         w.write_tlv(OCTET_STRING_TAG, engine_id)?;
         w.write_tlv(OCTET_STRING_TAG, context_name)?;
         write_pdu(w, pdu)
@@ -281,15 +366,15 @@ pub fn encode_scoped_pdu(
     Ok(writer.into_vec())
 }
 
-/// Decodes a ScopedPDU into `(engine_id, context_name, pdu)`
-///. REPORT PDUs (0xA8) decode through the
-/// standard PDU codec (`PduKind::Report` is first-class here).
-pub fn decode_scoped_pdu(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Pdu), ProtocolError> {
+/// Decodes a ScopedPDU, borrowing `contextEngineID` and `contextName` slices
+/// without heap allocation.
+#[inline]
+pub(crate) fn decode_scoped_pdu_ref(data: &[u8]) -> Result<(&[u8], &[u8], Pdu), ProtocolError> {
     let content = expect_tlv_exact(data, SEQUENCE_TAG, "ScopedPDU SEQUENCE")?;
 
     let mut offset = 0usize;
-    let engine_id = decode_octet_bytes(content, &mut offset)?;
-    let context_name = decode_octet_bytes(content, &mut offset)?;
+    let engine_id = decode_octet_slice(content, &mut offset)?;
+    let context_name = decode_octet_slice(content, &mut offset)?;
     let (pdu, pdu_end) = decode_pdu_at(content, offset)?;
     expect_end(content, pdu_end)?;
     if pdu.kind() == crate::codec::pdu::PduKind::Trap {
@@ -298,6 +383,14 @@ pub fn decode_scoped_pdu(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Pdu), Protoco
         ));
     }
     Ok((engine_id, context_name, pdu))
+}
+
+/// Decodes a ScopedPDU into `(engine_id, context_name, pdu)`.
+/// REPORT PDUs (0xA8) decode through the standard PDU codec (`PduKind::Report`
+/// is first-class here).
+pub fn decode_scoped_pdu(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Pdu), ProtocolError> {
+    let (engine_id, context_name, pdu) = decode_scoped_pdu_ref(data)?;
+    Ok((engine_id.to_vec(), context_name.to_vec(), pdu))
 }
 
 /// Walks the fixed outer structure of a BER-encoded SNMPv3 message and returns
@@ -378,11 +471,11 @@ fn decode_header_data(
     Ok((msg_id, msg_max_size, flags_content[0], security_model))
 }
 
-/// Decodes UsmSecurityParameters plus the byte offset (within `data`) of the
-/// auth_params *content*.
-fn decode_usm_params_with_offset(
+/// Zero-copy decoder for UsmSecurityParameters plus the byte offset (within
+/// `data`) of the auth_params *content*.
+fn decode_usm_params_ref_with_offset(
     data: &[u8],
-) -> Result<(UsmSecurityParameters, usize), ProtocolError> {
+) -> Result<(UsmSecurityParametersRef<'_>, usize), ProtocolError> {
     let content = expect_tlv_exact(data, SEQUENCE_TAG, "UsmSecurityParameters SEQUENCE")?;
 
     // content starts at len(data) - len(content); derive offsets from parser
@@ -390,10 +483,10 @@ fn decode_usm_params_with_offset(
     let content_start = data.len() - content.len();
 
     let mut offset = 0usize;
-    let engine_id = decode_octet_bytes(content, &mut offset)?;
+    let engine_id = decode_octet_slice(content, &mut offset)?;
     let engine_boots = decode_integer(content, &mut offset)?;
     let engine_time = decode_integer(content, &mut offset)?;
-    let username = decode_octet_bytes(content, &mut offset)?;
+    let username = decode_octet_slice(content, &mut offset)?;
 
     let (auth_content, auth_end) = expect_tlv(
         content,
@@ -404,16 +497,16 @@ fn decode_usm_params_with_offset(
     let auth_offset_in_data = content_start + auth_end - auth_content.len();
     offset = auth_end;
 
-    let priv_params = decode_octet_bytes(content, &mut offset)?;
+    let priv_params = decode_octet_slice(content, &mut offset)?;
     expect_end(content, offset)?;
 
     Ok((
-        UsmSecurityParameters {
+        UsmSecurityParametersRef {
             engine_id,
             engine_boots,
             engine_time,
             username,
-            auth_params: auth_content.to_vec(),
+            auth_params: auth_content,
             priv_params,
         },
         auth_offset_in_data,
@@ -432,10 +525,10 @@ fn decode_integer(data: &[u8], offset: &mut usize) -> Result<i64, ProtocolError>
 }
 
 #[inline]
-fn decode_octet_bytes(data: &[u8], offset: &mut usize) -> Result<Vec<u8>, ProtocolError> {
+fn decode_octet_slice<'a>(data: &'a [u8], offset: &mut usize) -> Result<&'a [u8], ProtocolError> {
     let (content, end) = expect_tlv(data, *offset, OCTET_STRING_TAG, "OCTET STRING")?;
     *offset = end;
-    Ok(content.to_vec())
+    Ok(content)
 }
 
 #[cfg(test)]
@@ -517,6 +610,7 @@ mod tests {
                 username: &usm.username,
                 priv_params: &usm.priv_params,
                 msg_data_bytes: &scoped,
+                msg_data_wrap_octet_string: false,
             },
             12,
         )

@@ -18,7 +18,8 @@ use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::{Pdu, PduKind, StandardPduKind};
 use crate::codec::v3::{
     MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, V3EncodeInput,
-    decode_scoped_pdu, decode_v3_message, encode_scoped_pdu, encode_v3_message,
+    V3MessageRef, decode_scoped_pdu, decode_scoped_pdu_ref, decode_v3_message,
+    decode_v3_message_ref, encode_scoped_pdu, encode_v3_message,
     encode_v3_message_with_auth_offset,
 };
 use crate::error::{EngineReport, Error, ProtocolError};
@@ -577,6 +578,11 @@ impl UsmModel {
     /// Locks `self.state` once to snapshot `(engine, msg_id, salt, compiled_keys)`,
     /// then performs all BER encoding and crypto outside the mutex.
     pub fn wrap_pdu(&self, pdu: &Pdu) -> Result<Vec<u8>, Error> {
+        self.wrap_pdu_with_msg_id(pdu).map(|(raw, _)| raw)
+    }
+
+    /// Encodes a PDU into an SNMPv3 USM message and returns `(wire_bytes, msg_id)`.
+    pub(crate) fn wrap_pdu_with_msg_id(&self, pdu: &Pdu) -> Result<(Vec<u8>, u32), Error> {
         let now = self.clock.monotonic();
         let flags = msg_flags(
             pdu.kind(),
@@ -604,17 +610,19 @@ impl UsmModel {
             .as_deref()
             .unwrap_or(&engine.engine_id);
         let mut scoped = encode_scoped_pdu(ctx_engine_id, &self.context_name, pdu)?;
-        let (msg_data, priv_params): (Vec<u8>, &[u8]) =
-            if let Some(ref cipher) = compiled.priv_cipher {
-                let encrypted_tlv = cipher.encrypt_scoped_pdu_tlv(
-                    &mut scoped,
-                    engine.engine_boots,
-                    engine.engine_time,
-                    &salt,
-                )?;
-                (encrypted_tlv, &salt[..])
+        let padded_ct: Option<Vec<u8>> = compiled.priv_cipher.as_ref().and_then(|cipher| {
+            cipher.encrypt_scoped_pdu_raw(
+                &mut scoped,
+                engine.engine_boots,
+                engine.engine_time,
+                &salt,
+            )
+        });
+        let (msg_data_slice, priv_params, wrap_octet): (&[u8], &[u8], bool) =
+            if compiled.priv_cipher.is_some() {
+                (padded_ct.as_deref().unwrap_or(&scoped), &salt[..], true)
             } else {
-                (scoped, &[][..])
+                (&scoped, &[][..], false)
             };
 
         let auth_len = compiled.auth.tag_len();
@@ -628,12 +636,13 @@ impl UsmModel {
                 engine_time: i64::from(engine.engine_time),
                 username: self.user.username.as_bytes(),
                 priv_params,
-                msg_data_bytes: &msg_data,
+                msg_data_bytes: msg_data_slice,
+                msg_data_wrap_octet_string: wrap_octet,
             },
             auth_len,
         )?;
         compiled.auth.stamp_in_place(&mut raw, auth_offset)?;
-        Ok(raw)
+        Ok((raw, msg_id))
     }
 
     /// Validates an inbound datagram and extracts the PDU.
@@ -645,7 +654,7 @@ impl UsmModel {
     /// (never swallowed); adopted engine-recovery reports map to
     /// [`UnwrapOutcome::EngineRecoveryPending`].
     pub fn unwrap_message(&self, data: &[u8]) -> UnwrapOutcome {
-        let view = match decode_v3_message(data) {
+        let view = match decode_v3_message_ref(data) {
             Ok(view) => view,
             Err(_) => return UnwrapOutcome::NotForUs,
         };
@@ -672,35 +681,43 @@ impl UsmModel {
             return UnwrapOutcome::NotForUs;
         };
 
-        let compiled = {
+        let (compiled, time_snapshot) = {
             let mut state = self.state.lock_unpoisoned();
-            if !state.peer_engine_id.is_empty() && view.usm_params.engine_id != state.peer_engine_id
-            {
+            let peer_empty = state.peer_engine_id.is_empty();
+            if !peer_empty && view.usm_params.engine_id != state.peer_engine_id.as_slice() {
                 return UnwrapOutcome::NotForUs;
             }
             if actual_auth {
                 if inbound_boots >= MAX_ENGINE_BOOTS {
                     return UnwrapOutcome::NotForUs;
                 }
-                if !state.peer_engine_id.is_empty() && inbound_boots < state.peer_engine_boots {
+                if !peer_empty && inbound_boots < state.peer_engine_boots {
                     return UnwrapOutcome::NotForUs;
                 }
             }
-            if actual_auth || actual_priv {
-                match self.compiled_keys(&view.usm_params.engine_id, &mut state) {
+            let compiled = if actual_auth || actual_priv {
+                match self.compiled_keys(view.usm_params.engine_id, &mut state) {
                     Ok(keys) => Some(keys),
                     Err(_) => return UnwrapOutcome::NotForUs,
                 }
             } else {
                 None
-            }
+            };
+            let time_snapshot = if actual_auth {
+                let now = self.clock.monotonic();
+                let (expected_boots, expected_time) = state.current_engine_boots_and_time(now);
+                Some((peer_empty, expected_boots, expected_time, now))
+            } else {
+                None
+            };
+            (compiled, time_snapshot)
         };
 
         if actual_auth
             && let Some(ref keys) = compiled
             && keys
                 .auth
-                .verify(data, view.auth_params_offset, &view.usm_params.auth_params)
+                .verify(data, view.auth_params_offset, view.usm_params.auth_params)
                 .is_err()
         {
             return UnwrapOutcome::AuthFailed;
@@ -714,10 +731,10 @@ impl UsmModel {
                 return UnwrapOutcome::NotForUs;
             };
             match cipher.decrypt_msg_data(
-                &view.msg_data_bytes,
+                view.msg_data_bytes,
                 inbound_boots,
                 inbound_time,
-                &view.usm_params.priv_params,
+                view.usm_params.priv_params,
             ) {
                 Ok(plain) => Cow::Owned(plain),
                 Err(_) => return UnwrapOutcome::NotForUs,
@@ -726,10 +743,10 @@ impl UsmModel {
             // If privacy is configured but the peer sent plaintext (MSG_FLAG_PRIV == 0),
             // allow it ONLY for an authenticated usmStatsNotInTimeWindows REPORT
             // (RFC 3414 §3.2.7a/8b).
-            Cow::Borrowed(&view.msg_data_bytes)
+            Cow::Borrowed(view.msg_data_bytes)
         };
 
-        let pdu = match decode_scoped_pdu(&plaintext) {
+        let pdu = match decode_scoped_pdu_ref(&plaintext) {
             Ok((_engine_id, _context, pdu)) => pdu,
             Err(_) => return UnwrapOutcome::NotForUs,
         };
@@ -752,11 +769,8 @@ impl UsmModel {
                 Err(_) => return UnwrapOutcome::NotForUs,
             }
         }
-        if actual_auth {
-            let mut state = self.state.lock_unpoisoned();
-            let now = self.clock.monotonic();
-            let (expected_boots, expected_time) = state.current_engine_boots_and_time(now);
-            if !state.peer_engine_id.is_empty() && inbound_boots == expected_boots {
+        if let Some((peer_empty, expected_boots, expected_time, now)) = time_snapshot {
+            if !peer_empty && inbound_boots == expected_boots {
                 // RFC 3414 §3.2.7b: reject only when authoritative engine time
                 // is more than 150s behind our local estimate; if ahead, accept
                 // and advance our local engineTime estimate.
@@ -764,32 +778,21 @@ impl UsmModel {
                     return UnwrapOutcome::NotForUs;
                 }
                 if inbound_time > expected_time {
-                    state.adopt_engine_state(
-                        view.usm_params.engine_id.clone(),
-                        inbound_boots,
-                        inbound_time,
-                        now,
-                    );
-                    self.store_cached_engine(
-                        view.usm_params.engine_id.clone(),
-                        inbound_boots,
-                        inbound_time,
-                        now,
-                    );
+                    let eid = view.usm_params.engine_id.to_vec();
+                    let mut state = self.state.lock_unpoisoned();
+                    let (cur_boots, cur_time) = state.current_engine_boots_and_time(now);
+                    if inbound_boots > cur_boots
+                        || (inbound_boots == cur_boots && inbound_time > cur_time)
+                    {
+                        state.adopt_engine_state(eid.clone(), inbound_boots, inbound_time, now);
+                        self.store_cached_engine(eid, inbound_boots, inbound_time, now);
+                    }
                 }
-            } else if state.peer_engine_id.is_empty() || inbound_boots > expected_boots {
-                state.adopt_engine_state(
-                    view.usm_params.engine_id.clone(),
-                    inbound_boots,
-                    inbound_time,
-                    now,
-                );
-                self.store_cached_engine(
-                    view.usm_params.engine_id.clone(),
-                    inbound_boots,
-                    inbound_time,
-                    now,
-                );
+            } else if peer_empty || inbound_boots > expected_boots {
+                let eid = view.usm_params.engine_id.to_vec();
+                let mut state = self.state.lock_unpoisoned();
+                state.adopt_engine_state(eid.clone(), inbound_boots, inbound_time, now);
+                self.store_cached_engine(eid, inbound_boots, inbound_time, now);
             }
         }
         UnwrapOutcome::Ok(pdu)
@@ -1114,7 +1117,7 @@ impl UsmModel {
     fn handle_report(
         &self,
         pdu: &Pdu,
-        view: &crate::codec::v3::V3Message,
+        view: &V3MessageRef<'_>,
         data: &[u8],
         state: &mut UsmEngineState,
     ) -> Result<bool, Error> {
@@ -1125,7 +1128,7 @@ impl UsmModel {
         if !is_time_window {
             return Ok(false);
         }
-        let engine_id = view.usm_params.engine_id.clone();
+        let engine_id = view.usm_params.engine_id.to_vec();
         if !(5..=32).contains(&engine_id.len()) {
             return Ok(false);
         }

@@ -107,8 +107,9 @@ pub fn encode_message_parts(
         ));
     }
     validate_v1_v2c_message(version, pdu)?;
-    let mut writer = BerWriter::with_capacity(64 + community.len() + pdu.varbinds().len() * 32);
-    writer.write_tlv_with(TAG_SEQUENCE, |w| {
+    let expected_body = 24 + community.len() + pdu.varbinds().len() * 28;
+    let mut writer = BerWriter::with_capacity(expected_body + 32);
+    writer.write_tlv_with_hint(TAG_SEQUENCE, expected_body, |w| {
         write_signed_tlv(w, TAG_INTEGER, version.to_wire())?;
         w.write_tlv(TAG_OCTET_STRING, community)?;
         write_pdu(w, pdu)
@@ -121,9 +122,9 @@ pub fn encode_message(message: &SnmpMessage) -> Result<Vec<u8>, ProtocolError> {
     encode_message_parts(message.version, &message.community, &message.pdu)
 }
 
-/// Decodes a BER-encoded v1/v2c message using a single-pass zero-copy slice
-/// decoder with trailing-content rejection.
-pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
+/// Decodes a BER-encoded v1/v2c message, borrowing the `community` slice
+/// directly from `data` without allocating a `Vec<u8>`.
+pub(crate) fn decode_message_ref(data: &[u8]) -> Result<(SnmpVersion, &[u8], Pdu), ProtocolError> {
     let content = expect_tlv_exact(data, TAG_SEQUENCE, "SNMP message SEQUENCE")?;
 
     let (ver_bytes, offset) = expect_tlv(content, 0, TAG_INTEGER, "INTEGER")?;
@@ -144,6 +145,13 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
 
     validate_v1_v2c_message(version, &pdu)?;
 
+    Ok((version, community_bytes, pdu))
+}
+
+/// Decodes a BER-encoded v1/v2c message using a single-pass zero-copy slice
+/// decoder with trailing-content rejection.
+pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
+    let (version, community_bytes, pdu) = decode_message_ref(data)?;
     Ok(SnmpMessage {
         version,
         community: community_bytes.to_vec(),

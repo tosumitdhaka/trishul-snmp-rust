@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
+#[cfg(test)]
+use crate::codec::message::{SnmpMessage, encode_message};
+use crate::codec::message::{SnmpVersion, decode_message_ref, encode_message_parts};
 use crate::codec::pdu::{Pdu, PduKind};
 #[cfg(feature = "v3")]
 use crate::codec::v3::{MSG_FLAG_REPORTABLE, V3Message, decode_scoped_pdu};
@@ -529,33 +531,24 @@ impl SnmpResponder {
     /// The v1/v2c path: decode, community filter, answer,
     /// encode. Every failure is a per-datagram drop.
     fn handle_community(&self, datagram: &ReceivedDatagram) -> DatagramOutcome {
-        let message = match decode_message(&datagram.data) {
-            Ok(message) => message,
+        let (version, community, request_pdu) = match decode_message_ref(&datagram.data) {
+            Ok(parts) => parts,
             Err(_) => return DatagramOutcome::Dropped,
         };
-        if !community_allowed(&self.communities, &message.community) {
+        if !community_allowed(&self.communities, community) {
             return DatagramOutcome::Dropped;
         }
-        let v1 = message.version == SnmpVersion::V1;
-        let response_pdu = match self.build_response_pdu(&message.pdu, v1, self.max_response_bytes)
+        let v1 = version == SnmpVersion::V1;
+        let response_pdu = match self.build_response_pdu(&request_pdu, v1, self.max_response_bytes)
         {
             Some(pdu) => pdu,
             None => return DatagramOutcome::Dropped,
         };
-        let version = message.version;
-        let community = message.community.clone();
         let encoded = match self.encode_response(
-            message.pdu.kind(),
+            request_pdu.kind(),
             response_pdu,
             self.max_response_bytes,
-            |pdu| {
-                encode_message(&SnmpMessage {
-                    version,
-                    community: community.clone(),
-                    pdu: pdu.clone(),
-                })
-                .map_err(Error::Protocol)
-            },
+            |pdu| encode_message_parts(version, community, pdu).map_err(Error::Protocol),
         ) {
             Ok(bytes) => bytes,
             Err(_) => return DatagramOutcome::Dropped,
@@ -789,8 +782,7 @@ impl SnmpResponder {
         max_bytes: usize,
     ) -> Vec<VarBind> {
         let max_repetitions = max_repetitions.min(self.max_bulk_repetitions);
-        let request_oids: Vec<Oid> = request_varbinds.iter().map(|v| v.oid.clone()).collect();
-        let split = (non_repeaters as usize).min(request_oids.len());
+        let split = (non_repeaters as usize).min(request_varbinds.len());
         // Bound total varbinds and estimated BER bytes so a single GETBULK with
         // many repeaters and large max_repetitions cannot allocate hundreds of MB.
         // Every BER VarBind requires at least ~8 bytes on the wire.
@@ -799,16 +791,16 @@ impl SnmpResponder {
         let mut estimated_bytes = 64usize;
 
         let mut response_varbinds: Vec<VarBind> = Vec::with_capacity(split.min(max_total_varbinds));
-        for oid in &request_oids[..split] {
+        for req_vb in &request_varbinds[..split] {
             if response_varbinds.len() >= max_total_varbinds || estimated_bytes > soft_byte_budget {
                 break;
             }
-            let vb = self.lookup_next_varbind(oid);
+            let vb = self.lookup_next_varbind(&req_vb.oid);
             estimated_bytes = estimated_bytes.saturating_add(estimate_varbind_ber_len(&vb));
             response_varbinds.push(vb);
         }
 
-        let repeaters = &request_oids[split..];
+        let repeaters = &request_varbinds[split..];
         let reps = max_repetitions as usize;
         let remaining_budget = max_total_varbinds.saturating_sub(response_varbinds.len());
         if repeaters.is_empty()
@@ -821,37 +813,85 @@ impl SnmpResponder {
 
         let active_repeaters = &repeaters[..repeaters.len().min(remaining_budget)];
         let effective_reps = reps.min(remaining_budget.div_ceil(active_repeaters.len()));
-        // Fetch up to `effective_reps` entries per repeater column in one source call
-        // (1 RwLock + 1 BTreeMap::range per column), then interleave in
-        // repetition-major order per RFC 3416 §4.2.3.
-        let mut columns: Vec<Vec<(Oid, SnmpValue)>> = Vec::with_capacity(active_repeaters.len());
-        let mut max_found = 0usize;
-        for oid in active_repeaters {
+
+        // Fast path for single-repeater GETBULK (dominant `bulkwalk` case):
+        // move `(oid, val)` directly into `response_varbinds` with zero clones.
+        if active_repeaters.len() == 1 {
+            let start_oid = &active_repeaters[0].oid;
             let mut col = Vec::with_capacity(effective_reps.min(64));
-            self.source.lookup_next_many(oid, effective_reps, &mut col);
+            self.source
+                .lookup_next_many(start_oid, effective_reps, &mut col);
+            let col_len = col.len();
+            let planned = effective_reps.min(col_len + 1).min(remaining_budget);
+            response_varbinds.reserve(planned);
+            let mut exhausted_by_budget = false;
+            for (oid, val) in col {
+                if response_varbinds.len() >= max_total_varbinds
+                    || estimated_bytes > soft_byte_budget
+                {
+                    exhausted_by_budget = true;
+                    break;
+                }
+                let vb = VarBind::new(oid, val);
+                estimated_bytes = estimated_bytes.saturating_add(estimate_varbind_ber_len(&vb));
+                response_varbinds.push(vb);
+            }
+            if !exhausted_by_budget
+                && col_len < effective_reps
+                && response_varbinds.len() < max_total_varbinds
+                && estimated_bytes <= soft_byte_budget
+            {
+                let end_oid = response_varbinds
+                    .last()
+                    .filter(|_| col_len > 0)
+                    .map(|vb| vb.oid.clone())
+                    .unwrap_or_else(|| start_oid.clone());
+                response_varbinds.push(VarBind::new(end_oid, SnmpValue::EndOfMibView));
+            }
+            return response_varbinds;
+        }
+
+        // Multi-repeater GETBULK: fetch up to `effective_reps` entries per column
+        // in one source call, then move items out in repetition-major order per
+        // RFC 3416 §4.2.3 without cloning `(oid, val)`.
+        type BulkColumn = (std::vec::IntoIter<(Oid, SnmpValue)>, Option<Oid>);
+        let mut columns: Vec<BulkColumn> = Vec::with_capacity(active_repeaters.len());
+        let mut max_found = 0usize;
+        for req_vb in active_repeaters {
+            let mut col = Vec::with_capacity(effective_reps.min(64));
+            self.source
+                .lookup_next_many(&req_vb.oid, effective_reps, &mut col);
             max_found = max_found.max(col.len());
-            columns.push(col);
+            let end_oid = if col.len() < effective_reps {
+                Some(
+                    col.last()
+                        .map(|(oid, _)| oid.clone())
+                        .unwrap_or_else(|| req_vb.oid.clone()),
+                )
+            } else {
+                None
+            };
+            columns.push((col.into_iter(), end_oid));
         }
         let rows = effective_reps.min(max_found + 1);
         let planned = rows
             .saturating_mul(active_repeaters.len())
             .min(remaining_budget);
         response_varbinds.reserve(planned);
-        'rows: for row in 0..rows {
-            for (col_idx, col) in columns.iter().enumerate() {
+        'rows: for _ in 0..rows {
+            for (col_idx, (iter, end_oid)) in columns.iter_mut().enumerate() {
                 if response_varbinds.len() >= max_total_varbinds
                     || estimated_bytes > soft_byte_budget
                 {
                     break 'rows;
                 }
-                let vb = if let Some((oid, val)) = col.get(row) {
-                    VarBind::new(oid.clone(), val.clone())
+                let vb = if let Some((oid, val)) = iter.next() {
+                    VarBind::new(oid, val)
                 } else {
-                    let end_oid = col
-                        .last()
-                        .map(|(oid, _)| oid.clone())
-                        .unwrap_or_else(|| active_repeaters[col_idx].clone());
-                    VarBind::new(end_oid, SnmpValue::EndOfMibView)
+                    let oid = end_oid
+                        .clone()
+                        .unwrap_or_else(|| active_repeaters[col_idx].oid.clone());
+                    VarBind::new(oid, SnmpValue::EndOfMibView)
                 };
                 estimated_bytes = estimated_bytes.saturating_add(estimate_varbind_ber_len(&vb));
                 response_varbinds.push(vb);

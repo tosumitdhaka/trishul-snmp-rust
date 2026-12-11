@@ -59,6 +59,18 @@ impl SecurityModel {
         }
     }
 
+    /// Wraps a PDU into a ready-to-send datagram, also returning the SNMPv3
+    /// `msgID` directly when using USM (avoiding a redundant BER re-decode).
+    pub(crate) fn wrap_pdu_with_msg_id(&self, pdu: &Pdu) -> Result<(Vec<u8>, Option<u32>), Error> {
+        match self {
+            SecurityModel::Community(model) => model.wrap_pdu(pdu).map(|b| (b, None)),
+            #[cfg(feature = "v3")]
+            SecurityModel::Usm(model) => model
+                .wrap_pdu_with_msg_id(pdu)
+                .map(|(b, mid)| (b, Some(mid))),
+        }
+    }
+
     /// Validates an inbound datagram and extracts the PDU, if any.
     pub fn unwrap_message(&self, data: &[u8]) -> UnwrapOutcome {
         match self {

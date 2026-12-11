@@ -180,12 +180,16 @@ impl UdpClient {
         Ok(())
     }
 
-    /// Receives a datagram into the reusable scratch buffer (avoiding a
-    /// 64 KiB zero-fill per packet) and returns an exact-sized `Vec<u8>`.
-    pub(crate) async fn receive_datagram(
+    /// Receives a datagram into the reusable scratch buffer and invokes `f`
+    /// with the borrowed `&[u8]` slice directly (zero per-packet heap allocation).
+    pub(crate) async fn receive_datagram_with<F, R>(
         &self,
         timeout: Duration,
-    ) -> Result<Vec<u8>, TransportError> {
+        f: F,
+    ) -> Result<R, TransportError>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
         let socket = self.with_socket(Arc::clone)?;
         let mut buf = self.recv_buf.lock().await;
         if buf.len() < MAX_DATAGRAM_SIZE {
@@ -196,7 +200,16 @@ impl UdpClient {
             Ok(Err(e)) => return Err(TransportError::io(e)),
             Ok(Ok(n)) => n,
         };
-        Ok(buf[..n].to_vec())
+        Ok(f(&buf[..n]))
+    }
+
+    /// Receives a datagram into the reusable scratch buffer (avoiding a
+    /// 64 KiB zero-fill per packet) and returns an exact-sized `Vec<u8>`.
+    pub(crate) async fn receive_datagram(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.receive_datagram_with(timeout, <[u8]>::to_vec).await
     }
 }
 

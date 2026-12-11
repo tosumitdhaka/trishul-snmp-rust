@@ -197,6 +197,18 @@ impl Oid {
             Self(OidStorage::Heap(arcs.into()))
         }
     }
+
+    /// Builds an OID from an owned `Vec<u32>` whose invariants have already
+    /// been validated (e.g. by the BER OID decoder), avoiding a second heap
+    /// allocation when spilling past `INLINE_ARCS`.
+    #[inline]
+    pub(crate) fn from_vec_unchecked(arcs: Vec<u32>) -> Self {
+        if arcs.len() <= INLINE_ARCS {
+            Self::from_arcs_unchecked(&arcs)
+        } else {
+            Self(OidStorage::Heap(arcs.into_boxed_slice()))
+        }
+    }
 }
 
 #[inline]

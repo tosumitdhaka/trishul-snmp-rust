@@ -73,8 +73,43 @@ impl CompiledPrivCipher {
         }
     }
 
+    /// Encrypts `plaintext` in place for AES-CFB (zero allocations), or
+    /// returns a newly padded ciphertext `Vec<u8>` for 3DES-EDE. Returns raw
+    /// ciphertext bytes (without the outer `0x04` OCTET STRING TLV header).
+    pub(crate) fn encrypt_scoped_pdu_raw(
+        &self,
+        plaintext: &mut [u8],
+        boots: u32,
+        time: u32,
+        salt: &[u8; 8],
+    ) -> Option<Vec<u8>> {
+        match self {
+            Self::Aes128(cipher) => {
+                let iv = aes_iv(boots, time, salt);
+                CfbEncryptor::inner_iv_init(cipher.clone(), (&iv).into()).encrypt(plaintext);
+                None
+            }
+            Self::Aes192(cipher) => {
+                let iv = aes_iv(boots, time, salt);
+                CfbEncryptor::inner_iv_init(cipher.clone(), (&iv).into()).encrypt(plaintext);
+                None
+            }
+            Self::Aes256(cipher) => {
+                let iv = aes_iv(boots, time, salt);
+                CfbEncryptor::inner_iv_init(cipher.clone(), (&iv).into()).encrypt(plaintext);
+                None
+            }
+            Self::Des3Ede { cipher, pre_iv } => {
+                let iv = xor8(&**pre_iv, salt);
+                let padded: Zeroizing<Vec<u8>> = Zeroizing::new(pkcs7_pad(plaintext));
+                Some(cbc_ede_encrypt_with_cipher(cipher, &iv, &padded))
+            }
+        }
+    }
+
     /// Encrypts `plaintext` in place (or into a padded buffer for 3DES) and
     /// wraps the result as an `encryptedPDU` OCTET STRING TLV (`0x04`).
+    #[allow(dead_code)]
     pub(crate) fn encrypt_scoped_pdu_tlv(
         &self,
         plaintext: &mut [u8],

@@ -191,7 +191,14 @@ impl Manager {
     /// Rejects non-zero SNMP `error_status`, empty responses, and responses
     /// containing more than one varbind.
     pub async fn get_one(&self, target: impl IntoTarget) -> Result<VarBind, Error> {
-        let response = self.get([target]).await?;
+        let target = target.try_into_target()?;
+        let oid = self.session.resolve_target(&target)?;
+        let varbinds = vec![VarBind::new(oid, SnmpValue::Null)];
+        let pdu = self
+            .session
+            .exchange_with_recovery(PduKind::GetRequest, varbinds, 0, 0)
+            .await?;
+        let response = self.session.response_from_pdu(pdu)?;
         if response.error_status != ErrorStatus::NoError {
             return Err(Error::WalkAborted {
                 status: response.error_status,
@@ -321,8 +328,9 @@ impl Manager {
         &self,
         targets: impl IntoIterator<Item = impl IntoTarget>,
     ) -> Result<Vec<Oid>, Error> {
-        let mut targets_vec = Vec::new();
-        for target in targets {
+        let iter = targets.into_iter();
+        let mut targets_vec = Vec::with_capacity(iter.size_hint().0);
+        for target in iter {
             targets_vec.push(target.try_into_target()?);
         }
         self.session.resolve_targets(&targets_vec)
