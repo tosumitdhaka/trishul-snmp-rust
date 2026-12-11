@@ -72,7 +72,7 @@ jobs:
           args: --release --out dist
 
       - name: Upload wheel artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-wheel-${{ matrix.os }}-${{ matrix.target }}
           path: crates/trishul-snmp-py/dist
@@ -91,7 +91,7 @@ jobs:
           args: --out dist
 
       - name: Upload sdist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-sdist
           path: crates/trishul-snmp-py/dist
