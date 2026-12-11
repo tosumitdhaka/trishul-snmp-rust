@@ -95,6 +95,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: TSNMP_SNMPD=1 cargo test --locked --all-features --test conformance_snmpd -- --ignored
 
+  python-bindings:
+    name: Python Bindings (PyO3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/trishul-snmp-py -> target
+      - run: cargo fmt --manifest-path crates/trishul-snmp-py/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path crates/trishul-snmp-py/Cargo.toml -- -D warnings
+      - name: Build and test Python bindings
+        run: |
+          python -m pip install --upgrade pip maturin pytest
+          maturin develop --manifest-path crates/trishul-snmp-py/Cargo.toml --release
+          pytest -v crates/trishul-snmp-py/tests
+
   security:
     name: Security Audit & Deny
     runs-on: ubuntu-latest

@@ -1,0 +1,298 @@
+"""End-to-end tests for the trishul_snmp_rs PyO3 bindings."""
+
+from __future__ import annotations
+
+import socket
+import threading
+from typing import Any
+
+import pytest
+
+import trishul_snmp_rs as snmp
+
+
+def _ber_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    chunks = []
+    while n > 0:
+        chunks.append(n & 0xFF)
+        n >>= 8
+    chunks.reverse()
+    return bytes([0x80 | len(chunks), *chunks])
+
+
+def _ber_tlv(tag: int, body: bytes) -> bytes:
+    return bytes([tag]) + _ber_len(len(body)) + body
+
+
+def _ber_int(value: int, tag: int = 0x02) -> bytes:
+    if value == 0:
+        raw = b"\x00"
+    else:
+        length = (value.bit_length() + 8) // 8
+        raw = value.to_bytes(length, "big", signed=True)
+        while len(raw) > 1 and (
+            (raw[0] == 0x00 and not (raw[1] & 0x80))
+            or (raw[0] == 0xFF and (raw[1] & 0x80))
+        ):
+            raw = raw[1:]
+    return _ber_tlv(tag, raw)
+
+
+def _ber_oid(oid: str) -> bytes:
+    arcs = snmp.parse_oid(oid)
+    out = bytearray([arcs[0] * 40 + arcs[1]])
+    for arc in arcs[2:]:
+        if arc == 0:
+            out.append(0)
+            continue
+        enc = []
+        while arc > 0:
+            enc.append(arc & 0x7F)
+            arc >>= 7
+        enc.reverse()
+        for b in enc[:-1]:
+            out.append(0x80 | b)
+        out.append(enc[-1])
+    return _ber_tlv(0x06, bytes(out))
+
+
+def _ber_value(val: Any) -> bytes:
+    if val is None:
+        return _ber_tlv(0x05, b"")
+    if val == "__END_OF_MIB__":
+        return _ber_tlv(0x82, b"")
+    if isinstance(val, bytes):
+        return _ber_tlv(0x04, val)
+    if isinstance(val, int):
+        return _ber_int(val, 0x02)
+    raise TypeError(f"unsupported test value: {val!r}")
+
+
+def _encode_v2c_response(
+    community: bytes,
+    request_id: int,
+    varbinds: list[tuple[str, Any]],
+    error_status: int = 0,
+    error_index: int = 0,
+) -> bytes:
+    vb_bytes = b"".join(
+        _ber_tlv(0x30, _ber_oid(oid) + _ber_value(val)) for oid, val in varbinds
+    )
+    pdu_body = (
+        _ber_int(request_id)
+        + _ber_int(error_status)
+        + _ber_int(error_index)
+        + _ber_tlv(0x30, vb_bytes)
+    )
+    msg_body = (
+        _ber_int(1)  # SNMPv2c
+        + _ber_tlv(0x04, community)
+        + _ber_tlv(0xA2, pdu_body)
+    )
+    return _ber_tlv(0x30, msg_body)
+
+
+class _LoopbackV2cResponder:
+    """Minimal in-process SNMPv2c responder supporting GET, GETNEXT, and GETBULK."""
+
+    def __init__(self, mib: dict[str, Any], community: bytes = b"public") -> None:
+        self._community = community
+        self._sorted_oids = sorted(
+            ((tuple(snmp.parse_oid(k)), k, v) for k, v in mib.items()),
+            key=lambda item: item[0],
+        )
+        self._exact = {k: v for _, k, v in self._sorted_oids}
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.settimeout(0.05)
+        self.port: int = self._sock.getsockname()[1]
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._sock.close()
+
+    def _next_after(self, oid_str: str) -> tuple[str, Any]:
+        key = tuple(snmp.parse_oid(oid_str))
+        for arcs, name, val in self._sorted_oids:
+            if arcs > key:
+                return (name, val)
+        return (oid_str, "__END_OF_MIB__")
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            req = snmp.decode_v2c(data)
+            if req["community"] != self._community:
+                continue
+            pdu_type = req["pdu_type"]
+            req_id = req["request_id"]
+            req_vbs = req["varbinds"]
+            resp_vbs: list[tuple[str, Any]] = []
+
+            if pdu_type == "get":
+                for oid_str, _ in req_vbs:
+                    resp_vbs.append((oid_str, self._exact.get(oid_str, None)))
+            elif pdu_type == "get_next":
+                for oid_str, _ in req_vbs:
+                    resp_vbs.append(self._next_after(oid_str))
+            elif pdu_type == "get_bulk":
+                max_rep = max(1, int(req["error_index"]))
+                cur = req_vbs[0][0]
+                for _ in range(max_rep):
+                    nxt_oid, nxt_val = self._next_after(cur)
+                    resp_vbs.append((nxt_oid, nxt_val))
+                    if nxt_val == "__END_OF_MIB__":
+                        break
+                    cur = nxt_oid
+            else:
+                continue
+
+            packet = _encode_v2c_response(self._community, req_id, resp_vbs)
+            self._sock.sendto(packet, addr)
+
+
+@pytest.fixture()
+def v2c_responder():
+    mib: dict[str, Any] = {
+        "1.3.6.1.2.1.1.1.0": b"trishul-pyo3-test-agent",
+        "1.3.6.1.2.1.1.3.0": 123456,
+        "1.3.6.1.2.1.1.5.0": b"router-01",
+    }
+    for i in range(1, 11):
+        mib[f"1.3.6.1.4.1.99999.1.{i}"] = f"row-{i}".encode()
+    mib["1.3.6.1.4.1.99999.2.1"] = 999
+    responder = _LoopbackV2cResponder(mib)
+    responder.start()
+    try:
+        yield responder
+    finally:
+        responder.close()
+
+
+def test_version_and_oid_helpers() -> None:
+    assert snmp.__version__ == "0.2.0"
+    arcs = snmp.parse_oid("1.3.6.1.2.1.1.1.0")
+    assert arcs == [1, 3, 6, 1, 2, 1, 1, 1, 0]
+    assert snmp.format_oid(arcs) == "1.3.6.1.2.1.1.1.0"
+    assert snmp.parse_oid(".1.3.6.1.2.1.1.1.0") == arcs
+
+    with pytest.raises(ValueError):
+        snmp.parse_oid("not-an-oid")
+    with pytest.raises(ValueError):
+        snmp.format_oid([1])
+
+
+def test_encode_and_decode_v2c() -> None:
+    wire = snmp.encode_v2c_get(
+        b"public", 42, ["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0"]
+    )
+    assert isinstance(wire, bytes)
+    decoded = snmp.decode_v2c(wire)
+    assert decoded["version"] == "v2c"
+    assert decoded["community"] == b"public"
+    assert decoded["pdu_type"] == "get"
+    assert decoded["request_id"] == 42
+    assert decoded["error_status"] == 0
+    assert decoded["error_index"] == 0
+    assert decoded["varbinds"] == [
+        ("1.3.6.1.2.1.1.1.0", None),
+        ("1.3.6.1.2.1.1.3.0", None),
+    ]
+
+    with pytest.raises(ValueError):
+        snmp.encode_v2c_get(b"public", 1, [])
+    with pytest.raises(RuntimeError):
+        snmp.decode_v2c(b"\x30\x02\xff")
+
+
+def test_v3_client_validation() -> None:
+    with pytest.raises(ValueError):
+        snmp.V3Client("127.0.0.1", port=161, username="")
+    with pytest.raises(ValueError):
+        snmp.V3Client("127.0.0.1", port=161, username="u", auth_protocol="bogus")
+    with pytest.raises(ValueError):
+        snmp.V3Client("127.0.0.1", port=161, username="u", priv_protocol="aes128", priv_key="secret123")
+
+
+def test_v2c_client_get_get_many_walk_bulkwalk(v2c_responder: _LoopbackV2cResponder) -> None:
+    client = snmp.V2cClient(
+        "127.0.0.1",
+        port=v2c_responder.port,
+        community="public",
+        timeout=1.0,
+        retries=1,
+    )
+
+    oid, val = client.get("1.3.6.1.2.1.1.1.0")
+    assert oid == "1.3.6.1.2.1.1.1.0"
+    assert val == b"trishul-pyo3-test-agent"
+
+    many = client.get_many(
+        ["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0", "1.3.6.1.2.1.1.5.0"]
+    )
+    assert many == [
+        ("1.3.6.1.2.1.1.1.0", b"trishul-pyo3-test-agent"),
+        ("1.3.6.1.2.1.1.3.0", 123456),
+        ("1.3.6.1.2.1.1.5.0", b"router-01"),
+    ]
+
+    walked = client.walk("1.3.6.1.4.1.99999.1")
+    assert len(walked) == 10
+    assert walked[0] == ("1.3.6.1.4.1.99999.1.1", b"row-1")
+    assert walked[-1] == ("1.3.6.1.4.1.99999.1.10", b"row-10")
+
+    bulked = client.bulkwalk("1.3.6.1.4.1.99999.1", max_repetitions=4)
+    assert bulked == walked
+
+    with pytest.raises(ValueError):
+        client.bulkwalk("1.3.6.1.4.1.99999.1", max_repetitions=0)
+
+
+def test_v2c_client_timeout() -> None:
+    # Bind an idle UDP socket that never replies so we deterministically hit TimeoutError.
+    blackhole = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    blackhole.bind(("127.0.0.1", 0))
+    port = blackhole.getsockname()[1]
+    try:
+        client = snmp.V2cClient(
+            "127.0.0.1", port=port, community="public", timeout=0.05, retries=0
+        )
+        with pytest.raises(TimeoutError):
+            client.get("1.3.6.1.2.1.1.1.0")
+    finally:
+        blackhole.close()
+
+
+def test_shared_poller_multi_target() -> None:
+    r1 = _LoopbackV2cResponder({"1.3.6.1.2.1.1.5.0": b"agent-alpha"}, community=b"pub1")
+    r2 = _LoopbackV2cResponder({"1.3.6.1.2.1.1.5.0": b"agent-beta"}, community=b"pub2")
+    r1.start()
+    r2.start()
+    try:
+        poller = snmp.SharedPoller(timeout=1.0, retries=1)
+        results = poller.poll_v2c(
+            [
+                ("127.0.0.1", r1.port, "pub1", "1.3.6.1.2.1.1.5.0"),
+                ("127.0.0.1", r2.port, "pub2", "1.3.6.1.2.1.1.5.0"),
+            ]
+        )
+        assert results == [
+            ("1.3.6.1.2.1.1.5.0", b"agent-alpha"),
+            ("1.3.6.1.2.1.1.5.0", b"agent-beta"),
+        ]
+    finally:
+        r1.close()
+        r2.close()

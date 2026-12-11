@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Shared-socket `TransportPool`**: `Manager::with_transport_pool` multiplexes many targets over a single UDP socket, avoiding per-target socket exhaustion in large fleet polling.
 - **Fleet-wide `UsmKeyCache`**: `V3Config::with_key_cache` shares derived `Ku` keys across sessions using identical passphrases, avoiding repeated 1 MiB RFC 3414 KDF runs.
 - **Typed `ErrorStatus` & `SnmpValue` ergonomics**: `ErrorStatus` enum covering RFC 3416 codes `0..=18`, `SnmpValue::Integer(i32)` and `Box<Oid>`, lazy `VarBindEnrichment`, and `From` / `Display` / `AsRef` conversions.
+- **Python PyO3 bindings (`crates/trishul-snmp-py` / `trishul-snmp-rs`)**: Zero-`unsafe` ABI3 (Python 3.10+) `cdylib` extension exposing `V2cClient`, `V3Client`, `SharedPoller`, and OID/BER codec helpers with GIL release during Tokio I/O, `maturin` wheel builds, and `pytest` suite.
 - **RFC crypto KATs, Criterion benchmarks, `proptest` & `cargo-fuzz`**: RFC 3414/4231/7860/NIST SP 800-38A test vectors, 5 Criterion benchmark suites under `benches/`, expanded `proptest` round-trip/truncation/bit-flip properties, 7 `cargo-fuzz` targets under `fuzz/`, and `examples/{v3_get,mib_walk,responder}.rs`.
 
 ### Changed

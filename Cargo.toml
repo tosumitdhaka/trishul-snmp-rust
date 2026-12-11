@@ -1,6 +1,6 @@
 [workspace]
 members = [".", "crates/tsnmp", "benchmarks/tsnmp-bench"]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/trishul-snmp-py"]
 resolver = "3"
 
 [workspace.package]

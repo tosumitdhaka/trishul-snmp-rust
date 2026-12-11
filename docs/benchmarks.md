@@ -4,6 +4,7 @@ This document records reproducible performance benchmarks for `trishul-snmp-rust
 
 1. **`v0.2.0` vs `v0.1.1`** (previous Rust release) — memory footprint, microbenchmark latency & heap allocations, and UDP loopback throughput.
 2. **`trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`** — microbenchmarks, walk/bulkwalk/responder/fleet/5k-MIB workloads, end-to-end UDP loopback throughput, and cold startup latency.
+3. **PyO3 Python Enclosure (`trishul-snmp-rs`)** — calling `trishul-snmp-rust v0.2.0` directly from Python across real FFI (with GIL release during Tokio I/O and full Python object marshaling).
 
 ## Running the Criterion Suite
 
@@ -128,6 +129,43 @@ Additional Rust Criterion baselines (`v0.2.0`):
 | Python `import trishul_snmp` (`v0.7.2` lazy) | 18.31 ms | 18.2× slower |
 | Python `from trishul_snmp import V2cManager` | 84.78 ms | 84.1× slower |
 | Python `import pysnmp.hlapi.v3arch.asyncio` (`7.1.32`) | 104.06 ms | 103.2× slower |
+
+---
+
+## 3. PyO3 Python Enclosure (`trishul-snmp-rs`) vs Native Rust & Pure Python
+
+Measured using the release-mode PyO3 `cdylib` (`abi3-py310`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `1.4 MiB`) on the same Linux `x86_64` 2-vCPU host (CPython `3.11.2`). Every measurement crosses the real Python ↔ Rust FFI boundary, releases the GIL (`py.allow_threads`) during Tokio UDP I/O, and returns native Python `list`/`tuple`/`bytes`/`int`/`str` objects.
+
+### Codec, USM v3 & OID Microbenchmarks (Median Latency)
+
+| Workload | Native Rust `v0.2.0` | PyO3 (`trishul-snmp-rs`) | Pure Python `v0.7.2` | PyO3 vs Pure Python | FFI Overhead vs Rust |
+|---|---:|---:|---:|---:|---:|
+| v2c 1-VB `GetRequest` encode | 97.5 ns | **322.0 ns** | 2,737.4 ns | **8.5×** | 3.3× (+224 ns) |
+| v2c 1-VB `GetRequest` decode | 146.3 ns | **546.6 ns** | 5,253.6 ns | **9.6×** | 3.7× (+400 ns) |
+| v2c 25-VB `Response` encode | 2.35 µs | **6.00 µs** | 30.22 µs | **5.0×** | 2.6× (+3.65 µs) |
+| v2c 25-VB `Response` decode | 1.46 µs | **9.53 µs** | 47.76 µs | **5.0×** | 6.5× (+8.07 µs) |
+| v3 `authPriv` (SHA-256 + AES-128) warm wrap | 809.4 ns | **1.32 µs** | 23.40 µs | **17.7×** | 1.6× (+513 ns) |
+| v3 `authPriv` (SHA-256 + AES-128) warm unwrap | 678.0 ns | **1.37 µs** | 25.01 µs | **18.2×** | 2.0× (+695 ns) |
+| `Oid::parse` (11 arcs) | 61.0 ns | **169.7 ns** | 1,382.2 ns | **8.1×** | 2.8× (+109 ns) |
+| `Oid::display` (11 arcs) | 161.9 ns | **276.8 ns** | 538.1 ns | **1.9×** | 1.7× (+115 ns) |
+
+### End-to-End UDP Loopback, Walks & Cold Import (`127.0.0.1`)
+
+| Workload | Native Rust `v0.2.0` | PyO3 (`trishul-snmp-rs`) | Pure Python `v0.7.2` | `pysnmp 7.1.32` | PyO3 vs Pure Python | PyO3 vs `pysnmp` |
+|---|---:|---:|---:|---:|---:|---:|
+| 500 seq v2c GET | 42,447 req/s (11.78 ms, p50 23.0 µs) | **37,722 req/s** (13.26 ms, p50 25.5 µs) | 12,817 req/s (39.01 ms, p50 74.0 µs) | 2,212 req/s (226.0 ms, p50 449.6 µs) | **2.9×** | **17.0×** |
+| 200-OID v2c `walk` | 6.49 ms | **4.85 ms** | 34.00 ms | — | **7.0×** | — |
+| 200-OID v2c `bulkwalk` (`-Cr25`) | 372.8 µs | **353.4 µs** | 3.26 ms | — | **9.2×** | — |
+| 16 concurrent v2c GET (Batch FFI / Tokio fan-out) | 244.0 µs (65,585 req/s) | **249.5 µs (64,118 req/s)** | 2.32 ms (6,885 req/s) | — | **9.3×** | — |
+| 16 concurrent v2c GET (Per-call `ThreadPoolExecutor`) | 244.0 µs (65,585 req/s) | 0.63–0.96 ms (16.7k–25.4k req/s) | 2.32 ms (6,885 req/s) | — | **2.4–3.7×** | — |
+| 32 × 20 concurrent v2c GET (640 total, Batch FFI) | 157,559 req/s (4.06 ms, p50 185.8 µs) | **98,134 req/s** (6.52 ms, p50 298.5 µs) | 14,398 req/s (44.45 ms, p50 2,202.7 µs) | 2,272 req/s (281.65 ms, p50 14,049.4 µs) | **6.8×** | **43.2×** |
+| Cold import (`import trishul_snmp_rs`) | 1.01 ms (`tsnmp`) | **11.77 ms** (+0.32 ms over bare Python) | 84.78 ms (`V2cManager`) | 104.06 ms | **7.2×** | **8.8×** |
+
+### Architectural Takeaways
+
+- **Coarse-grained operations (`walk`, `bulkwalk`, `get_many`, `SharedPoller`, USM v3 `authPriv`) achieve near-native Rust throughput (6.8×–18.2× over pure Python):** The entire multi-PDU round-trip loop or Tokio task fan-out executes in Rust with the GIL released, crossing FFI only once to materialize the final Python result list.
+- **Fine-grained per-item marshaling eats into gains:** Decoding a 25-VB `Response` spends ~84% of its `9.53 µs` allocating 25 Python tuples, strings, and values under the GIL (`6.5×` slower than native Rust, though still `5.0×` faster than pure Python).
+- **Tokio batch fan-out (`get_many` / `SharedPoller.poll_v2c`) outperforms Python `ThreadPoolExecutor` by 2.5×–3.8×** by avoiding per-call GIL contention and repeated `block_on` entries.
 
 ---
 
