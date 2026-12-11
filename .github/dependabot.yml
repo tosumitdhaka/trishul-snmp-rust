@@ -4,7 +4,39 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: "md-5"
+        versions: [">= 0.11.0"]
+      - dependency-name: "sha1"
+        versions: [">= 0.11.0"]
+      - dependency-name: "sha2"
+        versions: [">= 0.11.0"]
+    groups:
+      rustcrypto:
+        patterns:
+          - "aes"
+          - "cfb-mode"
+          - "cipher"
+          - "des"
+          - "digest"
+          - "hmac"
+          - "md-5"
+          - "sha1"
+          - "sha2"
+      rust-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "dtolnay/rust-toolchain"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

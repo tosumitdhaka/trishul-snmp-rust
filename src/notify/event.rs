@@ -582,7 +582,7 @@ mod tests {
         Oid::from_arcs(arcs).unwrap()
     }
 
-    #[cfg(feature = "v3")]
+    #[cfg(any(feature = "v3", feature = "mib"))]
     fn trap_message() -> SnmpMessage {
         SnmpMessage {
             version: SnmpVersion::V2c,
