@@ -8,8 +8,7 @@
 //! Decode/build/encode failures are per-datagram drops — exactly the
 //! reference's `continue` behavior; a transport failure
 //! on the reply send surfaces out of `serve()` like the reference's re-raise
-//!.
-
+//!
 use crate::util::MutexExt;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -107,8 +106,7 @@ pub struct ResponderConfig {
     // GETBULK repetition cap (server.py:33; a huge wire value never drives
     /// more than this).
     pub max_bulk_repetitions: u32,
-    /// Maximum encoded response size; GETBULK responses are truncated to fit
-    ///.
+    /// Maximum encoded response size; GETBULK responses are truncated to fit.
     pub max_response_bytes: usize,
     /// Clock seam (engine-time anchors for the v3 answer path).
     pub clock: Arc<dyn Clock>,
@@ -409,8 +407,7 @@ impl SnmpResponder {
         self.require_in_memory()?.set_object(target, value)
     }
 
-    /// Sets multiple objects on the default in-memory source
-    ///.
+    /// Sets multiple objects on the default in-memory source.
     pub fn set_objects(&self, objects: Vec<ObjectInput>) -> Result<Vec<Oid>, Error> {
         self.require_in_memory()?.set_objects(objects)
     }
@@ -435,8 +432,7 @@ impl SnmpResponder {
     }
 
     /// Serves up to `count` requests, or runs until the responder is closed
-    /// (dropped or [`SnmpResponder::close`]) when `count` is 0
-    ///.
+    /// (dropped or [`SnmpResponder::close`]) when `count` is 0.
     ///
     /// The reference rejects a negative `count`; `usize` makes that
     /// unrepresentable. Returns the number of handled requests.

@@ -1,11 +1,12 @@
-//! Enum/BITS/units enrichment
+//! Enum, `BITS`, `UNITS`, and RFC 2579 `DISPLAY-HINT` value enrichment.
 //!
-//! `enrich_varbinds` attaches the symbolic name and value-rendering metadata
-//! to each varbind when a bundle is available: enum labels render as
-//! `up(1)`, BITS octet strings as `red(0) green(1)`, OBJECT IDENTIFIER values
-//! translate to symbolic form, and UNITS clauses are attached for consumers.
-//! Without a bundle only the raw display string is populated (matching the
-//! reference's `enrich_varbinds(None, …)`).
+//! [`enrich_varbinds`] attaches symbolic names and value-rendering metadata to
+//! each varbind when a [`MibBundle`] is available: enum labels render as
+//! `up(1)`, `BITS` octet strings as `red(0) green(1)`, textual conventions with
+//! RFC 2579 `DISPLAY-HINT` format integers and octet strings (scaled decimals,
+//! MAC addresses, IPv4, `DateAndTime`, ASCII/UTF-8), `OBJECT IDENTIFIER` values
+//! translate to symbolic form, and `UNITS` clauses are attached for consumers.
+//! Without a bundle, only the raw display string is populated.
 
 use std::collections::BTreeMap;
 
@@ -13,8 +14,7 @@ use crate::mib::MibBundle;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::{OidMatch, VarBind, VarBindEnrichment};
 
-/// Attaches symbolic names and value metadata when a bundle is available
-///.
+/// Attaches symbolic names and value metadata when a bundle is available.
 pub fn enrich_varbinds(bundle: Option<&MibBundle>, varbinds: Vec<VarBind>) -> Vec<VarBind> {
     if bundle.is_none() {
         // Fresh varbinds, exactly like render.py:22–30: enrichment fields are

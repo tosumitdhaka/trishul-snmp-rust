@@ -26,6 +26,7 @@ options:
 | `--priv-protocol {none,aes128,aes192,aes256,3des-ede,des}` | `none` | SNMPv3 privacy protocol; AES-192/256 use net-snmp's default key derivation (draft-blumenthal-aes-usm-04 §3.1.2: RFC 3414 localization, truncated or extended to the cipher key length), `des` fails fast with an accurate error (DES-CBC is locked out by design) |
 | `--priv-key` / `--priv-key-env` | — | Exactly one required when privacy is enabled |
 | `--context-name` | empty | SNMPv3 context name (UTF-8 text) |
+| `-E`, `--context-engine-id` | authoritative engine ID | SNMPv3 `ScopedPDU.contextEngineID` as hex (for RFC 3413 proxy polling) |
 | `--timeout` | `2.0` | Request timeout in seconds |
 | `--retries` | `1` | Retry count per request |
 | `--bundle` | — | Compiled module JSON file or bundle directory |
@@ -53,6 +54,7 @@ The outbound notification commands (`trap`, `inform`) share these options:
 | `--priv-protocol {none,aes128,aes192,aes256,3des-ede,des}` | `none` | SNMPv3 privacy protocol; `des` fails fast with an accurate error |
 | `--priv-key` / `--priv-key-env` | — | Exactly one required when privacy is enabled |
 | `--context-name` | empty | SNMPv3 context name (UTF-8 text) |
+| `-E`, `--context-engine-id` | authoritative engine ID | SNMPv3 `ScopedPDU.contextEngineID` as hex (for RFC 3413 proxy polling) |
 | `--timeout` | `2.0` | Request timeout in seconds |
 | `--retries` | `1` | Retry count per request |
 | `--bundle` | — | Compiled module JSON file or bundle directory |
@@ -136,12 +138,16 @@ tsnmp translate --bundle ./mibs-json 1.3.6.1.2.1.2.2.1.2.1
 tsnmp get [OPTIONS] TARGET [TARGET ...]
 ```
 
+Multi-target `get` requests automatically split in half and retry if an agent returns `tooBig`, stitching varbinds back in original order.
+
 Examples:
 
 ```bash
 tsnmp get --host 10.0.0.10 1.3.6.1.2.1.1.3.0
 tsnmp get --host 10.0.0.10 --bundle ./IF-MIB.json IF-MIB::ifDescr.1
 tsnmp get --host 10.0.0.10 --json 1.3.6.1.2.1.1.3.0
+tsnmp get --host 10.0.0.10 --snmp-version 3 --username monitor \
+  --auth-protocol sha256 --auth-key-env TSNMP_AUTH -E 80001f8801020304 1.3.6.1.2.1.1.3.0
 ```
 
 ---
@@ -200,6 +206,7 @@ Additional options:
 |---|---|---|
 | `--max-repetitions` | `10` | Maximum repetitions per bulk step |
 | `--no-bulk` | off | Use GETNEXT rather than GETBULK |
+| `--allow-non-increasing` | off | Tolerate out-of-order OIDs within the subtree using bounded cycle detection |
 
 Examples:
 
@@ -221,6 +228,7 @@ Additional options:
 | Option | Default | Description |
 |---|---|---|
 | `--max-repetitions` | `10` | Maximum repetitions per bulk request |
+| `--allow-non-increasing` | off | Tolerate out-of-order OIDs within the subtree using bounded cycle detection |
 
 Examples:
 
@@ -380,11 +388,14 @@ IF-MIB::ifDescr.1 = eth0
 ```
 
 When the loaded bundle carries object metadata, INTEGER values with a matching
-enum render pysnmp-style and BITS octet strings render their set bits:
+enum render pysnmp-style, BITS octet strings render their set bits, and textual
+conventions with RFC 2579 `DISPLAY-HINT` render formatted values (scaled decimals,
+MAC addresses, IPv4, `DateAndTime`, ASCII/UTF-8):
 
 ```text
 IF-MIB::ifOperStatus.1 = up(1)
 APP-MIB::portFlags.1 = red(0) green(1)
+IF-MIB::ifPhysAddress.1 = 00:1a:2b:3c:4d:5e
 ```
 
 Values without a matching enum (including zero-bit BITS) fall back to raw, so

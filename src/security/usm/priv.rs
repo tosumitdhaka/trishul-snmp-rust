@@ -386,8 +386,7 @@ pub(crate) fn localized_priv_key_from_ku(
     }
 }
 
-/// Derives the localized privacy key for a passphrase and protocol
-///.
+/// Derives the localized privacy key for a passphrase and protocol.
 pub fn localized_priv_key(
     passphrase: &[u8],
     engine_id: &[u8],
@@ -559,8 +558,7 @@ fn cbc_ede_decrypt_with_cipher(cipher: &TdesEde3, iv: &[u8; 8], data: &[u8]) -> 
 }
 
 /// 3DES-EDE encrypt: the 32-octet key material splits into a 24-octet 3DES
-/// key and an 8-octet pre-IV; `iv = pre-IV XOR salt`; PKCS#7 padded
-///.
+/// key and an 8-octet pre-IV; `iv = pre-IV XOR salt`; PKCS#7 padded.
 pub fn tripledes_encrypt(
     key_material: &[u8; 32],
     plaintext: &[u8],
@@ -605,8 +603,8 @@ fn xor8(a: &[u8], b: &[u8; 8]) -> [u8; 8] {
     out
 }
 
-/// The BER extent of `data`: tag(1) + length header + declared content
-///. `None` when `data` does not begin with a well-formed
+/// The BER extent of `data`: tag(1) + length header + declared content.
+/// `None` when `data` does not begin with a well-formed
 /// definite-length header.
 pub fn ber_extent(data: &[u8]) -> Option<usize> {
     if data.is_empty() {

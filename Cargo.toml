@@ -31,13 +31,16 @@ exclude = [
     ".github/",
     "benchmarks/",
     "crates/",
-    "docs/plan.md",
-    "docs/release.md",
-    "docs/plans/",
+    "docs/archive/",
+    "docs/releasing.md",
     "fuzz/",
     "fixtures/wire-golden/generate.py",
     "fixtures/3des-datagram/generate.py",
 ]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["v3", "mib", "cli"]

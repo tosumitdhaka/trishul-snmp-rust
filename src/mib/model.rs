@@ -183,8 +183,7 @@ struct RawNode {
     units: Option<String>,
 }
 
-/// Raw textual-convention fields as they appear in a module JSON `types` map
-///.
+/// Raw textual-convention fields as they appear in a module JSON `types` map.
 #[derive(Debug, Deserialize)]
 struct RawType {
     class: String,
@@ -198,8 +197,8 @@ struct RawType {
     constraints: Option<serde_json::Value>,
 }
 
-/// Raw module payload as it appears in a module JSON file
-///. The collection fields (`imports`/`objects`/
+/// Raw module payload as it appears in a module JSON file.
+/// The collection fields (`imports`/`objects`/
 /// `notifications`/`types`) are intentionally absent here: presence vs
 /// present-`null` matters for them (see [`normalize_module_payload`]), and
 /// serde's `Option` cannot distinguish the two, so they are read directly
@@ -245,8 +244,8 @@ fn schema_version_key(value: &str) -> Option<Vec<u32>> {
     Some(parts)
 }
 
-/// Validates an artifact's `schema_version` against the supported maximum
-///. Returns the normalized version string, or `None` when
+/// Validates an artifact's `schema_version` against the supported maximum.
+/// Returns the normalized version string, or `None` when
 /// the artifact has no `schema_version`.
 pub fn validate_schema_version(
     schema_version: Option<&serde_json::Value>,
@@ -320,8 +319,8 @@ fn normalize_imports(
     Ok(imports)
 }
 
-/// Resolves a node's OID from its `oid_path` and/or `oid` fields
-///. A present `oid` string is parsed strictly even when
+/// Resolves a node's OID from its `oid_path` and/or `oid` fields.
+/// A present `oid` string is parsed strictly even when
 /// `oid_path` wins — a malformed `oid` errors exactly like the reference's
 /// `parse_oid(oid_value)` propagating `InvalidOidError`.
 fn normalize_node_oid(
@@ -594,8 +593,7 @@ fn normalize_collection_field<T>(
 pub(crate) mod tests {
     use serde_json::{Value, json};
 
-    /// The `_base_module` payload helper shared by the in-module test suites
-    ///.
+    /// The `_base_module` payload helper shared by the in-module test suites.
     pub(crate) fn test_base_module(module: &str, imports: &Value) -> Value {
         json!({
             "module": module,

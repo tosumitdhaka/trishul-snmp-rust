@@ -1,4 +1,11 @@
-//! SNMP Manager (`v1`, `v2c`, `v3` constructors, get/get_next/get_bulk/walk).
+//! Async SNMP Manager (`v1`, `v2c`, `v3` constructors, `get`/`get_one`/`get_next`/`get_bulk`/`walk`).
+//!
+//! [`Manager`] multiplexes concurrent requests over a single UDP socket (or a
+//! shared [`crate::SharedUdpTransport`] via [`Manager::connect_v1_shared`],
+//! [`Manager::connect_v2c_shared`], and [`Manager::connect_v3_shared`]). Multi-OID
+//! `get` and `get_next` calls automatically halve and retry on `tooBig`
+//! responses, and [`Manager::rediscover_engine`] refreshes SNMPv3 engine state
+//! after agent reboots.
 
 pub mod v1_bulk;
 pub mod walk;

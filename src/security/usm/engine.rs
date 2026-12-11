@@ -11,8 +11,8 @@ use crate::security::usm::auth::CompiledAuthKey;
 use crate::security::usm::kdf::{AuthProtocol, password_to_ku};
 use crate::security::usm::privacy::CompiledPrivCipher;
 
-/// Clamp an advanced engineTime to the signed BER INTEGER maximum
-///: RFC 3414 defines engineTime as a 32-bit
+/// Clamp an advanced engineTime to the signed BER INTEGER maximum:
+/// RFC 3414 defines engineTime as a 32-bit
 /// counter, but the wire INTEGER is signed.
 const MAX_ENGINE_TIME: u32 = (1 << 31) - 1;
 
@@ -213,8 +213,7 @@ impl EngineCache {
     }
 }
 
-/// Explicit sender-authoritative engine state for outbound SNMPv3 traps
-///.
+/// Explicit sender-authoritative engine state for outbound SNMPv3 traps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsmLocalEngine {
     /// Authoritative engine identifier.
@@ -445,11 +444,9 @@ pub(crate) struct UsmEngineState {
     /// Authoritative peer engine time at the monotonic anchor.
     pub(crate) peer_engine_time: u32,
     /// Monotonic anchor captured when authoritative state was adopted; lets
-    /// `wrap_pdu` advance engineTime without a new discovery probe
-    ///.
+    /// `wrap_pdu` advance engineTime without a new discovery probe.
     pub(crate) monotonic_ref: Option<Duration>,
-    /// Monotonic anchor for the local authoritative engine (traps)
-    ///.
+    /// Monotonic anchor for the local authoritative engine (traps).
     pub(crate) local_engine_anchor: Option<Duration>,
     /// The stashed recovery report awaiting `take_recovery`.
     pub(crate) recovery_report: Option<crate::error::EngineReport>,
@@ -457,8 +454,7 @@ pub(crate) struct UsmEngineState {
     pub(crate) ku_cache: UsmKeyCache,
     /// Bounded LRU of localized auth keys keyed by `engine_id || password`.
     pub(crate) localized_cache: KeyCache,
-    /// Bounded LRU of localized privacy keys keyed by `protocol || engine_id || password`
-    ///.
+    /// Bounded LRU of localized privacy keys keyed by `protocol || engine_id || password`.
     pub(crate) priv_key_cache: KeyCache,
     /// Pre-compiled HMAC + cipher templates for the current active engine.
     pub(crate) active_keys: Option<Arc<CompiledUsmKeys>>,
@@ -484,8 +480,8 @@ impl UsmEngineState {
         self.msg_id_counter
     }
 
-    /// Record authoritative peer engine state and reset the time base
-    ///. A changed engine id or a reboot
+    /// Record authoritative peer engine state and reset the time base.
+    /// A changed engine id or a reboot
     /// (boots change) invalidates the localized-key caches.
     pub(crate) fn adopt_engine_state(
         &mut self,

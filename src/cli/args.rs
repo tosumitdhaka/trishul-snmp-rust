@@ -164,8 +164,7 @@ impl std::fmt::Debug for UsmArgs {
     }
 }
 
-/// The SNMPv3 sender-authoritative engine inputs for trap send flows
-///.
+/// The SNMPv3 sender-authoritative engine inputs for trap send flows.
 #[derive(Args, Debug, Clone, Default)]
 pub struct LocalEngineArgs {
     /// SNMPv3 sender local engine-id as hex bytes

@@ -16,8 +16,7 @@ const TIME_WINDOW_SECONDS: f64 = 150.0;
 const MAX_ENGINE_BOOTS: i64 = 2_147_483_647;
 /// Bounded per-(engine, username) salt cache size.
 const SALT_CACHE_SIZE: usize = 64;
-/// Maximum number of distinct engine IDs a guard tracks (LRU; §8 bounded
-/// engine tracking). The reference keeps unbounded per-engine dicts
+/// Maximum number of distinct engine IDs a guard tracks (bounded LRU). The reference keeps unbounded per-engine dicts
 ///; only noAuthNoPriv traffic reaches the guard (auth
 /// verification precedes it), so rotating engine IDs could otherwise grow the
 /// maps without bound.
@@ -25,8 +24,7 @@ const DEFAULT_ENGINE_CAP: usize = 1024;
 
 macro_rules! define_drop_reasons {
     ($($(#[$meta:meta])* $variant:ident = $idx:expr => $label:literal),* $(,)?) => {
-        /// Shared drop taxonomy for the v2c and v3 notification listeners
-        ///.
+        /// Shared drop taxonomy for the v2c and v3 notification listeners.
         ///
         /// One member per reason a received datagram is discarded instead of being
         /// surfaced as a notification event. The replay/time-window members map
@@ -85,8 +83,7 @@ define_drop_reasons! {
     DuplicateSalt = 8 => "duplicate-salt",
 }
 
-/// Receive-side disposition for an inbound SNMPv3 notification
-///.
+/// Receive-side disposition for an inbound SNMPv3 notification.
 ///
 /// `Accept` is the only pass verdict; every other member names the reason an
 /// RFC 3414 §3.2.7 receive-side check rejected the datagram.
@@ -102,8 +99,7 @@ pub enum V3ReceiveVerdict {
     DuplicateSalt,
 }
 
-/// Maps a non-`Accept` verdict onto the shared drop taxonomy
-///.
+/// Maps a non-`Accept` verdict onto the shared drop taxonomy.
 #[must_use]
 pub fn drop_reason_from_verdict(verdict: V3ReceiveVerdict) -> Option<DropReason> {
     match verdict {
@@ -114,8 +110,7 @@ pub fn drop_reason_from_verdict(verdict: V3ReceiveVerdict) -> Option<DropReason>
     }
 }
 
-/// Snapshot of an authoritative engine's boots/time and its monotonic anchor
-///.
+/// Snapshot of an authoritative engine's boots/time and its monotonic anchor.
 #[derive(Clone, Debug)]
 struct EngineBaseline {
     engine_boots: i64,
@@ -123,8 +118,7 @@ struct EngineBaseline {
     monotonic: Duration,
 }
 
-/// Bounded LRU of recently seen (engine_boots, engine_time, salt) tuples
-///.
+/// Bounded LRU of recently seen (engine_boots, engine_time, salt) tuples.
 ///
 /// Mirrors the RFC 3414 §3.2.7 privacy salt cache. Entries are keyed by the
 /// full (boots, time, salt) tuple so a salt may be legitimately reused once
@@ -207,7 +201,7 @@ struct ReplayState {
     baselines: HashMap<Arc<[u8]>, EngineBaseline>,
     salt_caches: HashMap<(Arc<[u8]>, String), SaltCache>,
     /// Live generation per engine — doubles as the live-engine set, which is
-    /// always bounded by `engine_cap` (§8 bounded engine tracking).
+    /// always bounded by `engine_cap`.
     engine_generations: HashMap<Arc<[u8]>, u64>,
     /// Least-recently-used engine order (back = most recent) with lazy
     /// tombstones: touching an engine pushes a fresh entry and leaves the old
@@ -224,8 +218,7 @@ struct ReplayState {
     next_generation: u64,
 }
 
-/// RFC 3414 §3.2.7 receive-side replay and time-window checks
-///.
+/// RFC 3414 §3.2.7 receive-side replay and time-window checks.
 ///
 /// Tracks the authoritative engine (boots, time) baseline per engine_id,
 /// anchored to the injected monotonic clock, plus a bounded per-(engine_id,
@@ -235,7 +228,7 @@ struct ReplayState {
 /// The number of tracked engines is bounded by `engine_cap` (default 1024,
 /// LRU): a new engine evicts the least-recently-used one at the cap, which
 /// reverts to first-seen adoption on its next datagram — identical to a
-/// brand-new engine (§8 bounded engine tracking). Recency tracking is
+/// brand-new engine. Recency tracking is
 /// amortized O(1) per datagram: touched engines push a fresh recency entry and
 /// leave the superseded one as a dead tombstone, swept by compaction once the
 /// dead entries exceed the live bound (see [`V3ReplayGuard::with_engine_limit`]
@@ -251,7 +244,7 @@ struct ReplayState {
 /// in practice and the salt path is skipped (`check`) — the per-(engine, user)
 /// bound is defensive.
 ///
-/// The reference's `clock` callable is the `Clock` seam (§7) — a deterministic
+/// Accepts a [`Clock`] seam for deterministic testing.
 /// test clock advances replay windows in the unit tests below.
 pub struct V3ReplayGuard {
     state: std::sync::Mutex<ReplayState>,
@@ -307,8 +300,7 @@ impl V3ReplayGuard {
         }
     }
 
-    /// Returns `Accept` for a fresh message, otherwise the drop reason
-    ///.
+    /// Returns `Accept` for a fresh message, otherwise the drop reason.
     #[must_use]
     pub fn check(
         &self,
@@ -410,7 +402,7 @@ impl V3ReplayGuard {
     /// Adopts a first-seen engine's baseline, recording LRU recency and
     /// evicting the least-recently-used engine at the cap. The evicted engine
     /// is removed from both maps, so its next datagram is adopted as
-    /// first-seen (§8 bounded engine tracking).
+    /// first-seen.
     fn adopt_engine(&self, state: &mut ReplayState, engine_id: &[u8], baseline: EngineBaseline) {
         let key: Arc<[u8]> = Arc::from(engine_id);
         state.baselines.insert(Arc::clone(&key), baseline);

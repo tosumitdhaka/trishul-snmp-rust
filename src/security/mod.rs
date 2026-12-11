@@ -1,4 +1,4 @@
-//! SecurityModel enum and UnwrapOutcome
+//! SNMP security models ([`SecurityModel`]: community v1/v2c and v3 USM) and [`UnwrapOutcome`].
 
 pub mod community;
 #[cfg(feature = "v3")]

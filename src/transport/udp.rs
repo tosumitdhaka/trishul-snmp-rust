@@ -25,7 +25,7 @@ const SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 ///
 /// `open`/`close` are idempotent. `receive` applies its own deadline and
 /// reports `TransportError::Timeout` on expiry — dispatcher deadlines are
-/// built on top of that (tokio::time, not the Clock trait; §7).
+/// built on top of that via `tokio::time`.
 ///
 /// Methods return boxed futures so the trait stays `dyn`-compatible
 /// (`async fn` in traits is not object-safe).

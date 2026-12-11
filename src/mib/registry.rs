@@ -13,8 +13,8 @@ use crate::mib::model::{MibModuleRecord, MibNode, MibTypeRecord};
 use crate::types::oid::Oid;
 use crate::types::varbind::OidMatch;
 
-/// Value-rendering metadata for an object owning a binding OID
-///: the ordered label→number mapping for INTEGER/BITS
+/// Value-rendering metadata for an object owning a binding OID:
+/// the ordered label→number mapping for INTEGER/BITS
 /// inline constraints, the SMIv2 UNITS clause, and the SYNTAX name. All three
 /// are `None` when the source module did not provide them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,8 +76,7 @@ impl RegistryInner {
         &self.modules
     }
 
-    /// Resolves `MODULE::symbol` to the node's numeric OID
-    ///.
+    /// Resolves `MODULE::symbol` to the node's numeric OID.
     pub(crate) fn resolve_node_oid(
         &self,
         module: &str,
@@ -93,8 +92,7 @@ impl RegistryInner {
             })
     }
 
-    /// Returns an object or notification node by exact module/symbol
-    ///.
+    /// Returns an object or notification node by exact module/symbol.
     pub(crate) fn resolve_node(&self, module: &str, symbol: &str) -> Option<&MibNode> {
         let record = self.modules.get(module)?;
         record
@@ -103,8 +101,8 @@ impl RegistryInner {
             .or_else(|| record.notifications.get(symbol))
     }
 
-    /// Returns a type record from the local module or imported modules
-    ///. The first import that names `type_name` decides
+    /// Returns a type record from the local module or imported modules.
+    /// The first import that names `type_name` decides
     /// (a missing record there yields `None`, exactly like the reference).
     pub(crate) fn resolve_type(&self, module: &str, type_name: &str) -> Option<&MibTypeRecord> {
         let record = self.modules.get(module)?;
@@ -144,8 +142,7 @@ impl RegistryInner {
         )))
     }
 
-    /// Renders a numeric OID using the user-facing symbolic display policy
-    ///.
+    /// Renders a numeric OID using the user-facing symbolic display policy.
     pub(crate) fn display_symbolic(&self, oid: &Oid) -> Result<String, TranslationError> {
         let match_ = self.lookup_oid(oid)?;
         Ok(self.display_symbolic_from_match(&match_))
@@ -172,8 +169,8 @@ impl RegistryInner {
         match_.symbolic()
     }
 
-    /// Resolves value-rendering metadata for the object owning `oid`
-    ///. `None` when no object matches.
+    /// Resolves value-rendering metadata for the object owning `oid`.
+    /// `None` when no object matches.
     pub(crate) fn lookup_metadata(&self, oid: &Oid) -> Option<NodeValueMetadata> {
         let match_ = self.lookup_oid(oid).ok()?;
         let node = self.resolve_node(&match_.module, &match_.symbol)?;
@@ -184,8 +181,7 @@ impl RegistryInner {
         })
     }
 
-    /// Iterates object nodes, optionally filtered by module and object type
-    ///.
+    /// Iterates object nodes, optionally filtered by module and object type.
     pub(crate) fn iter_objects<'a>(
         &'a self,
         module: Option<&str>,
@@ -198,8 +194,7 @@ impl RegistryInner {
             .filter(move |node| type_filter.is_none_or(|filter| node.object_type == filter))
     }
 
-    /// Iterates notification nodes, optionally filtered by module
-    ///.
+    /// Iterates notification nodes, optionally filtered by module.
     pub(crate) fn iter_notifications<'a>(
         &'a self,
         module: Option<&str>,
@@ -210,8 +205,7 @@ impl RegistryInner {
             .flat_map(move |(_, record)| record.notifications.values())
     }
 
-    /// Case-insensitive substring search over node names and descriptions
-    ///.
+    /// Case-insensitive substring search over node names and descriptions.
     pub(crate) fn search(
         &self,
         query: &str,
@@ -255,8 +249,7 @@ impl RegistryInner {
         results
     }
 
-    /// Exact lookup through the sidecar accelerator first, then the node index
-    ///.
+    /// Exact lookup through the sidecar accelerator first, then the node index.
     fn lookup_exact(&self, oid: &Oid) -> Option<&MibNode> {
         if let Some(entry) = self.oid_index.get(oid) {
             return self.resolve_node(&entry.module, &entry.symbol);

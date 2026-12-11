@@ -40,7 +40,7 @@ impl SnmpVersion {
 /// Low-level SNMP v1/v2c message.
 ///
 /// The community is bytewise (`Vec<u8>`): there is no latin-1 fallback
-/// (locked decision, docs/architecture.md §1 and §8).
+/// Community strings are treated as raw bytes with no implicit latin-1 decoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnmpMessage {
     /// The message version.

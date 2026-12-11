@@ -57,8 +57,7 @@ pub fn render_walk(varbinds: &[VarBind], json_output: bool, numeric: bool) -> St
         .join("\n")
 }
 
-/// Renders a request identifier for trap-style CLI commands
-///.
+/// Renders a request identifier for trap-style CLI commands.
 #[must_use]
 pub fn render_request_id(request_id: i32, json_output: bool) -> String {
     if json_output {
@@ -68,8 +67,7 @@ pub fn render_request_id(request_id: i32, json_output: bool) -> String {
     format!("request_id={request_id}")
 }
 
-/// Renders the timestamp returned by an SNMPv1 trap send
-///.
+/// Renders the timestamp returned by an SNMPv1 trap send.
 #[must_use]
 pub fn render_v1_trap_timestamp(timestamp: u32, json_output: bool) -> String {
     if json_output {
@@ -205,8 +203,7 @@ fn member_binding_payload(binding: &NotificationMemberBinding) -> Value {
     })
 }
 
-/// The v1 Trap-PDU detail line, or `None` when no v1 field is present
-///.
+/// The v1 Trap-PDU detail line, or `None` when no v1 field is present.
 fn v1_trap_detail_line(event: &NotificationEvent) -> Option<String> {
     let v1 = event.v1.as_ref()?;
     Some(format!(

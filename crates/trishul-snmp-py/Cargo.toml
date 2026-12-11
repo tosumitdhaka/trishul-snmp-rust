@@ -2,7 +2,7 @@
 name = "trishul-snmp-py"
 version = "0.2.3"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 description = "Python (PyO3) bindings for trishul-snmp — native Rust async SNMP toolkit"
 repository = "https://github.com/tosumitdhaka/trishul-snmp-rust"
 publish = false

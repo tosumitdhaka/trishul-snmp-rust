@@ -1,4 +1,8 @@
-//! UsmModel facade: wrap/unwrap/prepare, recovery
+//! SNMPv3 User-based Security Model (RFC 3414 / RFC 7860).
+//!
+//! Provides [`UsmUser`], [`V3Config`] (including RFC 3413 proxy
+//! `context_engine_id`), bounded shared [`UsmKeyCache`] and [`EngineCache`],
+//! engine discovery, and `usmStatsNotInTimeWindows` recovery.
 
 pub mod auth;
 pub mod engine;
@@ -50,11 +54,9 @@ const MAX_ENGINE_BOOTS: u32 = 2_147_483_647;
 const TIME_WINDOW_SECONDS: u32 = 150;
 
 /// An auth key: either a passphrase to localize (RFC 3414 §2.6) or an
-/// already-localized key of exactly the protocol's digest length
-///.
+/// already-localized key of exactly the protocol's digest length.
 ///
-/// `Debug` is redacted — key material never appears in formatted output
-/// (review NIT 9; see docs/architecture.md §8).
+/// `Debug` is redacted — key material never appears in formatted output.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthKey {
     /// Passphrase; localized at message time (cached per engine).
@@ -813,8 +815,7 @@ impl UsmModel {
 
     // ── listener/offline decode support (← notify/v3.py helpers) ─────────────
 
-    /// The truncated-HMAC tag length for the configured auth protocol
-    ///.
+    /// The truncated-HMAC tag length for the configured auth protocol.
     #[must_use]
     pub fn auth_tag_len(&self) -> usize {
         auth_tag_length(self.user.auth_protocol())
@@ -840,8 +841,8 @@ impl UsmModel {
         compiled.auth.verify(data, offset, received_tag)
     }
 
-    /// Decrypts an inbound encryptedPDU for the message's authoritative engine
-    ///. Negative boots/time on the
+    /// Decrypts an inbound encryptedPDU for the message's authoritative engine.
+    /// Negative boots/time on the
     /// wire clamp to 0, matching `unwrap_message`.
     pub fn decrypt_scoped_pdu(
         &self,
@@ -950,8 +951,7 @@ impl UsmModel {
     // ── engine discovery ──────────────────────────────────────────────────
 
     /// Performs RFC 3414 engine discovery: sends a noAuthNoPriv probe with an
-    /// empty engine_id and parses the REPORT response
-    ///.
+    /// empty engine_id and parses the REPORT response.
     ///
     /// The probe is built under the lock, which is released before awaiting
     /// the dispatcher (module rule).
