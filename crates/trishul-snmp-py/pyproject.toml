@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "trishul-snmp-rs"
 version = "0.2.0"
 description = "Native Rust SNMPv1/v2c/v3-USM engine for Python powered by trishul-snmp and PyO3"
-readme = "../../README.md"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT OR Apache-2.0" }
 authors = [{ name = "Sumit Dhaka" }]

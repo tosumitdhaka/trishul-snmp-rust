@@ -114,6 +114,8 @@ jobs:
       - run: cargo clippy --manifest-path crates/trishul-snmp-py/Cargo.toml -- -D warnings
       - name: Build and test Python bindings
         run: |
+          python -m venv .venv
+          . .venv/bin/activate
           python -m pip install --upgrade pip maturin pytest
           maturin develop --manifest-path crates/trishul-snmp-py/Cargo.toml --release
           pytest -v crates/trishul-snmp-py/tests
@@ -121,6 +123,9 @@ jobs:
   security:
     name: Security Audit & Deny
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2

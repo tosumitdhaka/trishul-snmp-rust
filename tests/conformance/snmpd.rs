@@ -110,19 +110,20 @@ const V3_PRIV_PORT: u16 = 1174;
 /// probe detects an externally-held port; snmpd does NOT exit when its bind
 /// fails, so probing is the only reliable signal.
 fn v3_effective_port(preferred: u16) -> u16 {
-    if std::net::UdpSocket::bind(("127.0.0.1", preferred)).is_ok() {
-        preferred
-    } else {
+    if preferred != 0 {
+        if let Ok(sock) = std::net::UdpSocket::bind(("127.0.0.1", preferred)) {
+            return sock.local_addr().expect("probe has an address").port();
+        }
         eprintln!(
             "conformance: v3 port {preferred} is held by another process; \
              respawning on an OS-assigned port"
         );
-        std::net::UdpSocket::bind("127.0.0.1:0")
-            .expect("bind ephemeral probe")
-            .local_addr()
-            .expect("probe has an address")
-            .port()
     }
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .expect("bind ephemeral probe")
+        .local_addr()
+        .expect("probe has an address")
+        .port()
 }
 
 /// Spawns a snmpd with `conf`; returns the child plus the working directory.
@@ -785,7 +786,7 @@ async fn conformance_responder_real_snmpget_missing_oid() {
             "-r",
             "0",
             &target,
-            "1.3.6.1.2.1.1.1.99",
+            "1.3.6.1.2.1.99.0",
         ],
     )
     .await;
