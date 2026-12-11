@@ -329,6 +329,12 @@ impl<'de> serde::Deserialize<'de> for Oid {
                 let mut len = 0usize;
                 let mut heap: Option<Vec<u32>> = None;
                 while let Some(arc) = seq.next_element::<u32>()? {
+                    let current_len = heap.as_ref().map_or(len, Vec::len);
+                    if current_len >= MAX_OID_ARCS {
+                        return Err(serde::de::Error::custom(format!(
+                            "OBJECT IDENTIFIER exceeds maximum of {MAX_OID_ARCS} arcs"
+                        )));
+                    }
                     if let Some(vec) = heap.as_mut() {
                         vec.push(arc);
                     } else if len < INLINE_ARCS {
@@ -341,13 +347,19 @@ impl<'de> serde::Deserialize<'de> for Oid {
                         heap = Some(vec);
                     }
                 }
-                Ok(match heap {
-                    Some(vec) => Oid(OidStorage::Heap(vec.into_boxed_slice())),
-                    None => Oid(OidStorage::Inline {
-                        len: len as u8,
-                        arcs: inline,
-                    }),
-                })
+                match heap {
+                    Some(vec) => {
+                        validate_arcs(&vec).map_err(serde::de::Error::custom)?;
+                        Ok(Oid(OidStorage::Heap(vec.into_boxed_slice())))
+                    }
+                    None => {
+                        validate_arcs(&inline[..len]).map_err(serde::de::Error::custom)?;
+                        Ok(Oid(OidStorage::Inline {
+                            len: len as u8,
+                            arcs: inline,
+                        }))
+                    }
+                }
             }
         }
 

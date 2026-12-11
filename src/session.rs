@@ -231,8 +231,11 @@ impl SnmpSession {
         )?
         .with_retry_policy(config.retry_policy);
         client.open().await.map_err(Error::Transport)?;
-        if !config.skip_prepare {
-            config.security.prepare(&dispatcher).await?;
+        if !config.skip_prepare
+            && let Err(err) = config.security.prepare(&dispatcher).await
+        {
+            let _ = client.close().await;
+            return Err(err);
         }
         Ok(Self {
             #[cfg(feature = "mib")]
@@ -260,8 +263,11 @@ impl SnmpSession {
         )?
         .with_retry_policy(config.retry_policy);
         client.open().await.map_err(Error::Transport)?;
-        if !config.skip_prepare {
-            config.security.prepare(&dispatcher).await?;
+        if !config.skip_prepare
+            && let Err(err) = config.security.prepare(&dispatcher).await
+        {
+            let _ = client.close().await;
+            return Err(err);
         }
         Ok(Self {
             #[cfg(feature = "mib")]
@@ -318,8 +324,10 @@ impl SnmpSession {
         self.security.rediscover_engine(&self.dispatcher).await
     }
 
-    /// Closes the session.
-    pub async fn close(&self) {}
+    /// Closes the session and releases its underlying transport resources.
+    pub async fn close(&self) {
+        let _ = self.client.close().await;
+    }
 
     /// Resolves a single target against the session's MIB bundle (if loaded).
     pub(crate) fn resolve_target(&self, target: &Target) -> Result<Oid, Error> {

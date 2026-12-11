@@ -178,7 +178,8 @@ pub(crate) fn decode_oid_content(content: &[u8]) -> Result<Oid, ProtocolError> {
             inline[len] = arc32;
             len += 1;
         } else {
-            let mut vec = Vec::with_capacity(INLINE_ARCS + content.len() - offset);
+            let mut vec =
+                Vec::with_capacity((INLINE_ARCS + content.len() - offset).min(MAX_OID_ARCS));
             vec.extend_from_slice(&inline);
             vec.push(arc32);
             heap = Some(vec);

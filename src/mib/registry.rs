@@ -219,6 +219,9 @@ impl RegistryInner {
         type_filter: Option<&str>,
         limit: usize,
     ) -> Vec<&MibNode> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let needle = query.to_lowercase();
         let mut results = Vec::new();
         for (mod_name, record) in &self.modules {

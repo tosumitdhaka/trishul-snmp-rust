@@ -199,8 +199,8 @@ impl<'a> WalkStream<'a> {
                 }
                 if self.allow_non_increasing {
                     let seen = self.seen.as_mut().expect("seen set initialized");
-                    if !progressed && varbind.oid == self.current && !seen.contains(&varbind.oid) {
-                        // Agent echoed the starting root before advancing.
+                    if !progressed && varbind.oid == self.current {
+                        // Agent echoed the current cursor OID before advancing.
                         continue;
                     }
                     if seen.contains(&varbind.oid) {

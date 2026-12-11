@@ -51,54 +51,7 @@ pub struct SnmpMessage {
     pub pdu: Pdu,
 }
 
-/// Encodes a v1/v2c message by borrowing `community` and `pdu` into a single
-/// `BerWriter` buffer with zero intermediate clones.
-pub fn encode_message_parts(
-    version: SnmpVersion,
-    community: &[u8],
-    pdu: &Pdu,
-) -> Result<Vec<u8>, ProtocolError> {
-    if version == SnmpVersion::V3 {
-        // v3 messages use the codec::v3 envelope; SnmpMessage is v1/v2c only.
-        return Err(ProtocolError::new(
-            "SNMPv3 messages use the codec::v3 envelope, not SnmpMessage",
-        ));
-    }
-    let mut writer = BerWriter::with_capacity(64 + community.len() + pdu.varbinds().len() * 32);
-    writer.write_tlv_with(TAG_SEQUENCE, |w| {
-        write_signed_tlv(w, TAG_INTEGER, version.to_wire())?;
-        w.write_tlv(TAG_OCTET_STRING, community)?;
-        write_pdu(w, pdu)
-    })?;
-    Ok(writer.into_vec())
-}
-
-/// Encodes a v1/v2c message to BER bytes.
-pub fn encode_message(message: &SnmpMessage) -> Result<Vec<u8>, ProtocolError> {
-    encode_message_parts(message.version, &message.community, &message.pdu)
-}
-
-/// Decodes a BER-encoded v1/v2c message using a single-pass zero-copy slice
-/// decoder with trailing-content rejection.
-pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
-    let content = expect_tlv_exact(data, TAG_SEQUENCE, "SNMP message SEQUENCE")?;
-
-    let (ver_bytes, offset) = expect_tlv(content, 0, TAG_INTEGER, "INTEGER")?;
-    let raw_version = decode_signed_content(ver_bytes)?;
-    let version = match raw_version {
-        0 => SnmpVersion::V1,
-        1 => SnmpVersion::V2c,
-        other => {
-            return Err(ProtocolError::new(format!(
-                "Unsupported SNMP version {other}"
-            )));
-        }
-    };
-
-    let (community_bytes, offset) = expect_tlv(content, offset, TAG_OCTET_STRING, "OCTET STRING")?;
-    let (pdu, offset) = decode_pdu_at(content, offset)?;
-    expect_end(content, offset)?;
-
+fn validate_v1_v2c_message(version: SnmpVersion, pdu: &Pdu) -> Result<(), ProtocolError> {
     match version {
         SnmpVersion::V1 => {
             if matches!(
@@ -137,6 +90,59 @@ pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
         }
         SnmpVersion::V3 => {}
     }
+    Ok(())
+}
+
+/// Encodes a v1/v2c message by borrowing `community` and `pdu` into a single
+/// `BerWriter` buffer with zero intermediate clones.
+pub fn encode_message_parts(
+    version: SnmpVersion,
+    community: &[u8],
+    pdu: &Pdu,
+) -> Result<Vec<u8>, ProtocolError> {
+    if version == SnmpVersion::V3 {
+        // v3 messages use the codec::v3 envelope; SnmpMessage is v1/v2c only.
+        return Err(ProtocolError::new(
+            "SNMPv3 messages use the codec::v3 envelope, not SnmpMessage",
+        ));
+    }
+    validate_v1_v2c_message(version, pdu)?;
+    let mut writer = BerWriter::with_capacity(64 + community.len() + pdu.varbinds().len() * 32);
+    writer.write_tlv_with(TAG_SEQUENCE, |w| {
+        write_signed_tlv(w, TAG_INTEGER, version.to_wire())?;
+        w.write_tlv(TAG_OCTET_STRING, community)?;
+        write_pdu(w, pdu)
+    })?;
+    Ok(writer.into_vec())
+}
+
+/// Encodes a v1/v2c message to BER bytes.
+pub fn encode_message(message: &SnmpMessage) -> Result<Vec<u8>, ProtocolError> {
+    encode_message_parts(message.version, &message.community, &message.pdu)
+}
+
+/// Decodes a BER-encoded v1/v2c message using a single-pass zero-copy slice
+/// decoder with trailing-content rejection.
+pub fn decode_message(data: &[u8]) -> Result<SnmpMessage, ProtocolError> {
+    let content = expect_tlv_exact(data, TAG_SEQUENCE, "SNMP message SEQUENCE")?;
+
+    let (ver_bytes, offset) = expect_tlv(content, 0, TAG_INTEGER, "INTEGER")?;
+    let raw_version = decode_signed_content(ver_bytes)?;
+    let version = match raw_version {
+        0 => SnmpVersion::V1,
+        1 => SnmpVersion::V2c,
+        other => {
+            return Err(ProtocolError::new(format!(
+                "Unsupported SNMP version {other}"
+            )));
+        }
+    };
+
+    let (community_bytes, offset) = expect_tlv(content, offset, TAG_OCTET_STRING, "OCTET STRING")?;
+    let (pdu, offset) = decode_pdu_at(content, offset)?;
+    expect_end(content, offset)?;
+
+    validate_v1_v2c_message(version, &pdu)?;
 
     Ok(SnmpMessage {
         version,

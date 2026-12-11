@@ -755,9 +755,12 @@ impl UsmModel {
         if actual_auth {
             let mut state = self.state.lock_unpoisoned();
             let now = self.clock.monotonic();
-            if !state.peer_engine_id.is_empty() && inbound_boots == state.peer_engine_boots {
-                let expected_time = state.current_engine_time(now);
-                if inbound_time.abs_diff(expected_time) > TIME_WINDOW_SECONDS {
+            let (expected_boots, expected_time) = state.current_engine_boots_and_time(now);
+            if !state.peer_engine_id.is_empty() && inbound_boots == expected_boots {
+                // RFC 3414 §3.2.7b: reject only when authoritative engine time
+                // is more than 150s behind our local estimate; if ahead, accept
+                // and advance our local engineTime estimate.
+                if expected_time.saturating_sub(inbound_time) > TIME_WINDOW_SECONDS {
                     return UnwrapOutcome::NotForUs;
                 }
                 if inbound_time > expected_time {
@@ -774,7 +777,7 @@ impl UsmModel {
                         now,
                     );
                 }
-            } else if state.peer_engine_id.is_empty() || inbound_boots > state.peer_engine_boots {
+            } else if state.peer_engine_id.is_empty() || inbound_boots > expected_boots {
                 state.adopt_engine_state(
                     view.usm_params.engine_id.clone(),
                     inbound_boots,
@@ -1098,10 +1101,11 @@ impl UsmModel {
                 "SNMPv3 USM engine discovery has not completed; cannot wrap request",
             )));
         }
+        let (engine_boots, engine_time) = state.current_engine_boots_and_time(now);
         Ok(UsmLocalEngine {
             engine_id: state.peer_engine_id.clone(),
-            engine_boots: state.peer_engine_boots,
-            engine_time: state.current_engine_time(now),
+            engine_boots,
+            engine_time,
         })
     }
 
@@ -1122,6 +1126,9 @@ impl UsmModel {
             return Ok(false);
         }
         let engine_id = view.usm_params.engine_id.clone();
+        if !(5..=32).contains(&engine_id.len()) {
+            return Ok(false);
+        }
         let engine_boots = u32::try_from(view.usm_params.engine_boots).map_err(|_| {
             Error::Protocol(ProtocolError::new(format!(
                 "negative engine_boots in REPORT: {}",
@@ -1237,9 +1244,12 @@ impl UsmModel {
             )));
         }
         match &self.user.priv_key {
-            PrivKey::Localized(key) => {
-                privacy::adapt_localized_key(key, protocol, self.user.auth_protocol())
-            }
+            PrivKey::Localized(key) => privacy::adapt_localized_key_for_engine(
+                key,
+                engine_id,
+                protocol,
+                self.user.auth_protocol(),
+            ),
             PrivKey::Passphrase(passphrase) => {
                 if passphrase.is_empty() {
                     return Err(Error::Protocol(ProtocolError::new(format!(

@@ -172,10 +172,10 @@ pub struct LocalEngineArgs {
     #[arg(long)]
     pub local_engine_id: Option<String>,
     /// SNMPv3 sender local engineBoots
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub local_engine_boots: Option<i64>,
     /// SNMPv3 sender local engineTime
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub local_engine_time: Option<i64>,
 }
 
@@ -187,9 +187,9 @@ pub struct LocalEngineArgs {
 pub struct HiddenLocalEngineArgs {
     #[arg(long, hide = true)]
     pub local_engine_id: Option<String>,
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, allow_hyphen_values = true)]
     pub local_engine_boots: Option<i64>,
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, allow_hyphen_values = true)]
     pub local_engine_time: Option<i64>,
 }
 

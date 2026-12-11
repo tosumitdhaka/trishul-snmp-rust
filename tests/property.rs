@@ -438,14 +438,14 @@ proptest! {
                 | SnmpValue::NoSuchInstance
                 | SnmpValue::EndOfMibView
         );
-        let encoded = trishul_snmp::codec::message::encode_message(&msg).unwrap();
         if is_v1_forbidden {
-            prop_assert!(decode_message(&encoded).is_err());
+            prop_assert!(trishul_snmp::codec::message::encode_message(&msg).is_err());
         } else {
+            let encoded = trishul_snmp::codec::message::encode_message(&msg).unwrap();
             prop_assert_eq!(decode_message(&encoded).unwrap(), msg);
-        }
-        for cut in 0..encoded.len() {
-            prop_assert!(decode_message(&encoded[..cut]).is_err());
+            for cut in 0..encoded.len() {
+                prop_assert!(decode_message(&encoded[..cut]).is_err());
+            }
         }
     }
 

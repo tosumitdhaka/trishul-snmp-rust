@@ -254,12 +254,60 @@ pub fn adapt_localized_key(
         )));
     }
     Ok(match protocol {
-        PrivProtocol::Aes128 => Zeroizing::new(key[..key.len().min(16)].to_vec()),
-        PrivProtocol::Aes192 | PrivProtocol::Aes256 | PrivProtocol::Des3Ede => {
+        PrivProtocol::Aes128 => {
+            if key.len() < 16 {
+                return Err(Error::Protocol(ProtocolError::new(format!(
+                    "Localized AES-128 privacy key must be at least 16 octets, got {}",
+                    key.len()
+                ))));
+            }
+            Zeroizing::new(key[..16].to_vec())
+        }
+        PrivProtocol::Aes192 | PrivProtocol::Aes256 => {
             extend_localized_key_checked(key, priv_key_length(protocol)?, auth)?
+        }
+        PrivProtocol::Des3Ede => {
+            if key.len() < 32 {
+                return Err(Error::Protocol(ProtocolError::new(format!(
+                    "Localized 3DES-EDE privacy key must be at least 32 octets without engine_id, got {}",
+                    key.len()
+                ))));
+            }
+            Zeroizing::new(key[..32].to_vec())
         }
         PrivProtocol::None => Zeroizing::new(Vec::new()),
     })
+}
+
+/// Adapts an already-localized privacy key for a specific `engine_id`, applying
+/// draft-reeder key extension (`Kul || localize(password_to_ku(Kul), engine_id)`)
+/// for 3DES-EDE keys shorter than 32 octets.
+pub(crate) fn adapt_localized_key_for_engine(
+    key: &[u8],
+    engine_id: &[u8],
+    protocol: PrivProtocol,
+    auth: AuthProtocol,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if protocol == PrivProtocol::Des3Ede && key.len() < 32 {
+        if !auth_enabled(auth) {
+            return Err(Error::Protocol(ProtocolError::new(
+                "Cannot derive priv key without an auth protocol",
+            )));
+        }
+        if key.is_empty() {
+            return Err(Error::Protocol(ProtocolError::new(
+                "Localized privacy key cannot be empty",
+            )));
+        }
+        let ku_prime = password_to_ku(key, auth);
+        let kul_prime = localize_ku(&ku_prime, engine_id, auth);
+        let mut extended = Zeroizing::new(Vec::with_capacity(32));
+        extended.extend_from_slice(key);
+        extended.extend_from_slice(&kul_prime);
+        extended.truncate(32);
+        return Ok(extended);
+    }
+    adapt_localized_key(key, protocol, auth)
 }
 
 /// Derives the localized privacy key from a precomputed `Ku` and `engine_id`.
@@ -553,10 +601,10 @@ pub fn encrypt_for_protocol(
             priv_key_length(protocol)?,
         ),
         PrivProtocol::Des3Ede => {
-            let material: [u8; 32] = key.try_into().map_err(|_| {
+            let material: &[u8; 32] = key.try_into().map_err(|_| {
                 Error::Protocol(ProtocolError::new("3DES-EDE privacy key must be 32 octets"))
             })?;
-            tripledes_encrypt(&material, plaintext, salt)
+            tripledes_encrypt(material, plaintext, salt)
         }
         PrivProtocol::None => Err(Error::Protocol(ProtocolError::new(
             "no privacy protocol configured",
@@ -591,10 +639,10 @@ pub fn decrypt_for_protocol(
             priv_key_length(protocol)?,
         ),
         PrivProtocol::Des3Ede => {
-            let material: [u8; 32] = key.try_into().map_err(|_| {
+            let material: &[u8; 32] = key.try_into().map_err(|_| {
                 Error::Protocol(ProtocolError::new("3DES-EDE privacy key must be 32 octets"))
             })?;
-            tripledes_decrypt(&material, ciphertext, &salt)
+            tripledes_decrypt(material, ciphertext, &salt)
         }
         PrivProtocol::None => Err(Error::Protocol(ProtocolError::new(
             "no privacy protocol configured",

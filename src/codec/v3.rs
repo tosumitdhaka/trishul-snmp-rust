@@ -265,6 +265,11 @@ pub fn encode_scoped_pdu(
     context_name: &[u8],
     pdu: &Pdu,
 ) -> Result<Vec<u8>, ProtocolError> {
+    if pdu.kind() == crate::codec::pdu::PduKind::Trap {
+        return Err(ProtocolError::new(
+            "SNMPv1 Trap-PDU (0xA4) is not valid in SNMPv3",
+        ));
+    }
     let mut writer = BerWriter::with_capacity(
         32 + engine_id.len() + context_name.len() + pdu.varbinds().len() * 32,
     );
@@ -287,6 +292,11 @@ pub fn decode_scoped_pdu(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Pdu), Protoco
     let context_name = decode_octet_bytes(content, &mut offset)?;
     let (pdu, pdu_end) = decode_pdu_at(content, offset)?;
     expect_end(content, pdu_end)?;
+    if pdu.kind() == crate::codec::pdu::PduKind::Trap {
+        return Err(ProtocolError::new(
+            "SNMPv1 Trap-PDU (0xA4) is not valid in SNMPv3",
+        ));
+    }
     Ok((engine_id, context_name, pdu))
 }
 

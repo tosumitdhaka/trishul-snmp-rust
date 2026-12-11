@@ -62,7 +62,7 @@ pub use crate::responder::sources::{
 /// The responder's default GETBULK repetition cap.
 const DEFAULT_MAX_BULK_REPETITIONS: u32 = 1000;
 /// The responder's default maximum encoded response size.
-const DEFAULT_MAX_RESPONSE_BYTES: usize = 65535;
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 65507;
 /// The RFC 3414 §3.2 step-8 time-window half-width: a request's
 /// msgAuthoritativeEngineTime must be within ±150 s of the local
 /// snmpEngineTime (the listener's replay window, notify/replay.rs:14).
@@ -464,11 +464,16 @@ impl SnmpResponder {
                         run_isolated_with_panic("responder", || Ok(self.handle_datagram(&datagram)));
                     match outcome {
                         Ok(DatagramOutcome::Respond(bytes)) => {
-                            self.server
-                                .sendto(&bytes, datagram.source_address)
-                                .await
-                                .map_err(Error::Transport)?;
-                            handled += 1;
+                            match self.server.sendto(&bytes, datagram.source_address).await {
+                                Ok(()) => handled += 1,
+                                Err(err) => {
+                                    crate::log::warn!(
+                                        "responder: dropping reply to {} after sendto failure: {}",
+                                        datagram.source_address,
+                                        err
+                                    );
+                                }
+                            }
                         }
                         Ok(DatagramOutcome::Dropped) => {}
                         Err(error) => {
@@ -532,7 +537,8 @@ impl SnmpResponder {
             return DatagramOutcome::Dropped;
         }
         let v1 = message.version == SnmpVersion::V1;
-        let response_pdu = match self.build_response_pdu(&message.pdu, v1) {
+        let response_pdu = match self.build_response_pdu(&message.pdu, v1, self.max_response_bytes)
+        {
             Some(pdu) => pdu,
             None => return DatagramOutcome::Dropped,
         };
@@ -641,13 +647,13 @@ impl SnmpResponder {
             }
             return DatagramOutcome::Dropped;
         }
-        let response_pdu = match self.build_response_pdu(&pdu, false) {
-            Some(pdu) => pdu,
-            None => return DatagramOutcome::Dropped,
-        };
         let effective_max_bytes = usize::try_from(decoded.view.msg_max_size)
             .map(|peer_max| self.max_response_bytes.min(peer_max))
             .unwrap_or(self.max_response_bytes);
+        let response_pdu = match self.build_response_pdu(&pdu, false, effective_max_bytes) {
+            Some(pdu) => pdu,
+            None => return DatagramOutcome::Dropped,
+        };
         let encoded = self.encode_response(pdu.kind(), response_pdu, effective_max_bytes, |pdu| {
             encode_v3_response(
                 &V3ResponseContext {
@@ -674,7 +680,7 @@ impl SnmpResponder {
     /// responder does not answer. `v1` selects RFC 1157
     /// semantics: `noSuchName` instead of v2 exception values, `readOnly`
     /// instead of `notWritable`.
-    fn build_response_pdu(&self, request_pdu: &Pdu, v1: bool) -> Option<Pdu> {
+    fn build_response_pdu(&self, request_pdu: &Pdu, v1: bool, max_bytes: usize) -> Option<Pdu> {
         let req_varbinds = request_pdu.varbinds();
         let (varbinds, error_status, error_index) = match request_pdu.kind() {
             PduKind::GetRequest => {
@@ -716,6 +722,7 @@ impl SnmpResponder {
                     req_varbinds,
                     request_pdu.non_repeaters(),
                     request_pdu.max_repetitions(),
+                    max_bytes,
                 );
                 (varbinds, 0, 0)
             }
@@ -779,43 +786,75 @@ impl SnmpResponder {
         request_varbinds: &[VarBind],
         non_repeaters: u32,
         max_repetitions: u32,
+        max_bytes: usize,
     ) -> Vec<VarBind> {
         let max_repetitions = max_repetitions.min(self.max_bulk_repetitions);
         let request_oids: Vec<Oid> = request_varbinds.iter().map(|v| v.oid.clone()).collect();
         let split = (non_repeaters as usize).min(request_oids.len());
-        let mut response_varbinds: Vec<VarBind> = request_oids[..split]
-            .iter()
-            .map(|oid| self.lookup_next_varbind(oid))
-            .collect();
+        // Bound total varbinds and estimated BER bytes so a single GETBULK with
+        // many repeaters and large max_repetitions cannot allocate hundreds of MB.
+        // Every BER VarBind requires at least ~8 bytes on the wire.
+        let max_total_varbinds = (max_bytes / 8).max(1);
+        let soft_byte_budget = max_bytes.saturating_add(max_bytes / 4);
+        let mut estimated_bytes = 64usize;
+
+        let mut response_varbinds: Vec<VarBind> = Vec::with_capacity(split.min(max_total_varbinds));
+        for oid in &request_oids[..split] {
+            if response_varbinds.len() >= max_total_varbinds || estimated_bytes > soft_byte_budget {
+                break;
+            }
+            let vb = self.lookup_next_varbind(oid);
+            estimated_bytes = estimated_bytes.saturating_add(estimate_varbind_ber_len(&vb));
+            response_varbinds.push(vb);
+        }
+
         let repeaters = &request_oids[split..];
         let reps = max_repetitions as usize;
-        if repeaters.is_empty() || reps == 0 {
+        let remaining_budget = max_total_varbinds.saturating_sub(response_varbinds.len());
+        if repeaters.is_empty()
+            || reps == 0
+            || remaining_budget == 0
+            || estimated_bytes > soft_byte_budget
+        {
             return response_varbinds;
         }
-        // Fetch up to `reps` entries per repeater column in one source call
+
+        let active_repeaters = &repeaters[..repeaters.len().min(remaining_budget)];
+        let effective_reps = reps.min(remaining_budget.div_ceil(active_repeaters.len()));
+        // Fetch up to `effective_reps` entries per repeater column in one source call
         // (1 RwLock + 1 BTreeMap::range per column), then interleave in
         // repetition-major order per RFC 3416 §4.2.3.
-        let mut columns: Vec<Vec<(Oid, SnmpValue)>> = Vec::with_capacity(repeaters.len());
+        let mut columns: Vec<Vec<(Oid, SnmpValue)>> = Vec::with_capacity(active_repeaters.len());
         let mut max_found = 0usize;
-        for oid in repeaters {
-            let mut col = Vec::with_capacity(reps);
-            self.source.lookup_next_many(oid, reps, &mut col);
+        for oid in active_repeaters {
+            let mut col = Vec::with_capacity(effective_reps.min(64));
+            self.source.lookup_next_many(oid, effective_reps, &mut col);
             max_found = max_found.max(col.len());
             columns.push(col);
         }
-        let rows = reps.min(max_found + 1);
-        response_varbinds.reserve(rows * repeaters.len());
-        for row in 0..rows {
+        let rows = effective_reps.min(max_found + 1);
+        let planned = rows
+            .saturating_mul(active_repeaters.len())
+            .min(remaining_budget);
+        response_varbinds.reserve(planned);
+        'rows: for row in 0..rows {
             for (col_idx, col) in columns.iter().enumerate() {
-                if let Some((oid, val)) = col.get(row) {
-                    response_varbinds.push(VarBind::new(oid.clone(), val.clone()));
+                if response_varbinds.len() >= max_total_varbinds
+                    || estimated_bytes > soft_byte_budget
+                {
+                    break 'rows;
+                }
+                let vb = if let Some((oid, val)) = col.get(row) {
+                    VarBind::new(oid.clone(), val.clone())
                 } else {
                     let end_oid = col
                         .last()
                         .map(|(oid, _)| oid.clone())
-                        .unwrap_or_else(|| repeaters[col_idx].clone());
-                    response_varbinds.push(VarBind::new(end_oid, SnmpValue::EndOfMibView));
-                }
+                        .unwrap_or_else(|| active_repeaters[col_idx].clone());
+                    VarBind::new(end_oid, SnmpValue::EndOfMibView)
+                };
+                estimated_bytes = estimated_bytes.saturating_add(estimate_varbind_ber_len(&vb));
+                response_varbinds.push(vb);
             }
         }
         response_varbinds
@@ -854,8 +893,15 @@ impl SnmpResponder {
         let mut pdu = response;
         loop {
             if pdu.varbinds().is_empty() {
-                // An empty PDU is the smallest valid truncation.
-                return encode(&pdu);
+                // An empty PDU is the smallest valid truncation; still verify
+                // it fits within `max_bytes`.
+                let empty_encoded = encode(&pdu)?;
+                if empty_encoded.len() <= max_bytes {
+                    return Ok(empty_encoded);
+                }
+                return Err(Error::Protocol(crate::error::ProtocolError::new(
+                    "empty GETBULK response exceeds max_response_bytes",
+                )));
             }
             let keep = pdu.varbinds().len() / 2;
             pdu.varbinds_mut().truncate(keep);
@@ -865,6 +911,25 @@ impl SnmpResponder {
             }
         }
     }
+}
+
+fn estimate_varbind_ber_len(vb: &VarBind) -> usize {
+    let oid_len = vb.oid.arcs().len().saturating_add(3);
+    let val_len = match &vb.value {
+        SnmpValue::OctetString(b) | SnmpValue::Opaque(b) => b.len().saturating_add(4),
+        SnmpValue::ObjectIdentifier(o) => o.arcs().len().saturating_add(3),
+        SnmpValue::Null
+        | SnmpValue::NoSuchObject
+        | SnmpValue::NoSuchInstance
+        | SnmpValue::EndOfMibView => 2,
+        SnmpValue::IpAddress(_) => 6,
+        SnmpValue::Integer(_)
+        | SnmpValue::Counter32(_)
+        | SnmpValue::Gauge32(_)
+        | SnmpValue::TimeTicks(_) => 6,
+        SnmpValue::Counter64(_) => 10,
+    };
+    4usize.saturating_add(oid_len).saturating_add(val_len)
 }
 
 impl Drop for SnmpResponder {

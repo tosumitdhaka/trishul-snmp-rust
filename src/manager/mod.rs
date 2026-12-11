@@ -378,6 +378,8 @@ impl Manager {
                         .error_index
                         .saturating_add(u32::try_from(accumulated.len()).unwrap_or(u32::MAX));
                 }
+                accumulated.extend(resp.varbinds);
+                resp.varbinds = accumulated;
                 return Ok(resp);
             }
             accumulated.extend(resp.varbinds);

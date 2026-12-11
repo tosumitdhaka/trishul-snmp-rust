@@ -805,40 +805,42 @@ fn handle_v3_datagram(
             );
             return Ok(V3Outcome::Dropped);
         }
-        let boots_ok = u32::try_from(params.engine_boots).ok().is_some_and(|b| {
-            b < MAX_ENGINE_TIME
-                && effective_engine.engine_boots < MAX_ENGINE_TIME
-                && b == effective_engine.engine_boots
-        });
-        let time_ok = u32::try_from(params.engine_time)
-            .ok()
-            .is_some_and(|t| t.abs_diff(current_engine_time) <= 150);
-        if !(boots_ok && time_ok) {
-            if envelope.view.msg_flags & MSG_FLAG_REPORTABLE != 0 {
-                let count = ctx.counters.next_not_in_time_windows();
-                return match encode_not_in_time_windows_report(
-                    &V3ResponseContext {
-                        view: &envelope.view,
-                        context_engine_id: &envelope.context_engine_id,
-                        context_name: &envelope.context_name,
-                    },
-                    envelope.pdu.request_id(),
-                    &ctx.user,
-                    effective_engine,
-                    &ctx.codec,
-                    Some(current_engine_time),
-                    count,
-                ) {
-                    Ok(report) => Ok(V3Outcome::Reply { reply: report }),
-                    Err(_) => Ok(V3Outcome::Dropped),
-                };
+        if auth_enabled(ctx.user.auth_protocol()) {
+            let boots_ok = u32::try_from(params.engine_boots).ok().is_some_and(|b| {
+                b < MAX_ENGINE_TIME
+                    && effective_engine.engine_boots < MAX_ENGINE_TIME
+                    && b == effective_engine.engine_boots
+            });
+            let time_ok = u32::try_from(params.engine_time)
+                .ok()
+                .is_some_and(|t| t.abs_diff(current_engine_time) <= 150);
+            if !(boots_ok && time_ok) {
+                if envelope.view.msg_flags & MSG_FLAG_REPORTABLE != 0 {
+                    let count = ctx.counters.next_not_in_time_windows();
+                    return match encode_not_in_time_windows_report(
+                        &V3ResponseContext {
+                            view: &envelope.view,
+                            context_engine_id: &envelope.context_engine_id,
+                            context_name: &envelope.context_name,
+                        },
+                        envelope.pdu.request_id(),
+                        &ctx.user,
+                        effective_engine,
+                        &ctx.codec,
+                        Some(current_engine_time),
+                        count,
+                    ) {
+                        Ok(report) => Ok(V3Outcome::Reply { reply: report }),
+                        Err(_) => Ok(V3Outcome::Dropped),
+                    };
+                }
+                ctx.tracker.record(
+                    DropReason::OutsideTimeWindow,
+                    datagram.source_address,
+                    &datagram.data,
+                );
+                return Ok(V3Outcome::Dropped);
             }
-            ctx.tracker.record(
-                DropReason::OutsideTimeWindow,
-                datagram.source_address,
-                &datagram.data,
-            );
-            return Ok(V3Outcome::Dropped);
         }
         Some(encode_inform_response(
             &envelope,

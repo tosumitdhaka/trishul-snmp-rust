@@ -415,10 +415,13 @@ pub fn resolve_oid_target(target: &str, bundle: Option<&MibBundle>) -> Result<Oi
 ///.
 pub fn parse_hex_bytes(value: &str) -> Result<Vec<u8>, String> {
     let mut normalized = value.trim().to_string();
-    if let Some(rest) = normalized.strip_prefix("0x") {
+    if let Some(rest) = normalized
+        .strip_prefix("0x")
+        .or_else(|| normalized.strip_prefix("0X"))
+    {
         normalized = rest.to_string();
     }
-    for separator in [' ', '\n', '\t', ':', '-'] {
+    for separator in [' ', '\n', '\r', '\t', ':', '-'] {
         normalized = normalized.replace(separator, "");
     }
     if !normalized.is_ascii() {

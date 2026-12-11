@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,9 +26,13 @@ const DEFAULT_TARGET_CHANNEL_CAPACITY: usize = 256;
 
 /// Single unconnected UDP socket multiplexing traffic to/from many targets by
 /// peer [`SocketAddr`].
+type TargetSenders = Vec<(u64, mpsc::Sender<Vec<u8>>)>;
+type TargetMap = HashMap<SocketAddr, TargetSenders>;
+
 pub struct SharedUdpTransport {
     socket: Arc<UdpSocket>,
-    targets: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
+    targets: Arc<Mutex<TargetMap>>,
+    next_id: AtomicU64,
     shutdown: tokio::sync::watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -40,8 +45,7 @@ impl SharedUdpTransport {
             .map_err(TransportError::io)?;
         configure_socket_buffers(&socket);
         let socket = Arc::new(socket);
-        let targets: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let targets: Arc<Mutex<TargetMap>> = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
         let task_socket = Arc::clone(&socket);
@@ -64,12 +68,28 @@ impl SharedUdpTransport {
                             Err(e) if is_transient_udp_error(&e) => continue,
                             Err(_) => break,
                         };
-                        let sender = task_targets
+                        let senders = task_targets
                             .lock_unpoisoned()
                             .get(&peer)
                             .cloned();
-                        if let Some(tx) = sender {
-                            let _ = tx.try_send(buf[..n].to_vec());
+                        if let Some(senders) = senders {
+                            let mut closed_ids: Vec<u64> = Vec::new();
+                            for (id, tx) in &senders {
+                                if let Err(mpsc::error::TrySendError::Closed(_)) =
+                                    tx.try_send(buf[..n].to_vec())
+                                {
+                                    closed_ids.push(*id);
+                                }
+                            }
+                            if !closed_ids.is_empty() {
+                                let mut map = task_targets.lock_unpoisoned();
+                                if let Some(entry) = map.get_mut(&peer) {
+                                    entry.retain(|(id, _)| !closed_ids.contains(id));
+                                    if entry.is_empty() {
+                                        map.remove(&peer);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -79,6 +99,7 @@ impl SharedUdpTransport {
         Ok(Arc::new(Self {
             socket,
             targets,
+            next_id: AtomicU64::new(0),
             shutdown: shutdown_tx,
             task: Mutex::new(Some(task)),
         }))
@@ -92,6 +113,13 @@ impl SharedUdpTransport {
             .expect("SharedUdpTransport socket has a local address")
     }
 
+    /// Returns the number of active target registrations currently multiplexed
+    /// on this shared transport.
+    #[must_use]
+    pub fn active_target_count(&self) -> usize {
+        self.targets.lock_unpoisoned().values().map(Vec::len).sum()
+    }
+
     /// Creates a [`SharedTargetTransport`] bound to `peer` that shares this
     /// socket and can be passed directly to `RequestDispatcher::new` or
     /// `SnmpSession::from_parts`.
@@ -100,6 +128,7 @@ impl SharedUdpTransport {
         SharedTargetTransport {
             shared: Arc::clone(self),
             peer,
+            registration_id: AtomicU64::new(0),
             rx: tokio::sync::Mutex::new(None),
         }
     }
@@ -127,6 +156,7 @@ impl Drop for SharedUdpTransport {
 pub struct SharedTargetTransport {
     shared: Arc<SharedUdpTransport>,
     peer: SocketAddr,
+    registration_id: AtomicU64,
     rx: tokio::sync::Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
 }
 
@@ -135,6 +165,26 @@ impl SharedTargetTransport {
     #[must_use]
     pub fn peer(&self) -> SocketAddr {
         self.peer
+    }
+
+    fn deregister(&self) {
+        let id = self.registration_id.swap(0, Ordering::AcqRel);
+        if id == 0 {
+            return;
+        }
+        let mut map = self.shared.targets.lock_unpoisoned();
+        if let Some(entry) = map.get_mut(&self.peer) {
+            entry.retain(|(entry_id, _)| *entry_id != id);
+            if entry.is_empty() {
+                map.remove(&self.peer);
+            }
+        }
+    }
+}
+
+impl Drop for SharedTargetTransport {
+    fn drop(&mut self) {
+        self.deregister();
     }
 }
 
@@ -146,7 +196,14 @@ impl UdpTransport for SharedTargetTransport {
                 return Ok(());
             }
             let (tx, rx) = mpsc::channel(DEFAULT_TARGET_CHANNEL_CAPACITY);
-            self.shared.targets.lock_unpoisoned().insert(self.peer, tx);
+            let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            self.shared
+                .targets
+                .lock_unpoisoned()
+                .entry(self.peer)
+                .or_default()
+                .push((id, tx));
+            self.registration_id.store(id, Ordering::Release);
             *rx_guard = Some(rx);
             Ok(())
         })
@@ -156,7 +213,7 @@ impl UdpTransport for SharedTargetTransport {
         Box::pin(async move {
             let mut rx_guard = self.rx.lock().await;
             *rx_guard = None;
-            self.shared.targets.lock_unpoisoned().remove(&self.peer);
+            self.deregister();
             Ok(())
         })
     }
