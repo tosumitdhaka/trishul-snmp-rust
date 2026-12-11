@@ -4,11 +4,11 @@ build-backend = "maturin"
 
 [project]
 name = "trishul-snmp-rust"
-version = "0.2.2"
+version = "0.2.3"
 description = "Native Rust SNMPv1/v2c/v3-USM engine for Python powered by trishul-snmp and PyO3"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT OR Apache-2.0" }
+license = { text = "MIT" }
 authors = [{ name = "Sumit Dhaka" }]
 keywords = ["snmp", "snmpv2c", "snmpv3", "network", "monitoring", "rust", "pyo3"]
 classifiers = [
@@ -16,7 +16,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
     "License :: OSI Approved :: MIT License",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",

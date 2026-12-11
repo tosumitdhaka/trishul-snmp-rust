@@ -1771,11 +1771,18 @@ async fn v1_getbulk_is_dropped() {
     ))
     .await;
     let serve = start_serve(&responder);
-    let bulk = message(
-        SnmpVersion::V1,
+    let mut bulk = message(
+        SnmpVersion::V2c,
         "public",
         get_bulk_pdu(7, 0, 5, &[1, 3, 6, 1, 2, 1, 1, 3, 0]),
     );
+    // Patch the wire version byte from v2c (1) to v1 (0) to simulate a
+    // hand-crafted protocol-invalid v1 GETBULK datagram.
+    let ver_pos = bulk
+        .windows(3)
+        .position(|w| w == [0x02, 0x01, 0x01])
+        .expect("v2c version TLV present");
+    bulk[ver_pos + 2] = 0x00;
     assert!(
         exchange(&responder, &bulk).await.is_none(),
         "v1 GETBULK is dropped without a response"

@@ -11,13 +11,17 @@ use crate::security::usm::auth::CompiledAuthKey;
 use crate::security::usm::kdf::{AuthProtocol, password_to_ku};
 use crate::security::usm::privacy::CompiledPrivCipher;
 
-/// Clamp an advanced engineTime to the signed BER INTEGER maximum
-///: RFC 3414 defines engineTime as a 32-bit
+/// Clamp an advanced engineTime to the signed BER INTEGER maximum:
+/// RFC 3414 defines engineTime as a 32-bit
 /// counter, but the wire INTEGER is signed.
 const MAX_ENGINE_TIME: u32 = (1 << 31) - 1;
 
 /// Bounded-LRU capacity for localized-key derivations.
 const KEY_CACHE_CAPACITY: usize = 64;
+/// Default maximum capacity for [`EngineCache`].
+const DEFAULT_ENGINE_CACHE_CAPACITY: usize = 4096;
+/// Default maximum capacity for [`UsmKeyCache`].
+const DEFAULT_USM_KEY_CACHE_CAPACITY: usize = 256;
 
 /// Cached authoritative peer engine state for a `(host, port)` target.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,71 +36,184 @@ pub struct CachedEngineState {
     pub monotonic_ref: Duration,
 }
 
+trait EngineKeyRef {
+    fn host(&self) -> &str;
+    fn port(&self) -> u16;
+}
+
+impl PartialEq for dyn EngineKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.port() == other.port() && self.host() == other.host()
+    }
+}
+
+impl Eq for dyn EngineKeyRef + '_ {}
+
+impl std::hash::Hash for dyn EngineKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.host().hash(state);
+        self.port().hash(state);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EngineKey(String, u16);
+
+impl EngineKeyRef for EngineKey {
+    fn host(&self) -> &str {
+        &self.0
+    }
+    fn port(&self) -> u16 {
+        self.1
+    }
+}
+
+impl PartialEq for EngineKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1 && self.0 == other.0
+    }
+}
+
+impl Eq for EngineKey {}
+
+impl std::hash::Hash for EngineKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn EngineKeyRef + 'a> for EngineKey {
+    fn borrow(&self) -> &(dyn EngineKeyRef + 'a) {
+        self
+    }
+}
+
+struct EngineKeyLookup<'a>(&'a str, u16);
+
+impl EngineKeyRef for EngineKeyLookup<'_> {
+    fn host(&self) -> &str {
+        self.0
+    }
+    fn port(&self) -> u16 {
+        self.1
+    }
+}
+
+#[derive(Debug)]
+struct EngineCacheInner {
+    entries: HashMap<EngineKey, CachedEngineState>,
+    order: VecDeque<EngineKey>,
+    capacity: usize,
+}
+
+impl EngineCacheInner {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+}
+
 /// Thread-safe cache of discovered SNMPv3 peer engine states keyed by `(host, port)`.
 ///
 /// Sharing an `Arc<EngineCache>` across sessions targeting the same agents
 /// avoids repeating the RFC 3414 discovery round-trip on reconnect while
 /// continuing to advance `engineTime` monotonically and updating entries on
 /// `usmStatsNotInTimeWindows` recovery or explicit rediscovery.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct EngineCache {
-    inner: Arc<RwLock<HashMap<(String, u16), CachedEngineState>>>,
+    inner: Arc<RwLock<EngineCacheInner>>,
+}
+
+impl Default for EngineCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_ENGINE_CACHE_CAPACITY)
+    }
 }
 
 impl EngineCache {
-    /// Creates an empty engine cache.
+    /// Creates an empty engine cache with the default capacity (4096 entries).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Looks up a cached peer engine entry for `(host, port)`.
+    /// Creates an empty engine cache bounded to `capacity` entries (clamped to >= 1).
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(EngineCacheInner::new(capacity))),
+        }
+    }
+
+    /// Looks up a cached peer engine entry for `(host, port)` in O(1) time.
     #[must_use]
     pub fn get(&self, host: &str, port: u16) -> Option<CachedEngineState> {
-        let guard = self.inner.read_unpoisoned();
-        guard
-            .iter()
-            .find(|((h, p), _)| *p == port && h.as_str() == host)
-            .map(|(_, v)| v.clone())
+        let lookup = EngineKeyLookup(host, port);
+        let key: &dyn EngineKeyRef = &lookup;
+        self.inner.read_unpoisoned().entries.get(key).cloned()
     }
 
-    /// Inserts or replaces the cached peer engine entry for `(host, port)`.
+    /// Inserts or replaces the cached peer engine entry for `(host, port)`,
+    /// evicting the oldest entry if the cache is at capacity.
     pub fn insert(&self, host: impl Into<String>, port: u16, state: CachedEngineState) {
-        self.inner
-            .write_unpoisoned()
-            .insert((host.into(), port), state);
+        let key = EngineKey(host.into(), port);
+        let mut guard = self.inner.write_unpoisoned();
+        if let Some(existing) = guard.entries.get_mut(&key) {
+            *existing = state;
+            return;
+        }
+        while guard.entries.len() >= guard.capacity {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.order.push_back(key.clone());
+        guard.entries.insert(key, state);
     }
 
-    /// Removes the cached entry for `(host, port)`, returning it if present.
+    /// Removes the cached entry for `(host, port)` in O(1) time, returning it if present.
     pub fn remove(&self, host: &str, port: u16) -> Option<CachedEngineState> {
+        let lookup = EngineKeyLookup(host, port);
+        let key: &dyn EngineKeyRef = &lookup;
         let mut guard = self.inner.write_unpoisoned();
-        let key = guard
-            .keys()
-            .find(|(h, p)| *p == port && h.as_str() == host)
-            .cloned()?;
-        guard.remove(&key)
+        let removed = guard.entries.remove(key)?;
+        if let Some(pos) = guard
+            .order
+            .iter()
+            .position(|k| k.1 == port && k.0.as_str() == host)
+        {
+            guard.order.remove(pos);
+        }
+        Some(removed)
     }
 
     /// Clears all cached peer engine entries.
     pub fn clear(&self) {
-        self.inner.write_unpoisoned().clear();
+        let mut guard = self.inner.write_unpoisoned();
+        guard.entries.clear();
+        guard.order.clear();
     }
 
     /// Returns the number of cached peer engine entries.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.read_unpoisoned().len()
+        self.inner.read_unpoisoned().entries.len()
     }
 
     /// Returns `true` if no peer engine entries are cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.inner.read_unpoisoned().is_empty()
+        self.inner.read_unpoisoned().entries.is_empty()
     }
 }
 
-/// Explicit sender-authoritative engine state for outbound SNMPv3 traps
-///.
+/// Explicit sender-authoritative engine state for outbound SNMPv3 traps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsmLocalEngine {
     /// Authoritative engine identifier.
@@ -145,13 +262,35 @@ impl std::fmt::Debug for KeyMaterial {
     }
 }
 
-type KuCacheMap = HashMap<(AuthProtocol, KeyMaterial), Zeroizing<Vec<u8>>>;
+type KuCacheKey = (AuthProtocol, KeyMaterial);
+
+struct KuCacheInner {
+    entries: HashMap<KuCacheKey, Zeroizing<Vec<u8>>>,
+    order: VecDeque<KuCacheKey>,
+    capacity: usize,
+}
+
+impl KuCacheInner {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+}
 
 /// Shared fleet-wide cache of engine-independent user keys (`Ku`), avoiding
 /// repeated 1 MiB RFC 3414 KDF computations across sessions sharing passphrases.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct UsmKeyCache {
-    inner: Arc<RwLock<KuCacheMap>>,
+    inner: Arc<RwLock<KuCacheInner>>,
+}
+
+impl Default for UsmKeyCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_USM_KEY_CACHE_CAPACITY)
+    }
 }
 
 impl std::fmt::Debug for UsmKeyCache {
@@ -161,10 +300,37 @@ impl std::fmt::Debug for UsmKeyCache {
 }
 
 impl UsmKeyCache {
-    /// Creates an empty shared Ku cache.
+    /// Creates an empty shared Ku cache with the default capacity (256 entries).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty shared Ku cache bounded to `capacity` entries (clamped to >= 1).
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(KuCacheInner::new(capacity))),
+        }
+    }
+
+    /// Clears all cached passphrases and derived `Ku` keys (zeroized on drop).
+    pub fn clear(&self) {
+        let mut guard = self.inner.write_unpoisoned();
+        guard.entries.clear();
+        guard.order.clear();
+    }
+
+    /// Returns the number of cached `Ku` entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.read_unpoisoned().entries.len()
+    }
+
+    /// Returns `true` if no `Ku` entries are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.read_unpoisoned().entries.is_empty()
     }
 
     /// Returns `(ku, derived_now)` for `(protocol, passphrase)`.
@@ -173,19 +339,28 @@ impl UsmKeyCache {
         protocol: AuthProtocol,
         passphrase: &[u8],
     ) -> (Zeroizing<Vec<u8>>, bool) {
-        let ku_key = KeyMaterial::new(&[passphrase]);
+        let ku_key = (protocol, KeyMaterial::new(&[passphrase]));
         {
             let guard = self.inner.read_unpoisoned();
-            if let Some(ku) = guard.get(&(protocol, ku_key.clone())) {
+            if let Some(ku) = guard.entries.get(&ku_key) {
                 return (ku.clone(), false);
             }
         }
         let ku = password_to_ku(passphrase, protocol);
         let mut guard = self.inner.write_unpoisoned();
-        let entry = guard
-            .entry((protocol, ku_key))
-            .or_insert_with(|| ku.clone());
-        (entry.clone(), true)
+        if let Some(existing) = guard.entries.get(&ku_key) {
+            return (existing.clone(), false);
+        }
+        while guard.entries.len() >= guard.capacity {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.order.push_back(ku_key.clone());
+        guard.entries.insert(ku_key, ku.clone());
+        (ku, true)
     }
 }
 
@@ -269,11 +444,9 @@ pub(crate) struct UsmEngineState {
     /// Authoritative peer engine time at the monotonic anchor.
     pub(crate) peer_engine_time: u32,
     /// Monotonic anchor captured when authoritative state was adopted; lets
-    /// `wrap_pdu` advance engineTime without a new discovery probe
-    ///.
+    /// `wrap_pdu` advance engineTime without a new discovery probe.
     pub(crate) monotonic_ref: Option<Duration>,
-    /// Monotonic anchor for the local authoritative engine (traps)
-    ///.
+    /// Monotonic anchor for the local authoritative engine (traps).
     pub(crate) local_engine_anchor: Option<Duration>,
     /// The stashed recovery report awaiting `take_recovery`.
     pub(crate) recovery_report: Option<crate::error::EngineReport>,
@@ -281,8 +454,7 @@ pub(crate) struct UsmEngineState {
     pub(crate) ku_cache: UsmKeyCache,
     /// Bounded LRU of localized auth keys keyed by `engine_id || password`.
     pub(crate) localized_cache: KeyCache,
-    /// Bounded LRU of localized privacy keys keyed by `protocol || engine_id || password`
-    ///.
+    /// Bounded LRU of localized privacy keys keyed by `protocol || engine_id || password`.
     pub(crate) priv_key_cache: KeyCache,
     /// Pre-compiled HMAC + cipher templates for the current active engine.
     pub(crate) active_keys: Option<Arc<CompiledUsmKeys>>,
@@ -308,8 +480,8 @@ impl UsmEngineState {
         self.msg_id_counter
     }
 
-    /// Record authoritative peer engine state and reset the time base
-    ///. A changed engine id or a reboot
+    /// Record authoritative peer engine state and reset the time base.
+    /// A changed engine id or a reboot
     /// (boots change) invalidates the localized-key caches.
     pub(crate) fn adopt_engine_state(
         &mut self,
@@ -342,16 +514,32 @@ impl UsmEngineState {
         self.active_keys = None;
     }
 
-    /// Peer engine time now: discovery value plus elapsed monotonic time
-    ///.
+    /// Peer `(engine_boots, engine_time)` now, rolling `engine_time` modulo
+    /// `2^31` and incrementing `engine_boots` per RFC 3414 §2.2.2 (latching at
+    /// `MAX_ENGINE_TIME` when boots saturates).
     #[inline]
-    pub(crate) fn current_engine_time(&self, now: Duration) -> u32 {
-        let base = u64::from(self.peer_engine_time);
+    pub(crate) fn current_engine_boots_and_time(&self, now: Duration) -> (u32, u32) {
+        let base_time = u64::from(self.peer_engine_time.min(MAX_ENGINE_TIME));
         let elapsed = match self.monotonic_ref {
             Some(ref_then) => now.saturating_sub(ref_then).as_secs(),
             None => 0,
         };
-        base.saturating_add(elapsed).min(u64::from(MAX_ENGINE_TIME)) as u32
+        let total_time = base_time.saturating_add(elapsed);
+        let modulus = u64::from(MAX_ENGINE_TIME) + 1;
+        let boot_increments = total_time / modulus;
+        let new_boots = u64::from(self.peer_engine_boots).saturating_add(boot_increments);
+        if new_boots >= u64::from(MAX_ENGINE_TIME) {
+            (MAX_ENGINE_TIME, MAX_ENGINE_TIME)
+        } else {
+            (new_boots as u32, (total_time % modulus) as u32)
+        }
+    }
+
+    /// Peer engine time now: discovery value plus elapsed monotonic time.
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn current_engine_time(&self, now: Duration) -> u32 {
+        self.current_engine_boots_and_time(now).1
     }
 }
 
@@ -429,12 +617,22 @@ mod tests {
     }
 
     #[test]
-    fn engine_time_clamps_to_signed_max() {
+    fn engine_time_rolls_over_boots_and_latches_at_signed_max() {
         let mut state = UsmEngineState::default();
         state.adopt_engine_state(vec![1], 0, MAX_ENGINE_TIME - 5, Duration::from_secs(0));
         assert_eq!(
-            state.current_engine_time(Duration::from_secs(100)),
-            MAX_ENGINE_TIME
+            state.current_engine_boots_and_time(Duration::from_secs(100)),
+            (1, 94)
+        );
+        state.adopt_engine_state(
+            vec![1],
+            MAX_ENGINE_TIME,
+            MAX_ENGINE_TIME - 5,
+            Duration::from_secs(0),
+        );
+        assert_eq!(
+            state.current_engine_boots_and_time(Duration::from_secs(100)),
+            (MAX_ENGINE_TIME, MAX_ENGINE_TIME)
         );
     }
 

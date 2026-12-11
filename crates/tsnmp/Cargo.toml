@@ -11,6 +11,10 @@ readme = "README.md"
 keywords = ["snmp", "snmpv3", "network", "monitoring", "async"]
 categories = ["network-programming"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["v3", "mib", "cli"]
 v3 = ["trishul-snmp/v3"]
@@ -27,4 +31,4 @@ required-features = ["cli"]
 [dependencies]
 # Path for local dev; crates.io resolves the version requirement when the
 # alias is published (the workflow publishes trishul-snmp first).
-trishul-snmp = { path = "../..", version = "=0.2.2", default-features = false }
+trishul-snmp = { path = "../..", version = "=0.2.3", default-features = false }

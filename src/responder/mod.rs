@@ -8,8 +8,7 @@
 //! Decode/build/encode failures are per-datagram drops — exactly the
 //! reference's `continue` behavior; a transport failure
 //! on the reply send surfaces out of `serve()` like the reference's re-raise
-//!.
-
+//!
 use crate::util::MutexExt;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -21,7 +20,9 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
+#[cfg(test)]
+use crate::codec::message::{SnmpMessage, encode_message};
+use crate::codec::message::{SnmpVersion, decode_message_ref, encode_message_parts};
 use crate::codec::pdu::{Pdu, PduKind};
 #[cfg(feature = "v3")]
 use crate::codec::v3::{MSG_FLAG_REPORTABLE, V3Message, decode_scoped_pdu};
@@ -62,7 +63,7 @@ pub use crate::responder::sources::{
 /// The responder's default GETBULK repetition cap.
 const DEFAULT_MAX_BULK_REPETITIONS: u32 = 1000;
 /// The responder's default maximum encoded response size.
-const DEFAULT_MAX_RESPONSE_BYTES: usize = 65535;
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 65507;
 /// The RFC 3414 §3.2 step-8 time-window half-width: a request's
 /// msgAuthoritativeEngineTime must be within ±150 s of the local
 /// snmpEngineTime (the listener's replay window, notify/replay.rs:14).
@@ -105,8 +106,7 @@ pub struct ResponderConfig {
     // GETBULK repetition cap (server.py:33; a huge wire value never drives
     /// more than this).
     pub max_bulk_repetitions: u32,
-    /// Maximum encoded response size; GETBULK responses are truncated to fit
-    ///.
+    /// Maximum encoded response size; GETBULK responses are truncated to fit.
     pub max_response_bytes: usize,
     /// Clock seam (engine-time anchors for the v3 answer path).
     pub clock: Arc<dyn Clock>,
@@ -407,8 +407,7 @@ impl SnmpResponder {
         self.require_in_memory()?.set_object(target, value)
     }
 
-    /// Sets multiple objects on the default in-memory source
-    ///.
+    /// Sets multiple objects on the default in-memory source.
     pub fn set_objects(&self, objects: Vec<ObjectInput>) -> Result<Vec<Oid>, Error> {
         self.require_in_memory()?.set_objects(objects)
     }
@@ -433,8 +432,7 @@ impl SnmpResponder {
     }
 
     /// Serves up to `count` requests, or runs until the responder is closed
-    /// (dropped or [`SnmpResponder::close`]) when `count` is 0
-    ///.
+    /// (dropped or [`SnmpResponder::close`]) when `count` is 0.
     ///
     /// The reference rejects a negative `count`; `usize` makes that
     /// unrepresentable. Returns the number of handled requests.
@@ -464,11 +462,16 @@ impl SnmpResponder {
                         run_isolated_with_panic("responder", || Ok(self.handle_datagram(&datagram)));
                     match outcome {
                         Ok(DatagramOutcome::Respond(bytes)) => {
-                            self.server
-                                .sendto(&bytes, datagram.source_address)
-                                .await
-                                .map_err(Error::Transport)?;
-                            handled += 1;
+                            match self.server.sendto(&bytes, datagram.source_address).await {
+                                Ok(()) => handled += 1,
+                                Err(err) => {
+                                    crate::log::warn!(
+                                        "responder: dropping reply to {} after sendto failure: {}",
+                                        datagram.source_address,
+                                        err
+                                    );
+                                }
+                            }
                         }
                         Ok(DatagramOutcome::Dropped) => {}
                         Err(error) => {
@@ -524,32 +527,24 @@ impl SnmpResponder {
     /// The v1/v2c path: decode, community filter, answer,
     /// encode. Every failure is a per-datagram drop.
     fn handle_community(&self, datagram: &ReceivedDatagram) -> DatagramOutcome {
-        let message = match decode_message(&datagram.data) {
-            Ok(message) => message,
+        let (version, community, request_pdu) = match decode_message_ref(&datagram.data) {
+            Ok(parts) => parts,
             Err(_) => return DatagramOutcome::Dropped,
         };
-        if !community_allowed(&self.communities, &message.community) {
+        if !community_allowed(&self.communities, community) {
             return DatagramOutcome::Dropped;
         }
-        let v1 = message.version == SnmpVersion::V1;
-        let response_pdu = match self.build_response_pdu(&message.pdu, v1) {
+        let v1 = version == SnmpVersion::V1;
+        let response_pdu = match self.build_response_pdu(&request_pdu, v1, self.max_response_bytes)
+        {
             Some(pdu) => pdu,
             None => return DatagramOutcome::Dropped,
         };
-        let version = message.version;
-        let community = message.community.clone();
         let encoded = match self.encode_response(
-            message.pdu.kind(),
+            request_pdu.kind(),
             response_pdu,
             self.max_response_bytes,
-            |pdu| {
-                encode_message(&SnmpMessage {
-                    version,
-                    community: community.clone(),
-                    pdu: pdu.clone(),
-                })
-                .map_err(Error::Protocol)
-            },
+            |pdu| encode_message_parts(version, community, pdu).map_err(Error::Protocol),
         ) {
             Ok(bytes) => bytes,
             Err(_) => return DatagramOutcome::Dropped,
@@ -641,13 +636,13 @@ impl SnmpResponder {
             }
             return DatagramOutcome::Dropped;
         }
-        let response_pdu = match self.build_response_pdu(&pdu, false) {
-            Some(pdu) => pdu,
-            None => return DatagramOutcome::Dropped,
-        };
         let effective_max_bytes = usize::try_from(decoded.view.msg_max_size)
             .map(|peer_max| self.max_response_bytes.min(peer_max))
             .unwrap_or(self.max_response_bytes);
+        let response_pdu = match self.build_response_pdu(&pdu, false, effective_max_bytes) {
+            Some(pdu) => pdu,
+            None => return DatagramOutcome::Dropped,
+        };
         let encoded = self.encode_response(pdu.kind(), response_pdu, effective_max_bytes, |pdu| {
             encode_v3_response(
                 &V3ResponseContext {
@@ -674,7 +669,7 @@ impl SnmpResponder {
     /// responder does not answer. `v1` selects RFC 1157
     /// semantics: `noSuchName` instead of v2 exception values, `readOnly`
     /// instead of `notWritable`.
-    fn build_response_pdu(&self, request_pdu: &Pdu, v1: bool) -> Option<Pdu> {
+    fn build_response_pdu(&self, request_pdu: &Pdu, v1: bool, max_bytes: usize) -> Option<Pdu> {
         let req_varbinds = request_pdu.varbinds();
         let (varbinds, error_status, error_index) = match request_pdu.kind() {
             PduKind::GetRequest => {
@@ -716,6 +711,7 @@ impl SnmpResponder {
                     req_varbinds,
                     request_pdu.non_repeaters(),
                     request_pdu.max_repetitions(),
+                    max_bytes,
                 );
                 (varbinds, 0, 0)
             }
@@ -779,43 +775,122 @@ impl SnmpResponder {
         request_varbinds: &[VarBind],
         non_repeaters: u32,
         max_repetitions: u32,
+        max_bytes: usize,
     ) -> Vec<VarBind> {
         let max_repetitions = max_repetitions.min(self.max_bulk_repetitions);
-        let request_oids: Vec<Oid> = request_varbinds.iter().map(|v| v.oid.clone()).collect();
-        let split = (non_repeaters as usize).min(request_oids.len());
-        let mut response_varbinds: Vec<VarBind> = request_oids[..split]
-            .iter()
-            .map(|oid| self.lookup_next_varbind(oid))
-            .collect();
-        let repeaters = &request_oids[split..];
+        let split = (non_repeaters as usize).min(request_varbinds.len());
+        // Bound total varbinds and estimated BER bytes so a single GETBULK with
+        // many repeaters and large max_repetitions cannot allocate hundreds of MB.
+        // Every BER VarBind requires at least ~8 bytes on the wire.
+        let max_total_varbinds = (max_bytes / 8).max(1);
+        let soft_byte_budget = max_bytes.saturating_add(max_bytes / 4);
+        let mut estimated_bytes = 64usize;
+
+        let mut response_varbinds: Vec<VarBind> = Vec::with_capacity(split.min(max_total_varbinds));
+        for req_vb in &request_varbinds[..split] {
+            if response_varbinds.len() >= max_total_varbinds || estimated_bytes > soft_byte_budget {
+                break;
+            }
+            let vb = self.lookup_next_varbind(&req_vb.oid);
+            estimated_bytes = estimated_bytes.saturating_add(estimate_varbind_ber_len(&vb));
+            response_varbinds.push(vb);
+        }
+
+        let repeaters = &request_varbinds[split..];
         let reps = max_repetitions as usize;
-        if repeaters.is_empty() || reps == 0 {
+        let remaining_budget = max_total_varbinds.saturating_sub(response_varbinds.len());
+        if repeaters.is_empty()
+            || reps == 0
+            || remaining_budget == 0
+            || estimated_bytes > soft_byte_budget
+        {
             return response_varbinds;
         }
-        // Fetch up to `reps` entries per repeater column in one source call
-        // (1 RwLock + 1 BTreeMap::range per column), then interleave in
-        // repetition-major order per RFC 3416 §4.2.3.
-        let mut columns: Vec<Vec<(Oid, SnmpValue)>> = Vec::with_capacity(repeaters.len());
-        let mut max_found = 0usize;
-        for oid in repeaters {
-            let mut col = Vec::with_capacity(reps);
-            self.source.lookup_next_many(oid, reps, &mut col);
-            max_found = max_found.max(col.len());
-            columns.push(col);
-        }
-        let rows = reps.min(max_found + 1);
-        response_varbinds.reserve(rows * repeaters.len());
-        for row in 0..rows {
-            for (col_idx, col) in columns.iter().enumerate() {
-                if let Some((oid, val)) = col.get(row) {
-                    response_varbinds.push(VarBind::new(oid.clone(), val.clone()));
-                } else {
-                    let end_oid = col
-                        .last()
-                        .map(|(oid, _)| oid.clone())
-                        .unwrap_or_else(|| repeaters[col_idx].clone());
-                    response_varbinds.push(VarBind::new(end_oid, SnmpValue::EndOfMibView));
+
+        let active_repeaters = &repeaters[..repeaters.len().min(remaining_budget)];
+        let effective_reps = reps.min(remaining_budget.div_ceil(active_repeaters.len()));
+
+        // Fast path for single-repeater GETBULK (dominant `bulkwalk` case):
+        // move `(oid, val)` directly into `response_varbinds` with zero clones.
+        if active_repeaters.len() == 1 {
+            let start_oid = &active_repeaters[0].oid;
+            let mut col = Vec::with_capacity(effective_reps.min(64));
+            self.source
+                .lookup_next_many(start_oid, effective_reps, &mut col);
+            let col_len = col.len();
+            let planned = effective_reps.min(col_len + 1).min(remaining_budget);
+            response_varbinds.reserve(planned);
+            let mut exhausted_by_budget = false;
+            for (oid, val) in col {
+                if response_varbinds.len() >= max_total_varbinds
+                    || estimated_bytes > soft_byte_budget
+                {
+                    exhausted_by_budget = true;
+                    break;
                 }
+                let vb = VarBind::new(oid, val);
+                estimated_bytes = estimated_bytes.saturating_add(estimate_varbind_ber_len(&vb));
+                response_varbinds.push(vb);
+            }
+            if !exhausted_by_budget
+                && col_len < effective_reps
+                && response_varbinds.len() < max_total_varbinds
+                && estimated_bytes <= soft_byte_budget
+            {
+                let end_oid = response_varbinds
+                    .last()
+                    .filter(|_| col_len > 0)
+                    .map(|vb| vb.oid.clone())
+                    .unwrap_or_else(|| start_oid.clone());
+                response_varbinds.push(VarBind::new(end_oid, SnmpValue::EndOfMibView));
+            }
+            return response_varbinds;
+        }
+
+        // Multi-repeater GETBULK: fetch up to `effective_reps` entries per column
+        // in one source call, then move items out in repetition-major order per
+        // RFC 3416 §4.2.3 without cloning `(oid, val)`.
+        type BulkColumn = (std::vec::IntoIter<(Oid, SnmpValue)>, Option<Oid>);
+        let mut columns: Vec<BulkColumn> = Vec::with_capacity(active_repeaters.len());
+        let mut max_found = 0usize;
+        for req_vb in active_repeaters {
+            let mut col = Vec::with_capacity(effective_reps.min(64));
+            self.source
+                .lookup_next_many(&req_vb.oid, effective_reps, &mut col);
+            max_found = max_found.max(col.len());
+            let end_oid = if col.len() < effective_reps {
+                Some(
+                    col.last()
+                        .map(|(oid, _)| oid.clone())
+                        .unwrap_or_else(|| req_vb.oid.clone()),
+                )
+            } else {
+                None
+            };
+            columns.push((col.into_iter(), end_oid));
+        }
+        let rows = effective_reps.min(max_found + 1);
+        let planned = rows
+            .saturating_mul(active_repeaters.len())
+            .min(remaining_budget);
+        response_varbinds.reserve(planned);
+        'rows: for _ in 0..rows {
+            for (col_idx, (iter, end_oid)) in columns.iter_mut().enumerate() {
+                if response_varbinds.len() >= max_total_varbinds
+                    || estimated_bytes > soft_byte_budget
+                {
+                    break 'rows;
+                }
+                let vb = if let Some((oid, val)) = iter.next() {
+                    VarBind::new(oid, val)
+                } else {
+                    let oid = end_oid
+                        .clone()
+                        .unwrap_or_else(|| active_repeaters[col_idx].oid.clone());
+                    VarBind::new(oid, SnmpValue::EndOfMibView)
+                };
+                estimated_bytes = estimated_bytes.saturating_add(estimate_varbind_ber_len(&vb));
+                response_varbinds.push(vb);
             }
         }
         response_varbinds
@@ -854,8 +929,15 @@ impl SnmpResponder {
         let mut pdu = response;
         loop {
             if pdu.varbinds().is_empty() {
-                // An empty PDU is the smallest valid truncation.
-                return encode(&pdu);
+                // An empty PDU is the smallest valid truncation; still verify
+                // it fits within `max_bytes`.
+                let empty_encoded = encode(&pdu)?;
+                if empty_encoded.len() <= max_bytes {
+                    return Ok(empty_encoded);
+                }
+                return Err(Error::Protocol(crate::error::ProtocolError::new(
+                    "empty GETBULK response exceeds max_response_bytes",
+                )));
             }
             let keep = pdu.varbinds().len() / 2;
             pdu.varbinds_mut().truncate(keep);
@@ -865,6 +947,25 @@ impl SnmpResponder {
             }
         }
     }
+}
+
+fn estimate_varbind_ber_len(vb: &VarBind) -> usize {
+    let oid_len = vb.oid.arcs().len().saturating_add(3);
+    let val_len = match &vb.value {
+        SnmpValue::OctetString(b) | SnmpValue::Opaque(b) => b.len().saturating_add(4),
+        SnmpValue::ObjectIdentifier(o) => o.arcs().len().saturating_add(3),
+        SnmpValue::Null
+        | SnmpValue::NoSuchObject
+        | SnmpValue::NoSuchInstance
+        | SnmpValue::EndOfMibView => 2,
+        SnmpValue::IpAddress(_) => 6,
+        SnmpValue::Integer(_)
+        | SnmpValue::Counter32(_)
+        | SnmpValue::Gauge32(_)
+        | SnmpValue::TimeTicks(_) => 6,
+        SnmpValue::Counter64(_) => 10,
+    };
+    4usize.saturating_add(oid_len).saturating_add(val_len)
 }
 
 impl Drop for SnmpResponder {

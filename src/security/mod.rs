@@ -1,4 +1,4 @@
-//! SecurityModel enum and UnwrapOutcome
+//! SNMP security models ([`SecurityModel`]: community v1/v2c and v3 USM) and [`UnwrapOutcome`].
 
 pub mod community;
 #[cfg(feature = "v3")]
@@ -56,6 +56,18 @@ impl SecurityModel {
             SecurityModel::Community(model) => model.wrap_pdu(pdu),
             #[cfg(feature = "v3")]
             SecurityModel::Usm(model) => model.wrap_pdu(pdu),
+        }
+    }
+
+    /// Wraps a PDU into a ready-to-send datagram, also returning the SNMPv3
+    /// `msgID` directly when using USM (avoiding a redundant BER re-decode).
+    pub(crate) fn wrap_pdu_with_msg_id(&self, pdu: &Pdu) -> Result<(Vec<u8>, Option<u32>), Error> {
+        match self {
+            SecurityModel::Community(model) => model.wrap_pdu(pdu).map(|b| (b, None)),
+            #[cfg(feature = "v3")]
+            SecurityModel::Usm(model) => model
+                .wrap_pdu_with_msg_id(pdu)
+                .map(|(b, mid)| (b, Some(mid))),
         }
     }
 

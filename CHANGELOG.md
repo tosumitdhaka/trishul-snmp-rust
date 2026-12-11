@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-11
+
+### Added
+
+- **Documentation overhaul & living guides**: Added [`docs/guide.md`](docs/guide.md) (practical `v0.2.2`/`v0.2.3` Rust cookbook) and [`docs/releasing.md`](docs/releasing.md) (synchronized crates.io + PyPI release runbook), rewrote [`docs/architecture.md`](docs/architecture.md) for the `v0.2.3` zero-copy architecture, archived completed historical plans under `docs/archive/`, updated [`docs/cli.md`](docs/cli.md) (`-E`/`--context-engine-id`, `--allow-non-increasing`, `DISPLAY-HINT`), and added `[package.metadata.docs.rs]` (`all-features = true`, `--cfg docsrs`) for feature-gate badges on docs.rs.
+- **PyO3 ergonomics (`trishul-snmp-rust`)**: Added typed SNMPv2 exception sentinels (`NoSuchObject`, `NoSuchInstance`, `EndOfMibView`), `close()` + Python context manager support (`with ... as client:`) on `V2cClient`/`V3Client`/`SharedPoller`, and `bind_addr`/`max_concurrency` options on `SharedPoller`.
+
+### Changed
+
+- **Hot-path performance optimizations (Phase 2 Waves 1–3, 15 optimizations)**: Optimized BER/v3 codec encoding & decoding, lock-free atomic `request_id` allocation and direct waiter dispatch in `RequestDispatcher`, `SharedUdpTransport` fan-out, `WalkStream` cursor handling, `SnmpResponder` lookup/encoding, and PyO3 FFI marshaling — yielding **+9.4%** sequential v2c GET (`37,442 req/s`), **+14.1%** concurrent 32×20 v2c GET (`159,766 req/s`), **+20.7%** shared 1-socket fleet polling (`147,176 req/s`), **+6.2%** 200-OID walk (`5.3 ms`), **+15.1%** 200-OID bulkwalk (`262.5 µs`), and **+3.6%** sequential v3 `authPriv` GET (`30,967 req/s`) over `v0.2.2`.
+- **License metadata alignment**: Aligned `crates/trishul-snmp-py/{Cargo.toml,pyproject.toml}` license metadata to `MIT`, matching root `Cargo.toml` and `LICENSE`.
+
+### Fixed
+
+- **Security, protocol & concurrency hardening (Phase 1, 28 fixes)**:
+  - Bounded `SnmpResponder` GETBULK total varbind expansion and safely dropped empty bulk replies exceeding tiny `max_response_bytes` without exiting the serve loop.
+  - Enabled multi-session same-target fan-out and automatic channel cleanup on drop in `SharedUdpTransport`.
+  - Enforced `Oid` shape validation and `MAX_OID_ARCS` (128) on `serde::Deserialize`; bounded `EngineCache` (4,096 LRU) and `UsmKeyCache` (1,024 LRU) capacities with `clear()`.
+  - Hardened USM localized-key length validation, 3DES Reeder key extension, asymmetric ±150 s time-window checks, REPORT engine-ID length bounds, and `noAuthNoPriv` `InformRequest` acceptance in `NotificationListener`.
+  - Rejected v1 `Trap` PDUs inside `ScopedPDU` and enforced symmetric v1 encode/decode validation; fixed `tooBig` split `error_index` alignment, `allow_non_increasing` echoed-cursor skipping, v1 `get_bulk` early termination on exhausted columns, `MibBundle::search(..., limit = 0)`, and constrained `DISPLAY-HINT` rendering.
+- **Rustdoc & example polish**: Fixed broken default fixture path in `examples/mib_walk.rs` (`fixtures/bundles/SNMPv2-MIB.json`), cleaned 30+ dangling `///.` / `///:` punctuation artifacts and internal section references across `src/`, and corrected `crates/trishul-snmp-py/README.md` import overhead metric (`+1.93 ms`).
+- **Release workflow (`publish.yml`)**: Passed `--repo "${{ github.repository }}"` to `gh release upload` in `.github/workflows/publish.yml` so asset uploads succeed reliably on GitHub Actions runners.
+
 ## [0.2.2] - 2026-12-11
 
 ### Added
@@ -41,8 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Modular feature flags**: `v3`, `mib`, `cli` (all in `default`), plus `serde` and `tracing` (`default-features = false` compiles a lightweight v1/v2c core without crypto, JSON, or CLI dependencies).
-- **Zero-copy BER codec & `CompactOid`**: `Oid` uses inline stack storage (`SmallVec`-style up to 16 arcs, `<= 56` bytes), `BerWriter` encodes directly in reverse into a single `Vec<u8>`, and `BerReader` borrows slices without intermediate allocations.
-- **Shared-socket `TransportPool`**: `Manager::with_transport_pool` multiplexes many targets over a single UDP socket, avoiding per-target socket exhaustion in large fleet polling.
+- **Zero-copy BER codec & `CompactOid`**: `Oid` uses inline stack storage (`SmallVec`-style up to 12 arcs, `<= 56` bytes), `BerWriter` encodes directly in reverse into a single `Vec<u8>`, and `BerReader` borrows slices without intermediate allocations.
+- **Shared-socket `SharedUdpTransport`**: `SharedUdpTransport` multiplexes many targets over a single UDP socket, avoiding per-target socket exhaustion in large fleet polling (first-class `Manager::connect_*_shared` constructors added in `v0.2.2`).
 - **Fleet-wide `UsmKeyCache`**: `V3Config::with_key_cache` shares derived `Ku` keys across sessions using identical passphrases, avoiding repeated 1 MiB RFC 3414 KDF runs.
 - **Typed `ErrorStatus` & `SnmpValue` ergonomics**: `ErrorStatus` enum covering RFC 3416 codes `0..=18`, `SnmpValue::Integer(i32)` and `Box<Oid>`, lazy `VarBindEnrichment`, and `From` / `Display` / `AsRef` conversions.
 - **Python PyO3 bindings (`crates/trishul-snmp-py` / `trishul-snmp-rust`)**: Zero-`unsafe` ABI3 (Python 3.10+) `cdylib` extension exposing `V2cClient`, `V3Client`, `SharedPoller`, and OID/BER codec helpers with GIL release during Tokio I/O, `maturin` wheel builds, and `pytest` suite.

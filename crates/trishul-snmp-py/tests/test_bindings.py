@@ -61,6 +61,10 @@ def _ber_oid(oid: str) -> bytes:
 def _ber_value(val: Any) -> bytes:
     if val is None:
         return _ber_tlv(0x05, b"")
+    if val == "__NO_SUCH_OBJECT__":
+        return _ber_tlv(0x80, b"")
+    if val == "__NO_SUCH_INSTANCE__":
+        return _ber_tlv(0x81, b"")
     if val == "__END_OF_MIB__":
         return _ber_tlv(0x82, b"")
     if isinstance(val, bytes):
@@ -183,7 +187,7 @@ def v2c_responder():
 
 
 def test_version_and_oid_helpers() -> None:
-    assert snmp.__version__ == "0.2.2"
+    assert snmp.__version__ == "0.2.3"
     arcs = snmp.parse_oid("1.3.6.1.2.1.1.1.0")
     assert arcs == [1, 3, 6, 1, 2, 1, 1, 1, 0]
     assert snmp.format_oid(arcs) == "1.3.6.1.2.1.1.1.0"
@@ -296,3 +300,60 @@ def test_shared_poller_multi_target() -> None:
     finally:
         r1.close()
         r2.close()
+
+
+def test_v023_hardening_sentinels_timeout_context_and_same_target() -> None:
+    # H-3: extreme/NaN/negative timeouts raise ValueError instead of panicking.
+    for bad_timeout in (1e20, float("inf"), float("nan"), -1.0, 0.0):
+        with pytest.raises(ValueError):
+            snmp.V2cClient("127.0.0.1", port=161, timeout=bad_timeout)
+        with pytest.raises(ValueError):
+            snmp.SharedPoller(timeout=bad_timeout)
+
+    # M-4: NoSuchObject, NoSuchInstance, EndOfMibView are distinct sentinels (not None).
+    mib = {
+        "1.3.6.1.2.1.1.1.0": "__NO_SUCH_OBJECT__",
+        "1.3.6.1.2.1.1.2.0": "__NO_SUCH_INSTANCE__",
+        "1.3.6.1.2.1.1.3.0": "__END_OF_MIB__",
+        "1.3.6.1.2.1.1.4.0": None,
+        "1.3.6.1.2.1.1.5.0": b"alpha",
+        "1.3.6.1.2.1.1.6.0": b"beta",
+    }
+    responder = _LoopbackV2cResponder(mib)
+    responder.start()
+    try:
+        # L-4: context manager and close() on V2cClient.
+        with snmp.V2cClient(
+            "127.0.0.1", port=responder.port, community="public", timeout=1.0, retries=1
+        ) as client:
+            _, v_nso = client.get("1.3.6.1.2.1.1.1.0")
+            _, v_nsi = client.get("1.3.6.1.2.1.1.2.0")
+            _, v_eom = client.get("1.3.6.1.2.1.1.3.0")
+            _, v_null = client.get("1.3.6.1.2.1.1.4.0")
+
+            assert isinstance(v_nso, snmp.NoSuchObject)
+            assert isinstance(v_nsi, snmp.NoSuchInstance)
+            assert isinstance(v_eom, snmp.EndOfMibView)
+            assert v_null is None
+            assert v_nso is not None
+            assert not bool(v_nso)
+            assert not bool(v_nsi)
+            assert not bool(v_eom)
+            assert v_nso == snmp.NoSuchObject()
+            assert v_nso != snmp.NoSuchInstance()
+
+        # H-2 & L-4: concurrent SharedPoller.poll_v2c targeting the same (host, port)
+        # + context manager support.
+        with snmp.SharedPoller(timeout=1.0, retries=1, max_concurrency=4) as poller:
+            results = poller.poll_v2c(
+                [
+                    ("127.0.0.1", responder.port, "public", "1.3.6.1.2.1.1.5.0"),
+                    ("127.0.0.1", responder.port, "public", "1.3.6.1.2.1.1.6.0"),
+                ]
+            )
+            assert results == [
+                ("1.3.6.1.2.1.1.5.0", b"alpha"),
+                ("1.3.6.1.2.1.1.6.0", b"beta"),
+            ]
+    finally:
+        responder.close()

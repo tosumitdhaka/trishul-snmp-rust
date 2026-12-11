@@ -1,11 +1,12 @@
-//! Enum/BITS/units enrichment
+//! Enum, `BITS`, `UNITS`, and RFC 2579 `DISPLAY-HINT` value enrichment.
 //!
-//! `enrich_varbinds` attaches the symbolic name and value-rendering metadata
-//! to each varbind when a bundle is available: enum labels render as
-//! `up(1)`, BITS octet strings as `red(0) green(1)`, OBJECT IDENTIFIER values
-//! translate to symbolic form, and UNITS clauses are attached for consumers.
-//! Without a bundle only the raw display string is populated (matching the
-//! reference's `enrich_varbinds(None, …)`).
+//! [`enrich_varbinds`] attaches symbolic names and value-rendering metadata to
+//! each varbind when a [`MibBundle`] is available: enum labels render as
+//! `up(1)`, `BITS` octet strings as `red(0) green(1)`, textual conventions with
+//! RFC 2579 `DISPLAY-HINT` format integers and octet strings (scaled decimals,
+//! MAC addresses, IPv4, `DateAndTime`, ASCII/UTF-8), `OBJECT IDENTIFIER` values
+//! translate to symbolic form, and `UNITS` clauses are attached for consumers.
+//! Without a bundle, only the raw display string is populated.
 
 use std::collections::BTreeMap;
 
@@ -13,8 +14,7 @@ use crate::mib::MibBundle;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::{OidMatch, VarBind, VarBindEnrichment};
 
-/// Attaches symbolic names and value metadata when a bundle is available
-///.
+/// Attaches symbolic names and value metadata when a bundle is available.
 pub fn enrich_varbinds(bundle: Option<&MibBundle>, varbinds: Vec<VarBind>) -> Vec<VarBind> {
     if bundle.is_none() {
         // Fresh varbinds, exactly like render.py:22–30: enrichment fields are
@@ -112,7 +112,8 @@ fn render_value(
 fn resolve_display_hint<'a>(bundle: &'a MibBundle, match_: &OidMatch) -> Option<&'a str> {
     let node = resolve_node(bundle, match_)?;
     let syntax = node.syntax.as_deref()?;
-    let type_record = bundle.resolve_type(&match_.module, syntax)?;
+    let base_syntax = syntax.split('(').next().unwrap_or(syntax).trim();
+    let type_record = bundle.resolve_type(&match_.module, base_syntax)?;
     type_record
         .display_hint
         .as_deref()
@@ -277,6 +278,15 @@ pub(crate) fn format_octet_display_hint(bytes: &[u8], hint: &str) -> Option<Stri
         } else {
             1
         };
+
+        if repeat_times == 0 {
+            if pos < bytes.len()
+                && let Some(term) = spec.terminator
+            {
+                out.push(term);
+            }
+            continue;
+        }
 
         for rep in 0..repeat_times {
             if pos >= bytes.len() {
@@ -982,5 +992,15 @@ mod tests {
         assert_eq!(enriched[1].display_value(), Some("aa:bb:cc:dd:ee:ff"));
         // Malformed hint falls back to standard Display
         assert_eq!(enriched[2].display_value(), Some("99"));
+    }
+
+    #[test]
+    fn octet_display_hint_zero_repeat_emits_terminator_when_bytes_remain() {
+        // "*1x:/1d" with repeat count = 0 should still emit the '/' terminator
+        // before formatting the remaining bytes with "1d".
+        assert_eq!(
+            format_octet_display_hint(&[0, 42], "*1x:/1d"),
+            Some("/42".to_string())
+        );
     }
 }

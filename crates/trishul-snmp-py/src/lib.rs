@@ -2,26 +2,24 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
-use trishul_snmp::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use trishul_snmp::codec::message::{SnmpVersion, decode_message, encode_message_parts};
 use trishul_snmp::codec::pdu::{Pdu, StandardPduKind};
 use trishul_snmp::error::TransportError;
-use trishul_snmp::security::SecurityModel;
-use trishul_snmp::security::community::CommunityModel;
-use trishul_snmp::session::SnmpSession;
-use trishul_snmp::time::SystemRng;
-use trishul_snmp::transport::dispatcher::RequestDispatcher;
 use trishul_snmp::transport::shared::SharedUdpTransport;
-use trishul_snmp::transport::udp::UdpTransport;
 use trishul_snmp::{
-    AuthKey, AuthProtocol, Error, Manager, Oid, PrivKey, PrivProtocol, SnmpValue, UsmUser,
-    V2cConfig, V3Config, VarBind, WalkOptions,
+    AuthKey, AuthProtocol, Error, ErrorStatus, Manager, Oid, PrivKey, PrivProtocol, SnmpValue,
+    UsmUser, V2cConfig, V3Config, VarBind, WalkOptions,
 };
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -44,23 +42,88 @@ fn map_snmp_error(err: Error) -> PyErr {
     }
 }
 
+const DEFAULT_MAX_CONCURRENCY: usize = 256;
+
+/// Sentinel value representing SNMPv2c/v3 `noSuchObject` (tag `0x80`).
+#[pyclass(frozen, eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NoSuchObject;
+
+#[pymethods]
+impl NoSuchObject {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "NoSuchObject()"
+    }
+
+    fn __bool__(&self) -> bool {
+        false
+    }
+}
+
+/// Sentinel value representing SNMPv2c/v3 `noSuchInstance` (tag `0x81`).
+#[pyclass(frozen, eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NoSuchInstance;
+
+#[pymethods]
+impl NoSuchInstance {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "NoSuchInstance()"
+    }
+
+    fn __bool__(&self) -> bool {
+        false
+    }
+}
+
+/// Sentinel value representing SNMPv2c/v3 `endOfMibView` (tag `0x82`).
+#[pyclass(frozen, eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EndOfMibView;
+
+#[pymethods]
+impl EndOfMibView {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "EndOfMibView()"
+    }
+
+    fn __bool__(&self) -> bool {
+        false
+    }
+}
+
 fn duration_from_secs(secs: f64) -> PyResult<Duration> {
     if !secs.is_finite() || secs <= 0.0 {
         return Err(PyValueError::new_err(
             "timeout must be a positive finite number of seconds",
         ));
     }
-    Ok(Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs).map_err(|_| PyValueError::new_err("timeout is out of range"))
 }
 
 fn snmp_value_to_py(py: Python<'_>, val: &SnmpValue) -> PyResult<PyObject> {
     Ok(match val {
         SnmpValue::Integer(v) => v.into_pyobject(py)?.into_any().unbind(),
         SnmpValue::OctetString(b) | SnmpValue::Opaque(b) => PyBytes::new(py, b).into_any().unbind(),
-        SnmpValue::Null
-        | SnmpValue::NoSuchObject
-        | SnmpValue::NoSuchInstance
-        | SnmpValue::EndOfMibView => py.None(),
+        SnmpValue::Null => py.None(),
+        SnmpValue::NoSuchObject => Py::new(py, NoSuchObject)?.into_any(),
+        SnmpValue::NoSuchInstance => Py::new(py, NoSuchInstance)?.into_any(),
+        SnmpValue::EndOfMibView => Py::new(py, EndOfMibView)?.into_any(),
         SnmpValue::ObjectIdentifier(oid) => oid.display().into_pyobject(py)?.into_any().unbind(),
         SnmpValue::IpAddress(ip) => ip.to_string().into_pyobject(py)?.into_any().unbind(),
         SnmpValue::Counter32(v) | SnmpValue::Gauge32(v) | SnmpValue::TimeTicks(v) => {
@@ -74,12 +137,17 @@ fn varbind_to_py(py: Python<'_>, vb: &VarBind) -> PyResult<(String, PyObject)> {
     Ok((vb.oid.display(), snmp_value_to_py(py, &vb.value)?))
 }
 
-fn varbinds_to_py(py: Python<'_>, vbs: &[VarBind]) -> PyResult<Vec<(String, PyObject)>> {
-    let mut out = Vec::with_capacity(vbs.len());
+fn varbinds_to_py(py: Python<'_>, vbs: &[VarBind]) -> PyResult<Py<PyList>> {
+    let mut oid_buf = String::with_capacity(64);
+    let mut items: Vec<Bound<'_, PyTuple>> = Vec::with_capacity(vbs.len());
     for vb in vbs {
-        out.push(varbind_to_py(py, vb)?);
+        oid_buf.clear();
+        let _ = write!(&mut oid_buf, "{}", vb.oid);
+        let py_oid = PyString::new(py, &oid_buf).into_any();
+        let py_val = snmp_value_to_py(py, &vb.value)?.into_bound(py);
+        items.push(PyTuple::new(py, [py_oid, py_val])?);
     }
-    Ok(out)
+    Ok(PyList::new(py, items)?.unbind())
 }
 
 fn parse_auth_protocol(name: &str) -> PyResult<AuthProtocol> {
@@ -111,19 +179,44 @@ fn parse_priv_protocol(name: &str) -> PyResult<PrivProtocol> {
 }
 
 async fn manager_get_many(manager: Arc<Manager>, oids: Vec<String>) -> Result<Vec<VarBind>, Error> {
-    let mut handles = Vec::with_capacity(oids.len());
-    for oid in oids {
+    if oids.len() == 1 {
+        let vb = manager
+            .get_one(oids.into_iter().next().expect("len == 1"))
+            .await?;
+        return Ok(vec![vb]);
+    }
+    // Fast path: batch into a single multi-OID GET PDU (with automatic TooBig
+    // splitting inside `Manager::get`), falling back to bounded concurrent
+    // single-OID requests only if the agent returns a non-zero error_status or
+    // mismatched varbind count.
+    if let Ok(resp) = manager.get(oids.iter().map(String::as_str)).await
+        && resp.error_status == ErrorStatus::NoError
+        && resp.varbinds.len() == oids.len()
+    {
+        return Ok(resp.varbinds);
+    }
+    let total = oids.len();
+    let sem = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENCY));
+    let mut set = JoinSet::new();
+    for (idx, oid) in oids.into_iter().enumerate() {
         let mgr = Arc::clone(&manager);
-        handles.push(tokio::spawn(async move { mgr.get_one(oid).await }));
+        let permit_sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = permit_sem
+                .acquire_owned()
+                .await
+                .map_err(|e| Error::InvalidInput(format!("semaphore closed: {e}")))?;
+            let vb = mgr.get_one(oid).await?;
+            Ok::<(usize, VarBind), Error>((idx, vb))
+        });
     }
-    let mut results = Vec::with_capacity(handles.len());
-    for handle in handles {
-        let vb = handle
-            .await
+    let mut ordered: Vec<Option<VarBind>> = vec![None; total];
+    while let Some(joined) = set.join_next().await {
+        let (idx, vb) = joined
             .map_err(|e| Error::InvalidInput(format!("concurrent task join failure: {e}")))??;
-        results.push(vb);
+        ordered[idx] = Some(vb);
     }
-    Ok(results)
+    Ok(ordered.into_iter().flatten().collect())
 }
 
 /// Parses a dotted OID string (for example `"1.3.6.1.2.1.1.1.0"`) into its integer arcs.
@@ -140,6 +233,26 @@ fn format_oid(arcs: Vec<u32>) -> PyResult<String> {
     Ok(oid.display())
 }
 
+fn encode_v2c_get_inner(
+    community: &[u8],
+    request_id: i32,
+    oids: &[String],
+) -> Result<Vec<u8>, Error> {
+    let mut varbinds = Vec::with_capacity(oids.len());
+    for oid_str in oids {
+        let oid = Oid::parse(oid_str).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        varbinds.push(VarBind::new(oid, SnmpValue::Null));
+    }
+    let pdu = Pdu::Standard {
+        kind: StandardPduKind::GetRequest,
+        request_id,
+        error_status: 0,
+        error_index: 0,
+        varbinds,
+    };
+    encode_message_parts(SnmpVersion::V2c, community, &pdu).map_err(Error::from)
+}
+
 /// Encodes an SNMPv2c `GetRequest` message into BER wire bytes.
 #[pyfunction]
 fn encode_v2c_get(
@@ -151,38 +264,28 @@ fn encode_v2c_get(
     if oids.is_empty() {
         return Err(PyValueError::new_err("oids must not be empty"));
     }
-    let community_owned = community.to_vec();
-    let encoded = py
-        .allow_threads(move || {
-            let mut varbinds = Vec::with_capacity(oids.len());
-            for oid_str in &oids {
-                let oid = Oid::parse(oid_str).map_err(|e| Error::InvalidInput(e.to_string()))?;
-                varbinds.push(VarBind::new(oid, SnmpValue::Null));
-            }
-            let msg = SnmpMessage {
-                version: SnmpVersion::V2c,
-                community: community_owned,
-                pdu: Pdu::Standard {
-                    kind: StandardPduKind::GetRequest,
-                    request_id,
-                    error_status: 0,
-                    error_index: 0,
-                    varbinds,
-                },
-            };
-            encode_message(&msg).map_err(Error::from)
-        })
-        .map_err(map_snmp_error)?;
+    // Avoid GIL release/reacquire and community cloning on small packets where
+    // BER encoding takes < 1 µs.
+    let encoded = if oids.len() <= 16 {
+        encode_v2c_get_inner(community, request_id, &oids).map_err(map_snmp_error)?
+    } else {
+        let community_owned = community.to_vec();
+        py.allow_threads(move || encode_v2c_get_inner(&community_owned, request_id, &oids))
+            .map_err(map_snmp_error)?
+    };
     Ok(PyBytes::new(py, &encoded).unbind())
 }
 
 /// Decodes a BER-encoded SNMPv1/v2c message into a Python dictionary.
 #[pyfunction]
 fn decode_v2c(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyDict>> {
-    let raw = data.to_vec();
-    let msg = py
-        .allow_threads(move || decode_message(&raw).map_err(Error::from))
-        .map_err(map_snmp_error)?;
+    let msg = if data.len() <= 1024 {
+        decode_message(data).map_err(|e| map_snmp_error(Error::from(e)))?
+    } else {
+        let raw = data.to_vec();
+        py.allow_threads(move || decode_message(&raw).map_err(Error::from))
+            .map_err(map_snmp_error)?
+    };
 
     let dict = PyDict::new(py);
     let version = match msg.version {
@@ -280,10 +383,10 @@ impl V2cClient {
         varbind_to_py(py, &vb)
     }
 
-    /// Issues parallel SNMPv2c GET requests in Tokio for all `oids`, preserving input order.
-    fn get_many(&self, py: Python<'_>, oids: Vec<String>) -> PyResult<Vec<(String, PyObject)>> {
+    /// Issues SNMPv2c GET requests for all `oids`, preserving input order.
+    fn get_many(&self, py: Python<'_>, oids: Vec<String>) -> PyResult<Py<PyList>> {
         if oids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PyList::empty(py).unbind());
         }
         let mgr = Arc::clone(&self.manager);
         let vbs = py
@@ -293,7 +396,7 @@ impl V2cClient {
     }
 
     /// Walks the subtree rooted at `root_oid` using `GetNextRequest`.
-    fn walk(&self, py: Python<'_>, root_oid: String) -> PyResult<Vec<(String, PyObject)>> {
+    fn walk(&self, py: Python<'_>, root_oid: String) -> PyResult<Py<PyList>> {
         let mgr = Arc::clone(&self.manager);
         let opts = WalkOptions::default().with_bulk(false);
         let vbs = py
@@ -309,7 +412,7 @@ impl V2cClient {
         py: Python<'_>,
         root_oid: String,
         max_repetitions: u32,
-    ) -> PyResult<Vec<(String, PyObject)>> {
+    ) -> PyResult<Py<PyList>> {
         if max_repetitions == 0 {
             return Err(PyValueError::new_err(
                 "max_repetitions must be greater than 0",
@@ -323,6 +426,27 @@ impl V2cClient {
             .allow_threads(move || runtime().block_on(mgr.bulkwalk(root_oid, opts)))
             .map_err(map_snmp_error)?;
         varbinds_to_py(py, &vbs)
+    }
+
+    /// Closes the underlying UDP socket and releases transport resources.
+    fn close(&self, py: Python<'_>) {
+        let mgr = Arc::clone(&self.manager);
+        py.allow_threads(move || runtime().block_on(mgr.close()));
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.close(py);
     }
 }
 
@@ -385,10 +509,10 @@ impl V3Client {
         varbind_to_py(py, &vb)
     }
 
-    /// Issues parallel SNMPv3 GET requests in Tokio for all `oids`, preserving input order.
-    fn get_many(&self, py: Python<'_>, oids: Vec<String>) -> PyResult<Vec<(String, PyObject)>> {
+    /// Issues SNMPv3 GET requests for all `oids`, preserving input order.
+    fn get_many(&self, py: Python<'_>, oids: Vec<String>) -> PyResult<Py<PyList>> {
         if oids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PyList::empty(py).unbind());
         }
         let mgr = Arc::clone(&self.manager);
         let vbs = py
@@ -398,7 +522,7 @@ impl V3Client {
     }
 
     /// Walks the subtree rooted at `root_oid` using `GetNextRequest`.
-    fn walk(&self, py: Python<'_>, root_oid: String) -> PyResult<Vec<(String, PyObject)>> {
+    fn walk(&self, py: Python<'_>, root_oid: String) -> PyResult<Py<PyList>> {
         let mgr = Arc::clone(&self.manager);
         let opts = WalkOptions::default().with_bulk(false);
         let vbs = py
@@ -414,7 +538,7 @@ impl V3Client {
         py: Python<'_>,
         root_oid: String,
         max_repetitions: u32,
-    ) -> PyResult<Vec<(String, PyObject)>> {
+    ) -> PyResult<Py<PyList>> {
         if max_repetitions == 0 {
             return Err(PyValueError::new_err(
                 "max_repetitions must be greater than 0",
@@ -429,32 +553,72 @@ impl V3Client {
             .map_err(map_snmp_error)?;
         varbinds_to_py(py, &vbs)
     }
+
+    /// Closes the underlying UDP socket and releases transport resources.
+    fn close(&self, py: Python<'_>) {
+        let mgr = Arc::clone(&self.manager);
+        py.allow_threads(move || runtime().block_on(mgr.close()));
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.close(py);
+    }
 }
+
+type CachedSessionMap = HashMap<(String, u16, String), Arc<Manager>>;
+
+const MAX_CACHED_POLLER_SESSIONS: usize = 4096;
 
 /// Shared-socket multi-target SNMPv2c fleet poller backed by `SharedUdpTransport`.
 #[pyclass]
 struct SharedPoller {
     shared: Arc<SharedUdpTransport>,
+    sessions: Arc<tokio::sync::Mutex<CachedSessionMap>>,
     timeout: Duration,
     retries: u32,
+    max_concurrency: usize,
 }
 
 #[pymethods]
 impl SharedPoller {
     #[new]
-    #[pyo3(signature = (timeout=2.0, retries=2))]
-    fn new(py: Python<'_>, timeout: f64, retries: u32) -> PyResult<Self> {
+    #[pyo3(signature = (timeout=2.0, retries=2, bind_addr="0.0.0.0:0", max_concurrency=DEFAULT_MAX_CONCURRENCY))]
+    fn new(
+        py: Python<'_>,
+        timeout: f64,
+        retries: u32,
+        bind_addr: &str,
+        max_concurrency: usize,
+    ) -> PyResult<Self> {
         let timeout_dur = duration_from_secs(timeout)?;
-        let bind_addr: SocketAddr = "0.0.0.0:0"
+        if max_concurrency == 0 {
+            return Err(PyValueError::new_err(
+                "max_concurrency must be greater than 0",
+            ));
+        }
+        let parsed_bind: SocketAddr = bind_addr
             .parse()
-            .expect("static IPv4 wildcard socket address is valid");
+            .map_err(|e| PyValueError::new_err(format!("invalid bind_addr '{bind_addr}': {e}")))?;
         let shared = py
-            .allow_threads(|| runtime().block_on(SharedUdpTransport::bind(bind_addr)))
+            .allow_threads(|| runtime().block_on(SharedUdpTransport::bind(parsed_bind)))
             .map_err(|e| map_snmp_error(Error::from(e)))?;
         Ok(Self {
             shared,
+            sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             timeout: timeout_dur,
             retries,
+            max_concurrency,
         })
     }
 
@@ -463,70 +627,110 @@ impl SharedPoller {
         &self,
         py: Python<'_>,
         targets: Vec<(String, u16, String, String)>,
-    ) -> PyResult<Vec<(String, PyObject)>> {
+    ) -> PyResult<Py<PyList>> {
         if targets.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PyList::empty(py).unbind());
         }
+        let total = targets.len();
         let shared = Arc::clone(&self.shared);
+        let sessions = Arc::clone(&self.sessions);
         let timeout = self.timeout;
         let retries = self.retries;
+        let max_concurrency = self.max_concurrency;
 
         let vbs = py
             .allow_threads(move || {
                 runtime().block_on(async move {
-                    let mut handles = Vec::with_capacity(targets.len());
-                    for (host, port, community, oid) in targets {
+                    let sem = Arc::new(Semaphore::new(max_concurrency));
+                    let mut set = JoinSet::new();
+                    for (idx, (host, port, community, oid)) in targets.into_iter().enumerate() {
                         let shared_ref = Arc::clone(&shared);
-                        handles.push(tokio::spawn(async move {
-                            let peer = tokio::net::lookup_host((host.as_str(), port))
-                                .await
-                                .map_err(TransportError::io)?
-                                .find(SocketAddr::is_ipv4)
-                                .ok_or_else(|| {
-                                    Error::InvalidInput(format!(
-                                        "could not resolve IPv4 address for {host}:{port}"
-                                    ))
-                                })?;
-                            let target_transport: Arc<dyn UdpTransport> =
-                                Arc::new(shared_ref.target(peer));
-                            target_transport.open().await?;
-                            let security = Arc::new(SecurityModel::Community(CommunityModel::new(
-                                community.into_bytes(),
-                                SnmpVersion::V2c,
-                            )?));
-                            let dispatcher = RequestDispatcher::new(
-                                Arc::clone(&target_transport),
-                                Arc::clone(&security),
-                                timeout,
-                                retries,
-                                Arc::new(SystemRng),
-                            )?;
-                            let session = SnmpSession::from_parts(
-                                security,
-                                target_transport,
-                                dispatcher,
-                                None,
-                            );
-                            let mgr = Manager::from_session(session, SnmpVersion::V2c);
-                            let vb = mgr.get_one(oid).await?;
-                            mgr.close().await;
-                            Ok::<VarBind, Error>(vb)
-                        }));
+                        let sessions_ref = Arc::clone(&sessions);
+                        let permit_sem = Arc::clone(&sem);
+                        set.spawn(async move {
+                            let _permit = permit_sem.acquire_owned().await.map_err(|e| {
+                                Error::InvalidInput(format!("semaphore closed: {e}"))
+                            })?;
+                            let key = (host.clone(), port, community.clone());
+                            let cached = {
+                                let guard = sessions_ref.lock().await;
+                                guard.get(&key).cloned()
+                            };
+                            let (mgr, ephemeral) = if let Some(mgr) = cached {
+                                (mgr, false)
+                            } else {
+                                let cfg = V2cConfig::new(host, community)
+                                    .with_port(port)
+                                    .with_timeout(timeout)
+                                    .with_retries(retries);
+                                let new_mgr =
+                                    Arc::new(Manager::connect_v2c_shared(cfg, &shared_ref).await?);
+                                let mut guard = sessions_ref.lock().await;
+                                if let Some(existing) = guard.get(&key).cloned() {
+                                    drop(guard);
+                                    new_mgr.close().await;
+                                    (existing, false)
+                                } else if guard.len() < MAX_CACHED_POLLER_SESSIONS {
+                                    guard.insert(key, Arc::clone(&new_mgr));
+                                    (new_mgr, false)
+                                } else {
+                                    (new_mgr, true)
+                                }
+                            };
+                            let res = mgr.get_one(oid).await;
+                            if ephemeral {
+                                mgr.close().await;
+                            }
+                            Ok::<(usize, VarBind), Error>((idx, res?))
+                        });
                     }
 
-                    let mut out = Vec::with_capacity(handles.len());
-                    for handle in handles {
-                        let vb = handle.await.map_err(|e| {
+                    let mut ordered: Vec<Option<VarBind>> = vec![None; total];
+                    while let Some(joined) = set.join_next().await {
+                        let (idx, vb) = joined.map_err(|e| {
                             Error::InvalidInput(format!("concurrent poll task join failure: {e}"))
                         })??;
-                        out.push(vb);
+                        ordered[idx] = Some(vb);
                     }
-                    Ok::<Vec<VarBind>, Error>(out)
+                    Ok::<Vec<VarBind>, Error>(ordered.into_iter().flatten().collect())
                 })
             })
             .map_err(map_snmp_error)?;
 
         varbinds_to_py(py, &vbs)
+    }
+
+    /// Stops the shared UDP receive pump task and releases cached sessions and the socket.
+    fn close(&self, py: Python<'_>) {
+        let shared = Arc::clone(&self.shared);
+        let sessions = Arc::clone(&self.sessions);
+        py.allow_threads(move || {
+            runtime().block_on(async move {
+                let drained: Vec<Arc<Manager>> = {
+                    let mut guard = sessions.lock().await;
+                    guard.drain().map(|(_, mgr)| mgr).collect()
+                };
+                for mgr in drained {
+                    mgr.close().await;
+                }
+                shared.close().await;
+            })
+        });
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.close(py);
     }
 }
 
@@ -538,6 +742,9 @@ fn trishul_snmp_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(format_oid, m)?)?;
     m.add_function(wrap_pyfunction!(encode_v2c_get, m)?)?;
     m.add_function(wrap_pyfunction!(decode_v2c, m)?)?;
+    m.add_class::<NoSuchObject>()?;
+    m.add_class::<NoSuchInstance>()?;
+    m.add_class::<EndOfMibView>()?;
     m.add_class::<V2cClient>()?;
     m.add_class::<V3Client>()?;
     m.add_class::<SharedPoller>()?;

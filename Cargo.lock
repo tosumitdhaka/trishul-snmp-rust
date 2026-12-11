@@ -11,6 +11,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -86,7 +87,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bench-rs"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "tokio",
  "trishul-snmp",
@@ -211,6 +212,7 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -1221,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "trishul-snmp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes",
  "cfb-mode",
@@ -1247,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "tsnmp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "trishul-snmp",
 ]

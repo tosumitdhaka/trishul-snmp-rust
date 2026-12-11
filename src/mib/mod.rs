@@ -2,7 +2,7 @@
 //!
 //! The public bundle abstraction: loaded compiled-JSON MIB modules plus the
 //! in-memory indexes for translation and enrichment. `MibBundle` is `Clone`
-//! via `Arc` internals (§3), so it threads cheaply through sessions, manager
+//! via `Arc` internals, so it threads cheaply through sessions, manager
 //! operations, and listeners.
 
 pub mod loader;
@@ -25,8 +25,7 @@ use crate::types::varbind::{OidMatch, VarBind};
 pub use loader::load_bundle;
 pub use model::{MibMemberRef, MibModuleRecord, MibNode, MibTypeRecord};
 
-/// A loaded MIB artifact set used for translation and enrichment
-///.
+/// A loaded MIB artifact set used for translation and enrichment.
 #[derive(Clone, Debug)]
 pub struct MibBundle {
     inner: Arc<RegistryInner>,
@@ -55,8 +54,7 @@ impl MibBundle {
         self.inner.modules()
     }
 
-    /// Translates symbolic targets to numeric OIDs and vice versa
-    ///.
+    /// Translates symbolic targets to numeric OIDs and vice versa.
     pub fn translate(&self, target: &str) -> Result<String, Error> {
         let stripped = target.trim();
         if stripped.is_empty() {
@@ -73,15 +71,14 @@ impl MibBundle {
         self.display_symbolic(&oid)
     }
 
-    /// Renders a numeric OID using the user-facing symbolic display policy
-    ///. Errors with
+    /// Renders a numeric OID using the user-facing symbolic display policy.
+    /// Errors with
     /// [`TranslationError::UnknownOid`] when nothing matches.
     pub fn display_symbolic(&self, oid: &Oid) -> Result<String, Error> {
         Ok(self.inner.display_symbolic(oid)?)
     }
 
-    /// Renders a resolved OID match using the user-facing display policy
-    ///.
+    /// Renders a resolved OID match using the user-facing display policy.
     #[must_use]
     pub fn display_symbolic_from_match(&self, match_: &OidMatch) -> String {
         self.inner.display_symbolic_from_match(match_)
@@ -133,8 +130,7 @@ impl MibBundle {
         self.inner.resolve_node(module, symbol)
     }
 
-    /// Iterates object nodes, optionally filtered by module and object type
-    ///.
+    /// Iterates object nodes, optionally filtered by module and object type.
     pub fn iter_objects<'a>(
         &'a self,
         module: Option<&str>,
@@ -143,8 +139,7 @@ impl MibBundle {
         self.inner.iter_objects(module, type_filter)
     }
 
-    /// Iterates notification nodes, optionally filtered by module
-    ///.
+    /// Iterates notification nodes, optionally filtered by module.
     pub fn iter_notifications<'a>(
         &'a self,
         module: Option<&str>,
@@ -152,8 +147,7 @@ impl MibBundle {
         self.inner.iter_notifications(module)
     }
 
-    /// Case-insensitive substring search over node names and descriptions
-    ///.
+    /// Case-insensitive substring search over node names and descriptions.
     #[must_use]
     pub fn search(
         &self,
@@ -165,8 +159,7 @@ impl MibBundle {
         self.inner.search(query, module, type_filter, limit)
     }
 
-    /// Attaches symbolic names and value metadata to the varbinds
-    ///.
+    /// Attaches symbolic names and value metadata to the varbinds.
     #[must_use]
     pub fn enrich(&self, varbinds: Vec<VarBind>) -> Vec<VarBind> {
         enrich_varbinds(Some(self), varbinds)

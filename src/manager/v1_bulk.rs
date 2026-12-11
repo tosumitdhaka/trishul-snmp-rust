@@ -52,6 +52,9 @@ pub(crate) async fn v1_get_bulk(
     let mut current: Vec<Option<crate::types::oid::Oid>> =
         oids[split..].iter().cloned().map(Some).collect();
     for _round in 0..max_repetitions {
+        if current.iter().all(Option::is_none) {
+            break;
+        }
         for column in current.iter_mut() {
             let Some(oid) = column.as_ref() else {
                 continue;

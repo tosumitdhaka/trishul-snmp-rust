@@ -130,24 +130,14 @@ impl<'a> WalkStream<'a> {
         })
     }
 
-    /// Yields the next varbind in the subtree, or `None` when the walk ends.
-    pub async fn next(&mut self) -> Option<Result<VarBind, Error>> {
-        if self.max_varbinds.is_some_and(|cap| self.yielded >= cap) {
-            self.done = true;
-            return None;
-        }
-        if let Some(vb) = self.buffer.pop_front() {
-            self.yielded += 1;
-            return Some(Ok(vb));
-        }
-        if self.done {
-            return None;
-        }
-
+    /// Fetches the next batch of varbinds into `self.buffer`.
+    /// Returns `Ok(true)` if at least one item is buffered, `Ok(false)` when
+    /// the walk is exhausted.
+    async fn fetch_next_batch(&mut self) -> Result<bool, Error> {
         loop {
             if self.max_requests.is_some_and(|cap| self.requests >= cap) {
                 self.done = true;
-                return None;
+                return Ok(false);
             }
             self.requests += 1;
 
@@ -160,7 +150,7 @@ impl<'a> WalkStream<'a> {
                 Ok(resp) => resp,
                 Err(err) => {
                     self.done = true;
-                    return Some(Err(err));
+                    return Err(err);
                 }
             };
 
@@ -174,16 +164,16 @@ impl<'a> WalkStream<'a> {
                 }
                 self.done = true;
                 if self.v1 && response.error_status == ErrorStatus::NoSuchName {
-                    return None;
+                    return Ok(false);
                 }
-                return Some(Err(Error::WalkAborted {
+                return Err(Error::WalkAborted {
                     status: response.error_status,
                     index: response.error_index,
-                }));
+                });
             }
             if response.varbinds.is_empty() {
                 self.done = true;
-                return None;
+                return Ok(false);
             }
 
             let mut stop = false;
@@ -199,8 +189,8 @@ impl<'a> WalkStream<'a> {
                 }
                 if self.allow_non_increasing {
                     let seen = self.seen.as_mut().expect("seen set initialized");
-                    if !progressed && varbind.oid == self.current && !seen.contains(&varbind.oid) {
-                        // Agent echoed the starting root before advancing.
+                    if !progressed && varbind.oid == self.current {
+                        // Agent echoed the current cursor OID before advancing.
                         continue;
                     }
                     if seen.contains(&varbind.oid) {
@@ -221,15 +211,17 @@ impl<'a> WalkStream<'a> {
                     } else {
                         &self.current
                     };
-                    if varbind.oid < *prev_oid {
-                        stop = true;
-                        break;
+                    match varbind.oid.cmp(prev_oid) {
+                        std::cmp::Ordering::Less => {
+                            stop = true;
+                            break;
+                        }
+                        std::cmp::Ordering::Equal => continue,
+                        std::cmp::Ordering::Greater => {
+                            self.buffer.push_back(varbind);
+                            progressed = true;
+                        }
                     }
-                    if varbind.oid == *prev_oid {
-                        continue;
-                    }
-                    self.buffer.push_back(varbind);
-                    progressed = true;
                 }
             }
             if progressed && let Some(last) = self.buffer.back() {
@@ -239,21 +231,73 @@ impl<'a> WalkStream<'a> {
             if stop || !progressed {
                 self.done = true;
             }
-            if let Some(vb) = self.buffer.pop_front() {
-                self.yielded += 1;
-                return Some(Ok(vb));
+            if !self.buffer.is_empty() {
+                return Ok(true);
             }
             if self.done {
-                return None;
+                return Ok(false);
             }
         }
     }
 
-    /// Collects all remaining varbinds from the stream.
+    /// Yields the next varbind in the subtree, or `None` when the walk ends.
+    pub async fn next(&mut self) -> Option<Result<VarBind, Error>> {
+        if self.max_varbinds.is_some_and(|cap| self.yielded >= cap) {
+            self.done = true;
+            return None;
+        }
+        if let Some(vb) = self.buffer.pop_front() {
+            self.yielded += 1;
+            return Some(Ok(vb));
+        }
+        if self.done {
+            return None;
+        }
+        match self.fetch_next_batch().await {
+            Ok(true) => {
+                let vb = self.buffer.pop_front()?;
+                self.yielded += 1;
+                Some(Ok(vb))
+            }
+            Ok(false) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Collects all remaining varbinds from the stream, draining each fetched
+    /// batch in bulk rather than polling `next()` per varbind.
     pub async fn collect_all(mut self) -> Result<Vec<VarBind>, Error> {
-        let mut results: Vec<VarBind> = Vec::new();
-        while let Some(item) = self.next().await {
-            results.push(item?);
+        let initial_cap = self
+            .max_varbinds
+            .unwrap_or_else(|| (self.max_repetitions as usize).max(16))
+            .min(4096);
+        let mut results: Vec<VarBind> = Vec::with_capacity(initial_cap);
+        loop {
+            if let Some(cap) = self.max_varbinds {
+                let remaining = cap.saturating_sub(self.yielded);
+                if remaining == 0 {
+                    self.done = true;
+                    break;
+                }
+                if !self.buffer.is_empty() {
+                    let take = self.buffer.len().min(remaining);
+                    results.extend(self.buffer.drain(..take));
+                    self.yielded += take;
+                    if self.yielded >= cap {
+                        self.done = true;
+                        break;
+                    }
+                }
+            } else if !self.buffer.is_empty() {
+                self.yielded += self.buffer.len();
+                results.extend(self.buffer.drain(..));
+            }
+            if self.done {
+                break;
+            }
+            if !self.fetch_next_batch().await? {
+                break;
+            }
         }
         Ok(results)
     }

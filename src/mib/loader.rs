@@ -17,12 +17,10 @@ use crate::mib::model::{MibModuleRecord, normalize_module_payload, validate_sche
 use crate::mib::registry::{OidIndexEntry, RegistryInner};
 use crate::types::oid::Oid;
 
-/// The two sidecar filenames excluded from manifest-less directory discovery
-///.
+/// The two sidecar filenames excluded from manifest-less directory discovery.
 const SIDECAR_FILENAMES: [&str; 2] = ["manifest.json", "oid_index.json"];
 
-/// Loads a bundle from a module JSON file or a directory of module JSON files
-///.
+/// Loads a bundle from a module JSON file or a directory of module JSON files.
 pub fn load_bundle(path: impl AsRef<Path>) -> Result<MibBundle, Error> {
     let source = expanduser(path.as_ref());
     if source.is_file() {
@@ -53,8 +51,7 @@ struct LoadedDirectory {
     oid_index: BTreeMap<Oid, OidIndexEntry>,
 }
 
-/// Loads module files into a registry, rejecting duplicate module names
-///.
+/// Loads module files into a registry, rejecting duplicate module names.
 fn build_registry(
     module_paths: &[PathBuf],
     oid_index: BTreeMap<Oid, OidIndexEntry>,
@@ -86,8 +83,7 @@ fn load_module_json(path: &Path) -> Result<MibModuleRecord, BundleError> {
     normalize_module_payload(&payload, path)
 }
 
-/// Discovers a bundle directory's module files and optional accelerator
-///.
+/// Discovers a bundle directory's module files and optional accelerator.
 fn discover_directory(path: &Path) -> Result<LoadedDirectory, BundleError> {
     let manifest_path = path.join("manifest.json");
     let module_paths = if manifest_path.exists() {

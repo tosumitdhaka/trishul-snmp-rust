@@ -164,18 +164,17 @@ impl std::fmt::Debug for UsmArgs {
     }
 }
 
-/// The SNMPv3 sender-authoritative engine inputs for trap send flows
-///.
+/// The SNMPv3 sender-authoritative engine inputs for trap send flows.
 #[derive(Args, Debug, Clone, Default)]
 pub struct LocalEngineArgs {
     /// SNMPv3 sender local engine-id as hex bytes
     #[arg(long)]
     pub local_engine_id: Option<String>,
     /// SNMPv3 sender local engineBoots
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub local_engine_boots: Option<i64>,
     /// SNMPv3 sender local engineTime
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub local_engine_time: Option<i64>,
 }
 
@@ -187,9 +186,9 @@ pub struct LocalEngineArgs {
 pub struct HiddenLocalEngineArgs {
     #[arg(long, hide = true)]
     pub local_engine_id: Option<String>,
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, allow_hyphen_values = true)]
     pub local_engine_boots: Option<i64>,
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, allow_hyphen_values = true)]
     pub local_engine_time: Option<i64>,
 }
 

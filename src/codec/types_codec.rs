@@ -105,11 +105,19 @@ pub(crate) fn write_oid_content(writer: &mut BerWriter, arcs: &[u32]) -> Result<
     } else {
         80 + u64::from(arcs[1])
     };
-    let (buf, len) = encode_base128_stack(combined);
-    writer.write_bytes(&buf[..len]);
-    for &arc in &arcs[2..] {
-        let (buf, len) = encode_base128_stack(u64::from(arc));
+    if combined < 128 {
+        writer.write_byte(combined as u8);
+    } else {
+        let (buf, len) = encode_base128_stack(combined);
         writer.write_bytes(&buf[..len]);
+    }
+    for &arc in &arcs[2..] {
+        if arc < 128 {
+            writer.write_byte(arc as u8);
+        } else {
+            let (buf, len) = encode_base128_stack(u64::from(arc));
+            writer.write_bytes(&buf[..len]);
+        }
     }
     Ok(())
 }
@@ -178,7 +186,8 @@ pub(crate) fn decode_oid_content(content: &[u8]) -> Result<Oid, ProtocolError> {
             inline[len] = arc32;
             len += 1;
         } else {
-            let mut vec = Vec::with_capacity(INLINE_ARCS + content.len() - offset);
+            let mut vec =
+                Vec::with_capacity((INLINE_ARCS + content.len() - offset).min(MAX_OID_ARCS));
             vec.extend_from_slice(&inline);
             vec.push(arc32);
             heap = Some(vec);
@@ -186,11 +195,13 @@ pub(crate) fn decode_oid_content(content: &[u8]) -> Result<Oid, ProtocolError> {
         offset = next;
     }
 
-    let oid = match heap {
-        Some(vec) => Oid::from_arcs(&vec),
-        None => Oid::from_arcs(&inline[..len]),
-    };
-    oid.map_err(|e| ProtocolError::new(e.0))
+    // All OID invariants (len in 2..=MAX_OID_ARCS, first_arc in 0..=2,
+    // second_arc < 40 when first_arc < 2, all arcs <= OID_ARC_MAX) were
+    // already enforced above during decoding.
+    Ok(match heap {
+        Some(vec) => Oid::from_vec_unchecked(vec),
+        None => Oid::from_arcs_unchecked(&inline[..len]),
+    })
 }
 
 /// Writes an `SnmpValue` TLV directly into `writer`.

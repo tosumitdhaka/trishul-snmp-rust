@@ -1,4 +1,11 @@
-//! SNMP Manager (`v1`, `v2c`, `v3` constructors, get/get_next/get_bulk/walk).
+//! Async SNMP Manager (`v1`, `v2c`, `v3` constructors, `get`/`get_one`/`get_next`/`get_bulk`/`walk`).
+//!
+//! [`Manager`] multiplexes concurrent requests over a single UDP socket (or a
+//! shared [`crate::SharedUdpTransport`] via [`Manager::connect_v1_shared`],
+//! [`Manager::connect_v2c_shared`], and [`Manager::connect_v3_shared`]). Multi-OID
+//! `get` and `get_next` calls automatically halve and retry on `tooBig`
+//! responses, and [`Manager::rediscover_engine`] refreshes SNMPv3 engine state
+//! after agent reboots.
 
 pub mod v1_bulk;
 pub mod walk;
@@ -191,7 +198,14 @@ impl Manager {
     /// Rejects non-zero SNMP `error_status`, empty responses, and responses
     /// containing more than one varbind.
     pub async fn get_one(&self, target: impl IntoTarget) -> Result<VarBind, Error> {
-        let response = self.get([target]).await?;
+        let target = target.try_into_target()?;
+        let oid = self.session.resolve_target(&target)?;
+        let varbinds = vec![VarBind::new(oid, SnmpValue::Null)];
+        let pdu = self
+            .session
+            .exchange_with_recovery(PduKind::GetRequest, varbinds, 0, 0)
+            .await?;
+        let response = self.session.response_from_pdu(pdu)?;
         if response.error_status != ErrorStatus::NoError {
             return Err(Error::WalkAborted {
                 status: response.error_status,
@@ -321,8 +335,9 @@ impl Manager {
         &self,
         targets: impl IntoIterator<Item = impl IntoTarget>,
     ) -> Result<Vec<Oid>, Error> {
-        let mut targets_vec = Vec::new();
-        for target in targets {
+        let iter = targets.into_iter();
+        let mut targets_vec = Vec::with_capacity(iter.size_hint().0);
+        for target in iter {
             targets_vec.push(target.try_into_target()?);
         }
         self.session.resolve_targets(&targets_vec)
@@ -378,6 +393,8 @@ impl Manager {
                         .error_index
                         .saturating_add(u32::try_from(accumulated.len()).unwrap_or(u32::MAX));
                 }
+                accumulated.extend(resp.varbinds);
+                resp.varbinds = accumulated;
                 return Ok(resp);
             }
             accumulated.extend(resp.varbinds);
