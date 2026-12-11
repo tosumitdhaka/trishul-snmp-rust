@@ -1,4 +1,4 @@
-"""End-to-end tests for the trishul_snmp_rs PyO3 bindings."""
+"""End-to-end tests for the trishul_snmp_rust PyO3 bindings."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-import trishul_snmp_rs as snmp
+import trishul_snmp_rust as snmp
 
 
 def _ber_len(n: int) -> bytes:
@@ -183,7 +183,7 @@ def v2c_responder():
 
 
 def test_version_and_oid_helpers() -> None:
-    assert snmp.__version__ == "0.2.0"
+    assert snmp.__version__ == "0.2.1"
     arcs = snmp.parse_oid("1.3.6.1.2.1.1.1.0")
     assert arcs == [1, 3, 6, 1, 2, 1, 1, 1, 0]
     assert snmp.format_oid(arcs) == "1.3.6.1.2.1.1.1.0"

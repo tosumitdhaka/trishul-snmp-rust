@@ -1,4 +1,4 @@
-# trishul-snmp-rs
+# trishul-snmp-rust
 
 Native Rust SNMPv1, SNMPv2c, and SNMPv3 (USM) engine for Python, powered by [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp-rust) and PyO3 (`abi3-py310`).
 
@@ -9,13 +9,13 @@ Native Rust SNMPv1, SNMPv2c, and SNMPv3 (USM) engine for Python, powered by [`tr
 ## Installation
 
 ```bash
-pip install trishul-snmp-rs
+pip install trishul-snmp-rust
 ```
 
 ## Quickstart
 
 ```python
-from trishul_snmp_rs import SharedPoller, V2cClient, V3Client
+from trishul_snmp_rust import SharedPoller, V2cClient, V3Client
 
 # SNMPv2c GET, parallel GET fan-out, walk, and bulkwalk
 client = V2cClient("10.0.0.10", port=161, community="public", timeout=2.0, retries=2)

@@ -3,8 +3,8 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "trishul-snmp-rs"
-version = "0.2.0"
+name = "trishul-snmp-rust"
+version = "0.2.1"
 description = "Native Rust SNMPv1/v2c/v3-USM engine for Python powered by trishul-snmp and PyO3"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,5 +35,5 @@ Repository = "https://github.com/tosumitdhaka/trishul-snmp-rust"
 Issues = "https://github.com/tosumitdhaka/trishul-snmp-rust/issues"
 
 [tool.maturin]
-module-name = "trishul_snmp_rs"
+module-name = "trishul_snmp_rust"
 features = ["pyo3/extension-module"]

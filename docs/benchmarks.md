@@ -1,10 +1,11 @@
-# Benchmarks (`trishul-snmp v0.2.0`)
+# Benchmarks (`trishul-snmp v0.2.x`)
 
-This document records reproducible performance benchmarks for `trishul-snmp-rust v0.2.0`:
+This document records reproducible performance benchmarks for `trishul-snmp-rust`:
 
-1. **`v0.2.0` vs `v0.1.1`** (previous Rust release) — memory footprint, microbenchmark latency & heap allocations, and UDP loopback throughput.
-2. **`trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`** — microbenchmarks, walk/bulkwalk/responder/fleet/5k-MIB workloads, end-to-end UDP loopback throughput, and cold startup latency.
-3. **PyO3 Python Enclosure (`trishul-snmp-rs`)** — calling `trishul-snmp-rust v0.2.0` directly from Python across real FFI (with GIL release during Tokio I/O and full Python object marshaling).
+1. **5-Way Apples-to-Apples (`pysnmp 7.1.32 = 1.00×` Baseline)** — `pysnmp 7.1.32`, pure-Python `trishul-snmp v0.7.2`, `trishul-snmp-rust v0.1.1`, `trishul-snmp-rust v0.2.0` (Native), and `trishul-snmp-rust v0.2.0` (PyO3 `trishul-snmp-rust`).
+2. **`v0.2.0` vs `v0.1.1`** (previous Rust release) — struct memory footprint, microbenchmark latency & heap allocations, and UDP loopback throughput.
+3. **`trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`** — microbenchmarks, walk/bulkwalk/responder/fleet/5k-MIB workloads, end-to-end UDP loopback throughput, and cold startup latency.
+4. **PyO3 Python Bindings (`trishul-snmp-rust`)** — calling `trishul-snmp-rust v0.2.0` directly from Python across real FFI (with GIL release during Tokio I/O and full Python object marshaling).
 
 ## Running the Criterion Suite
 
@@ -31,7 +32,23 @@ cargo bench --all-features --bench codec
 
 ---
 
-## 1. `v0.2.0` vs `v0.1.1` (Previous Version)
+## 1. 5-Way Apples-to-Apples (`pysnmp 7.1.32 = 1.00×` Baseline)
+
+All five implementations were measured on the same Linux `x86_64` 2-vCPU host (`CPython 3.11.2`, `rustc 1.100.1`) over `127.0.0.1` UDP loopback against a 301-OID `SnmpResponder` (`sysDescr.0` + 200-OID walk table `1.3.6.1.2.1.2.2.1.10.1..=200` + 100 trailing OIDs `1.3.6.1.2.1.2.2.1.11.1..=100`). Figures are medians across 5–7 rounds (15 subprocess runs for cold startup).
+
+| Workload | `pysnmp 7.1.32` (1.00×) | `trishul-snmp` Py `v0.7.2` | `trishul-snmp-rust` `v0.1.1` | **`trishul-snmp-rust` `v0.2.0` (Native)** | **`trishul-snmp-rust` `v0.2.0` (PyO3)** |
+|---|---:|---:|---:|---:|---:|
+| **500 seq v2c `GET`** | 2,212 req/s (p50 449.6 µs, **1.00×**) | 12,817 req/s (p50 74.0 µs, **5.79×**) | 29,104 req/s (p50 33.4 µs, **13.16×**) | **42,447 req/s** (p50 23.0 µs, **19.19×**) | 29,250 req/s\* (p50 33.0 µs, **13.22×**) |
+| **32 × 20 conc v2c `GET`** (640 total) | 2,272 req/s (p50 14,049.4 µs, **1.00×**) | 14,398 req/s (p50 2,202.7 µs, **6.34×**) | 79,655 req/s (p50 374.9 µs, **35.06×**) | **157,559 req/s** (p50 185.8 µs, **69.35×**) | 89,390 req/s\* (p50 354.3 µs, **39.34×**) |
+| **200-OID v2c `walk`** (`GetNext`) | 153.92 ms (**1.00×**) | 34.00 ms (**4.53×**) | 7.58 ms (**20.32×**) | **5.37 ms** (**28.69×**) | 5.97 ms (**25.80×**) |
+| **200-OID v2c `bulkwalk`** (`-Cr25`) | 20.78 ms (**1.00×**) | 3.26 ms (**6.37×**) | 530.7 µs (**39.15×**) | **270.5 µs** (**76.81×**) | 423.4 µs (**49.07×**) |
+| **Cold startup / import** | 104.06 ms (**1.00×**) | 18.31 ms lazy (**5.68×**) / 84.78 ms `V2cManager` (**1.23×**) | 1.08 ms `version` (**96.35×**) / 1.16 ms `--help` (**89.71×**) | **0.99 ms** `version` (**105.11×**) / **1.01 ms** `--help` (**103.03×**) | 11.26 ms `import trishul_snmp_rust` (**9.24×**) |
+
+*\*Cross-process against the same external `SnmpResponder`. Against an in-process responder (see Section 4), PyO3 reaches **37,722 req/s** (p50 `25.5 µs`, **17.05×**) sequential and **98,134 req/s** (p50 `298.5 µs`, **43.19×**) concurrent.*
+
+---
+
+## 2. `v0.2.0` vs `v0.1.1` (Previous Rust Release)
 
 ### Struct Memory Footprint (`std::mem::size_of`)
 
@@ -71,7 +88,7 @@ cargo bench --all-features --bench codec
 
 ---
 
-## 2. `trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`
+## 3. `trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`
 
 ### Microbenchmarks (Median Latency)
 
@@ -117,7 +134,7 @@ Additional Rust Criterion baselines (`v0.2.0`):
 | Workload | `pysnmp 7.1.32` | `trishul-snmp` Python `v0.7.2` | `trishul-snmp-rust v0.2.0` | Rust vs Py `trishul-snmp` | Rust vs `pysnmp` |
 |---|---:|---:|---:|---:|---:|
 | 500 sequential v2c GET | 2,212 req/s (226.0 ms, p50 449.6 µs) | 12,817 req/s (39.0 ms, p50 74.0 µs) | **42,447 req/s** (11.78 ms, p50 23.0 µs) | **3.31×** | **19.19×** |
-| 32 × 20 concurrent v2c GET (640 total, shared client) | 2,272 req/s (281.6 ms, p50 14,049.4 µs) | 14,398 req/s (44.5 ms, p50 2,202.7 µs) | **157,559 req/s** (4.06 ms, p50 185.8 µs) | **10.94×** | **69.34×** |
+| 32 × 20 concurrent v2c GET (640 total, shared client) | 2,272 req/s (281.6 ms, p50 14,049.4 µs) | 14,398 req/s (44.5 ms, p50 2,202.7 µs) | **157,559 req/s** (4.06 ms, p50 185.8 µs) | **10.94×** | **69.35×** |
 
 ### Cold Startup / CLI Overhead (Median Subprocess Wall Time)
 
@@ -126,19 +143,20 @@ Additional Rust Criterion baselines (`v0.2.0`):
 | Rust `tsnmp version` (`v0.2.0` release binary) | **0.99 ms** | 1.0× |
 | Rust `tsnmp --help` (`v0.2.0` release binary) | **1.01 ms** | 1.0× |
 | Empty Python (`python3 -c "pass"`) | 9.33 ms | 9.3× slower |
+| Python `import trishul_snmp_rust` (PyO3 `v0.2.0`) | 11.26 ms | 11.1× slower |
 | Python `import trishul_snmp` (`v0.7.2` lazy) | 18.31 ms | 18.2× slower |
 | Python `from trishul_snmp import V2cManager` | 84.78 ms | 84.1× slower |
 | Python `import pysnmp.hlapi.v3arch.asyncio` (`7.1.32`) | 104.06 ms | 103.2× slower |
 
 ---
 
-## 3. PyO3 Python Enclosure (`trishul-snmp-rs`) vs Native Rust & Pure Python
+## 4. PyO3 Python Bindings (`trishul-snmp-rust`) vs Native Rust & Pure Python
 
 Measured using the release-mode PyO3 `cdylib` (`abi3-py310`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `1.4 MiB`) on the same Linux `x86_64` 2-vCPU host (CPython `3.11.2`). Every measurement crosses the real Python ↔ Rust FFI boundary, releases the GIL (`py.allow_threads`) during Tokio UDP I/O, and returns native Python `list`/`tuple`/`bytes`/`int`/`str` objects.
 
 ### Codec, USM v3 & OID Microbenchmarks (Median Latency)
 
-| Workload | Native Rust `v0.2.0` | PyO3 (`trishul-snmp-rs`) | Pure Python `v0.7.2` | PyO3 vs Pure Python | FFI Overhead vs Rust |
+| Workload | Native Rust `v0.2.0` | PyO3 (`trishul-snmp-rust`) | Pure Python `v0.7.2` | PyO3 vs Pure Python | FFI Overhead vs Rust |
 |---|---:|---:|---:|---:|---:|
 | v2c 1-VB `GetRequest` encode | 97.5 ns | **322.0 ns** | 2,737.4 ns | **8.5×** | 3.3× (+224 ns) |
 | v2c 1-VB `GetRequest` decode | 146.3 ns | **546.6 ns** | 5,253.6 ns | **9.6×** | 3.7× (+400 ns) |
@@ -149,17 +167,17 @@ Measured using the release-mode PyO3 `cdylib` (`abi3-py310`, `lto = "thin"`, `co
 | `Oid::parse` (11 arcs) | 61.0 ns | **169.7 ns** | 1,382.2 ns | **8.1×** | 2.8× (+109 ns) |
 | `Oid::display` (11 arcs) | 161.9 ns | **276.8 ns** | 538.1 ns | **1.9×** | 1.7× (+115 ns) |
 
-### End-to-End UDP Loopback, Walks & Cold Import (`127.0.0.1`)
+### End-to-End UDP Loopback, Walks & Cold Import (`127.0.0.1`, In-Process Responder)
 
-| Workload | Native Rust `v0.2.0` | PyO3 (`trishul-snmp-rs`) | Pure Python `v0.7.2` | `pysnmp 7.1.32` | PyO3 vs Pure Python | PyO3 vs `pysnmp` |
+| Workload | Native Rust `v0.2.0` | PyO3 (`trishul-snmp-rust`) | Pure Python `v0.7.2` | `pysnmp 7.1.32` | PyO3 vs Pure Python | PyO3 vs `pysnmp` |
 |---|---:|---:|---:|---:|---:|---:|
-| 500 seq v2c GET | 42,447 req/s (11.78 ms, p50 23.0 µs) | **37,722 req/s** (13.26 ms, p50 25.5 µs) | 12,817 req/s (39.01 ms, p50 74.0 µs) | 2,212 req/s (226.0 ms, p50 449.6 µs) | **2.9×** | **17.0×** |
-| 200-OID v2c `walk` | 6.49 ms | **4.85 ms** | 34.00 ms | — | **7.0×** | — |
-| 200-OID v2c `bulkwalk` (`-Cr25`) | 372.8 µs | **353.4 µs** | 3.26 ms | — | **9.2×** | — |
+| 500 seq v2c GET | 42,447 req/s (11.78 ms, p50 23.0 µs) | **37,722 req/s** (13.26 ms, p50 25.5 µs) | 12,817 req/s (39.01 ms, p50 74.0 µs) | 2,212 req/s (226.0 ms, p50 449.6 µs) | **2.9×** | **17.05×** |
+| 200-OID v2c `walk` | 5.37 ms | **5.97 ms** (4.85 ms in-proc) | 34.00 ms | 153.92 ms | **5.7×** (7.0× in-proc) | **25.80×** |
+| 200-OID v2c `bulkwalk` (`-Cr25`) | 270.5 µs | **423.4 µs** (353.4 µs in-proc) | 3.26 ms | 20.78 ms | **7.7×** (9.2× in-proc) | **49.07×** |
 | 16 concurrent v2c GET (Batch FFI / Tokio fan-out) | 244.0 µs (65,585 req/s) | **249.5 µs (64,118 req/s)** | 2.32 ms (6,885 req/s) | — | **9.3×** | — |
 | 16 concurrent v2c GET (Per-call `ThreadPoolExecutor`) | 244.0 µs (65,585 req/s) | 0.63–0.96 ms (16.7k–25.4k req/s) | 2.32 ms (6,885 req/s) | — | **2.4–3.7×** | — |
-| 32 × 20 concurrent v2c GET (640 total, Batch FFI) | 157,559 req/s (4.06 ms, p50 185.8 µs) | **98,134 req/s** (6.52 ms, p50 298.5 µs) | 14,398 req/s (44.45 ms, p50 2,202.7 µs) | 2,272 req/s (281.65 ms, p50 14,049.4 µs) | **6.8×** | **43.2×** |
-| Cold import (`import trishul_snmp_rs`) | 1.01 ms (`tsnmp`) | **11.77 ms** (+0.32 ms over bare Python) | 84.78 ms (`V2cManager`) | 104.06 ms | **7.2×** | **8.8×** |
+| 32 × 20 concurrent v2c GET (640 total, Batch FFI) | 157,559 req/s (4.06 ms, p50 185.8 µs) | **98,134 req/s** (6.52 ms, p50 298.5 µs) | 14,398 req/s (44.45 ms, p50 2,202.7 µs) | 2,272 req/s (281.65 ms, p50 14,049.4 µs) | **6.8×** | **43.19×** |
+| Cold import (`import trishul_snmp_rust`) | 1.01 ms (`tsnmp`) | **11.26 ms** | 84.78 ms (`V2cManager`) | 104.06 ms | **7.5×** | **9.24×** |
 
 ### Architectural Takeaways
 
@@ -172,6 +190,6 @@ Measured using the release-mode PyO3 `cdylib` (`abi3-py310`, `lto = "thin"`, `co
 ## Methodology & Notes
 
 - **Environment:** All comparisons ran on the same Linux `x86_64` 2-vCPU host using `rustc 1.100.1` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"`, features `v3,mib`), CPython `3.11.2` with `cryptography` for `trishul-snmp v0.7.2`, and `pysnmp 7.1.32` with `lookupMib=False` and reused `SnmpEngine` / `CommunityData` / `UdpTransportTarget`.
-- **Allocation counting:** Heap allocations and bytes/op in Section 1 were measured in a dedicated pass using a counting `#[global_allocator]` wrapper around `std::alloc::System`.
+- **Allocation counting:** Heap allocations and bytes/op in Section 2 were measured in a dedicated pass using a counting `#[global_allocator]` wrapper around `std::alloc::System`.
 - **`password_to_ku` (SHA-256, 1 MiB RFC 3414 KDF):** Python's `hashlib.sha256` delegates to OpenSSL's hand-tuned x86-64/SHA-NI assembly (`0.54 ms`), whereas Rust's pure-Rust `sha2` crate compiled for generic `x86-64` runs in `2.10 ms` (`0.26×`) while reducing heap usage from `1,048,640 B` to `32 B` (-99.997%). Because `Ku` is cached per passphrase across sessions and fleet-wide via `UsmKeyCache`, this ~1.5 ms difference is a one-time cold setup cost, while warm per-packet `authPriv` wrap/unwrap is **28.9×–36.9× faster** in Rust.
 - **Standalone `verify_auth` zero-allocation trade-off:** The standalone `verify_auth` helper drops heap allocations from 3 (`187 B`) to 0 (`0 B`) via streaming 3-slice HMAC verification (`346.4 ns` vs `325.6 ns`, `0.94×`), bound by one-shot HMAC key-schedule setup. Inside `UsmModel::unwrap_message` (measured by `v3 authPriv warm unwrap`), the cached pre-keyed `CompiledAuthKey` template eliminates key-schedule setup and delivers a **2.07×** end-to-end speedup over `v0.1.1`.

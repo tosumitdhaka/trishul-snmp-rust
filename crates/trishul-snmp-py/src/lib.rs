@@ -1,4 +1,4 @@
-//! PyO3 Python bindings (`trishul_snmp_rs`) for `trishul-snmp`.
+//! PyO3 Python bindings (`trishul_snmp_rust`) for `trishul-snmp`.
 
 #![forbid(unsafe_code)]
 
@@ -530,9 +530,9 @@ impl SharedPoller {
     }
 }
 
-/// Native Rust SNMP engine (`trishul_snmp_rs`) exposed to Python via PyO3.
+/// Native Rust SNMP engine (`trishul_snmp_rust`) exposed to Python via PyO3.
 #[pymodule]
-fn trishul_snmp_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn trishul_snmp_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(parse_oid, m)?)?;
     m.add_function(wrap_pyfunction!(format_oid, m)?)?;

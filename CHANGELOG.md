@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-11
+
+### Added
+
+- **PyPI package & multi-platform wheels (`trishul-snmp-rust` / `trishul_snmp_rust`)**: Renamed the PyO3 Python bindings package to `trishul-snmp-rust` (`import trishul_snmp_rust`), added standalone `crates/trishul-snmp-py/README.md`, and wired ABI3 wheel/sdist builds and PyPI publishing in `.github/workflows/publish.yml`.
+- **5-way benchmark documentation & README overhaul**: Updated `README.md` and `docs/benchmarks.md` with same-machine comparisons across Rust `v0.1.1`, Rust `v0.2.x`, PyO3 `trishul-snmp-rust`, pure Python `trishul-snmp`, and `pysnmp`.
+
+### Fixed
+
+- **CI, conformance & security audit gates**: Fixed `--no-default-features --features mib` test gating (`trap_message()`), `net-snmp` conformance ephemeral port allocation and absent-OID query, `python-bindings` `.venv` activation, and `rustsec/audit-check` check-run permissions.
+- **Dependency & workflow maintenance**: Updated `getrandom` to `0.4` (MSRV 1.85 compatible, removing duplicate `0.3` from `Cargo.lock`), refreshed `serde_json`/`tokio`/`rustix`/`serde`/`pin-project-lite`/`clap`, grouped Dependabot updates in `.github/dependabot.yml`, and bumped GitHub Actions (`checkout@v7`, `setup-python@v7`, `upload-artifact@v7`, `download-artifact@v8`).
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
@@ -14,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Shared-socket `TransportPool`**: `Manager::with_transport_pool` multiplexes many targets over a single UDP socket, avoiding per-target socket exhaustion in large fleet polling.
 - **Fleet-wide `UsmKeyCache`**: `V3Config::with_key_cache` shares derived `Ku` keys across sessions using identical passphrases, avoiding repeated 1 MiB RFC 3414 KDF runs.
 - **Typed `ErrorStatus` & `SnmpValue` ergonomics**: `ErrorStatus` enum covering RFC 3416 codes `0..=18`, `SnmpValue::Integer(i32)` and `Box<Oid>`, lazy `VarBindEnrichment`, and `From` / `Display` / `AsRef` conversions.
-- **Python PyO3 bindings (`crates/trishul-snmp-py` / `trishul-snmp-rs`)**: Zero-`unsafe` ABI3 (Python 3.10+) `cdylib` extension exposing `V2cClient`, `V3Client`, `SharedPoller`, and OID/BER codec helpers with GIL release during Tokio I/O, `maturin` wheel builds, and `pytest` suite.
+- **Python PyO3 bindings (`crates/trishul-snmp-py` / `trishul-snmp-rust`)**: Zero-`unsafe` ABI3 (Python 3.10+) `cdylib` extension exposing `V2cClient`, `V3Client`, `SharedPoller`, and OID/BER codec helpers with GIL release during Tokio I/O, `maturin` wheel builds, and `pytest` suite.
 - **RFC crypto KATs, Criterion benchmarks, `proptest` & `cargo-fuzz`**: RFC 3414/4231/7860/NIST SP 800-38A test vectors, 5 Criterion benchmark suites under `benches/`, expanded `proptest` round-trip/truncation/bit-flip properties, 7 `cargo-fuzz` targets under `fuzz/`, and `examples/{v3_get,mib_walk,responder}.rs`.
 
 ### Changed
