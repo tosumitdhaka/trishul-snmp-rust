@@ -922,6 +922,9 @@ fn v3_config(port: u16, user: UsmUser) -> V3Config {
         retries: 1,
         clock: Arc::new(trishul_snmp::time::SystemClock),
         rng: Arc::new(trishul_snmp::time::SystemRng),
+        context_engine_id: None,
+        retry_policy: Default::default(),
+        engine_cache: None,
         key_cache: None,
     }
 }

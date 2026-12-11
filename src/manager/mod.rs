@@ -3,6 +3,8 @@
 pub mod v1_bulk;
 pub mod walk;
 
+use std::sync::Arc;
+
 use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::PduKind;
 use crate::error::{Error, ProtocolError};
@@ -12,6 +14,7 @@ use crate::mib::MibBundle;
 use crate::security::community::{CommunityConfig, CommunityVersion};
 use crate::session::SnmpSession;
 use crate::target::IntoTarget;
+use crate::transport::shared::SharedUdpTransport;
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::{ErrorStatus, Response, VarBind};
@@ -42,8 +45,32 @@ impl Manager {
             config.community,
             config.timeout,
             config.retries,
+            config.retry_policy,
             config.rng,
             version,
+        )
+        .await?;
+        Ok(Self {
+            session,
+            version: version.into(),
+        })
+    }
+
+    async fn connect_community_shared(
+        config: CommunityConfig,
+        version: CommunityVersion,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        let session = SnmpSession::connect_community_shared(
+            config.host,
+            config.port,
+            config.community,
+            config.timeout,
+            config.retries,
+            config.retry_policy,
+            config.rng,
+            version,
+            shared,
         )
         .await?;
         Ok(Self {
@@ -62,10 +89,40 @@ impl Manager {
         Self::connect_community(config, CommunityVersion::V2c).await
     }
 
-    /// Connects a v3 manager (RFC 3414 discovery runs during connect).
+    /// Connects a v3 manager (RFC 3414 discovery runs during connect unless
+    /// satisfied by a configured [`crate::EngineCache`]).
     #[cfg(feature = "v3")]
     pub async fn connect_v3(config: crate::security::usm::V3Config) -> Result<Self, Error> {
         let session = SnmpSession::connect_v3(config, false).await?;
+        Ok(Self {
+            session,
+            version: SnmpVersion::V3,
+        })
+    }
+
+    /// Connects a v1 manager multiplexing over a shared [`SharedUdpTransport`].
+    pub async fn connect_v1_shared(
+        config: V1Config,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        Self::connect_community_shared(config, CommunityVersion::V1, shared).await
+    }
+
+    /// Connects a v2c manager multiplexing over a shared [`SharedUdpTransport`].
+    pub async fn connect_v2c_shared(
+        config: V2cConfig,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        Self::connect_community_shared(config, CommunityVersion::V2c, shared).await
+    }
+
+    /// Connects a v3 manager multiplexing over a shared [`SharedUdpTransport`].
+    #[cfg(feature = "v3")]
+    pub async fn connect_v3_shared(
+        config: crate::security::usm::V3Config,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        let session = SnmpSession::connect_v3_shared(config, false, shared).await?;
         Ok(Self {
             session,
             version: SnmpVersion::V3,
@@ -99,6 +156,15 @@ impl Manager {
     #[must_use]
     pub fn session(&self) -> &SnmpSession {
         &self.session
+    }
+
+    /// Clears cached SNMPv3 peer engine state (including any shared
+    /// [`crate::EngineCache`] entry) and runs a fresh RFC 3414 discovery probe.
+    ///
+    /// Useful after an agent reboot, engine-ID change, or failover. No-op for
+    /// SNMPv1/v2c managers.
+    pub async fn rediscover_engine(&self) -> Result<(), Error> {
+        self.session.rediscover_engine().await
     }
 
     /// Closes the manager session.

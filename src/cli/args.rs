@@ -228,6 +228,9 @@ pub struct LiveArgs {
     /// SNMPv3 contextName as UTF-8 text (default: empty)
     #[arg(long, default_value = "")]
     pub context_name: String,
+    /// SNMPv3 ScopedPDU contextEngineID as hex (for RFC 3413 proxy polling; defaults to authoritative engineID)
+    #[arg(short = 'E', long)]
+    pub context_engine_id: Option<String>,
     /// Request timeout in seconds (default: 2.0)
     #[arg(long, default_value_t = 2.0)]
     pub timeout: f64,
@@ -314,6 +317,9 @@ pub struct NotifierArgs {
     /// SNMPv3 contextName as UTF-8 text (default: empty)
     #[arg(long, default_value = "")]
     pub context_name: String,
+    /// SNMPv3 ScopedPDU contextEngineID as hex (for RFC 3413 proxy polling; defaults to authoritative engineID)
+    #[arg(short = 'E', long)]
+    pub context_engine_id: Option<String>,
     /// Request timeout in seconds (default: 2.0)
     #[arg(long, default_value_t = 2.0)]
     pub timeout: f64,

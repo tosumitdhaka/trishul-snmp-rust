@@ -12,6 +12,14 @@ updates:
         versions: [">= 0.11.0"]
       - dependency-name: "sha2"
         versions: [">= 0.11.0"]
+      - dependency-name: "hmac"
+        versions: [">= 0.13.0"]
+      - dependency-name: "aes"
+        versions: [">= 0.9.0"]
+      - dependency-name: "cfb-mode"
+        versions: [">= 0.9.0"]
+      - dependency-name: "des"
+        versions: [">= 0.9.0"]
     groups:
       rustcrypto:
         patterns:

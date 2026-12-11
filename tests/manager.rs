@@ -721,6 +721,7 @@ async fn v2c_get_ipv6_loopback_roundtrip() {
             community: "public".to_string(),
             timeout: Duration::from_secs(1),
             retries: 0,
+            retry_policy: Default::default(),
             rng: Arc::new(trishul_snmp::time::SystemRng),
         },
     )
@@ -729,5 +730,98 @@ async fn v2c_get_ipv6_loopback_roundtrip() {
     let response = manager.get(vec!["1.3.6.1.2.1.1.3.0"]).await.unwrap();
     assert_eq!(response.error_status, ErrorStatus::NoError);
     assert_eq!(response.varbinds[0].value, SnmpValue::TimeTicks(54321));
+    agent.stop();
+}
+
+#[tokio::test]
+async fn manager_connect_v2c_shared_multiplexes_two_agents_over_one_socket() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use trishul_snmp::{Manager, SharedUdpTransport, V2cConfig};
+
+    let (agent_a, port_a) = FakeAgent::spawn_configured(
+        common::agent::multi_object_logic(
+            vec![(oid(&SYS_UPTIME), SnmpValue::TimeTicks(1111))],
+            false,
+        ),
+        common::agent::FakeAgentConfig::default(),
+    )
+    .await
+    .unwrap();
+    let (agent_b, port_b) = FakeAgent::spawn_configured(
+        common::agent::multi_object_logic(
+            vec![(oid(&SYS_UPTIME), SnmpValue::TimeTicks(2222))],
+            false,
+        ),
+        common::agent::FakeAgentConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let shared = SharedUdpTransport::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+
+    let mgr_a = Manager::connect_v2c_shared(
+        V2cConfig::new("127.0.0.1", "public")
+            .with_port(port_a)
+            .with_timeout(Duration::from_secs(1))
+            .with_retries(0),
+        &shared,
+    )
+    .await
+    .unwrap();
+    let mgr_b = Manager::connect_v2c_shared(
+        V2cConfig::new("127.0.0.1", "public")
+            .with_port(port_b)
+            .with_timeout(Duration::from_secs(1))
+            .with_retries(0),
+        &shared,
+    )
+    .await
+    .unwrap();
+
+    let (resp_a, resp_b) = tokio::join!(
+        mgr_a.get(["1.3.6.1.2.1.1.3.0"]),
+        mgr_b.get(["1.3.6.1.2.1.1.3.0"])
+    );
+    assert_eq!(
+        resp_a.unwrap().varbinds[0].value,
+        SnmpValue::TimeTicks(1111)
+    );
+    assert_eq!(
+        resp_b.unwrap().varbinds[0].value,
+        SnmpValue::TimeTicks(2222)
+    );
+
+    shared.close().await;
+    agent_a.stop();
+    agent_b.stop();
+}
+
+#[tokio::test]
+async fn retry_policy_backoff_delays_between_timed_out_attempts() {
+    use std::time::Instant;
+    use trishul_snmp::{Error, Manager, RetryPolicy, V2cConfig};
+
+    let (agent, port) = common::agent::silent_agent().await;
+    let mgr = Manager::connect_v2c(
+        V2cConfig::new("127.0.0.1", "public")
+            .with_port(port)
+            .with_timeout(Duration::from_millis(20))
+            .with_retries(2)
+            .with_retry_policy(RetryPolicy::fixed(Duration::from_millis(35))),
+    )
+    .await
+    .unwrap();
+
+    let start = Instant::now();
+    let err = mgr.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(matches!(err, Error::Timeout { attempts: 3 }));
+    // 3 * 20ms timeout + 2 * 35ms backoff = 130ms nominal; allow generous lower bound.
+    assert!(
+        elapsed >= Duration::from_millis(110),
+        "expected backoff delay in elapsed time, got {elapsed:?}"
+    );
     agent.stop();
 }

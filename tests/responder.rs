@@ -681,6 +681,7 @@ async fn responder_serves_manager_reads() {
         community: "public".to_string(),
         timeout: Duration::from_millis(500),
         retries: 0,
+        retry_policy: Default::default(),
         rng: rng(),
     })
     .await
@@ -766,6 +767,7 @@ async fn responder_serves_symbolic_walk() {
         community: "public".to_string(),
         timeout: Duration::from_millis(500),
         retries: 0,
+        retry_policy: Default::default(),
         rng: rng(),
     })
     .await
@@ -1454,6 +1456,9 @@ async fn v3_manager_roundtrip() {
         retries: 0,
         clock: Arc::new(SystemClock),
         rng: Arc::new(SystemRng),
+        context_engine_id: None,
+        retry_policy: Default::default(),
+        engine_cache: None,
         key_cache: None,
     })
     .await
@@ -1522,6 +1527,9 @@ async fn v3_auth_priv_roundtrip() {
         retries: 0,
         clock: Arc::new(SystemClock),
         rng: Arc::new(SystemRng),
+        context_engine_id: None,
+        retry_policy: Default::default(),
+        engine_cache: None,
         key_cache: None,
     })
     .await
@@ -1727,6 +1735,9 @@ async fn v3_not_in_time_windows_recovery_roundtrip() {
         retries: 0,
         clock: Arc::new(SystemClock),
         rng: Arc::new(SystemRng),
+        context_engine_id: None,
+        retry_policy: Default::default(),
+        engine_cache: None,
         key_cache: None,
     })
     .await

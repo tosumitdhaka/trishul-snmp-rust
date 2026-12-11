@@ -100,9 +100,13 @@ pub use crate::responder::{ResponderBackend, ResponderConfig, SnmpResponder};
 pub use crate::security::usm::kdf::{AuthProtocol, PrivProtocol};
 #[cfg(feature = "v3")]
 pub use crate::security::usm::{
-    AuthKey, PrivKey, UsmLocalEngine, UsmSecurityLevel, UsmUser, V3Config,
+    AuthKey, CachedEngineState, EngineCache, PrivKey, UsmKeyCache, UsmLocalEngine,
+    UsmSecurityLevel, UsmUser, V3Config,
 };
 pub use crate::target::{IntoTarget, Target};
+pub use crate::transport::dispatcher::RetryPolicy;
+pub use crate::transport::shared::{SharedTargetTransport, SharedUdpTransport};
+pub use crate::transport::udp::UdpClient;
 pub use crate::types::oid::Oid;
 pub use crate::types::value::SnmpValue;
 pub use crate::types::varbind::{ErrorStatus, Response, VarBind};

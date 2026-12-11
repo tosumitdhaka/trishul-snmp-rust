@@ -70,6 +70,8 @@ pub enum CliSecurity {
         user: UsmUser,
         /// Context name bytes.
         context_name: Vec<u8>,
+        /// Optional ScopedPDU contextEngineID override (RFC 3413 proxy polling).
+        context_engine_id: Option<Vec<u8>>,
         /// Sender-authoritative engine for traps, when supplied.
         local_engine: Option<UsmLocalEngine>,
     },
@@ -104,11 +106,13 @@ impl std::fmt::Debug for CliSecurity {
             Self::V3 {
                 user,
                 context_name,
+                context_engine_id,
                 local_engine,
             } => f
                 .debug_struct("V3")
                 .field("user", user)
                 .field("context_name", context_name)
+                .field("context_engine_id", context_engine_id)
                 .field("local_engine", local_engine)
                 .finish(),
         }
@@ -138,9 +142,30 @@ impl std::fmt::Debug for ListenerCliSecurity {
 
 /// Builds the validated v1/v2c/v3 security configuration from CLI arguments
 ///.
+#[cfg(test)]
 pub fn parse_cli_security(
     security: &SecurityArgs,
     context_name: &str,
+    require_local_engine: bool,
+    allow_local_engine: bool,
+    local_engine: &impl HasLocalEngine,
+) -> Result<CliSecurity, String> {
+    parse_cli_security_with_context_engine_id(
+        security,
+        context_name,
+        None,
+        require_local_engine,
+        allow_local_engine,
+        local_engine,
+    )
+}
+
+/// Builds the validated v1/v2c/v3 security configuration from CLI arguments,
+/// including an optional `-E` / `--context-engine-id` hex override.
+pub fn parse_cli_security_with_context_engine_id(
+    security: &SecurityArgs,
+    context_name: &str,
+    context_engine_id: Option<&str>,
     require_local_engine: bool,
     allow_local_engine: bool,
     local_engine: &impl HasLocalEngine,
@@ -149,6 +174,16 @@ pub fn parse_cli_security(
         if security.community.is_some() {
             return Err("--community is invalid with --snmp-version 3".to_string());
         }
+        let context_engine_id = match context_engine_id {
+            Some(raw) => {
+                let bytes = parse_hex_bytes(raw)?;
+                if bytes.is_empty() {
+                    return Err("--context-engine-id cannot be empty".to_string());
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
         let local_engine = parse_local_engine(
             local_engine,
             require_local_engine,
@@ -159,9 +194,16 @@ pub fn parse_cli_security(
         Ok(CliSecurity::V3 {
             user,
             context_name: context_name.as_bytes().to_vec(),
+            context_engine_id,
             local_engine,
         })
     } else {
+        if context_engine_id.is_some() {
+            return Err(format!(
+                "--context-engine-id is invalid with --snmp-version {}",
+                security.snmp_version
+            ));
+        }
         let community = parse_community_cli_security(security, context_name, local_engine)?;
         Ok(CliSecurity::Community {
             community,

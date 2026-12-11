@@ -122,6 +122,37 @@ impl UdpClient {
         self
     }
 
+    /// Wraps an already-bound Tokio [`UdpSocket`] (e.g. configured with
+    /// `SO_BINDTODEVICE`, VRF options, or a specific local port), connects it
+    /// to `target`, and returns an already-open [`UdpClient`].
+    pub async fn from_socket(
+        socket: UdpSocket,
+        target: SocketAddr,
+    ) -> Result<Self, TransportError> {
+        configure_socket_buffers(&socket);
+        socket.connect(target).await.map_err(TransportError::io)?;
+        let local_addr = socket.local_addr().ok();
+        Ok(Self {
+            host: target.ip().to_string(),
+            port: target.port(),
+            local_addr,
+            socket: Mutex::new(Some(Arc::new(socket))),
+            open_lock: tokio::sync::Mutex::new(()),
+            recv_buf: tokio::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Wraps an already-bound [`std::net::UdpSocket`], marks it non-blocking,
+    /// connects it to `target`, and returns an already-open [`UdpClient`].
+    pub async fn from_std_socket(
+        socket: std::net::UdpSocket,
+        target: SocketAddr,
+    ) -> Result<Self, TransportError> {
+        socket.set_nonblocking(true).map_err(TransportError::io)?;
+        let tokio_socket = UdpSocket::from_std(socket).map_err(TransportError::io)?;
+        Self::from_socket(tokio_socket, target).await
+    }
+
     /// The bound local address, once open.
     #[must_use]
     pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -565,6 +596,54 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(server.dropped() >= 4, "dropped = {}", server.dropped());
+    }
+
+    #[tokio::test]
+    async fn udp_client_from_socket_and_from_std_socket_roundtrip() {
+        let server = UdpServer::bind("127.0.0.1", 0).await.unwrap();
+        let server_addr = server.local_addr();
+
+        let prebound = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prebound_addr = prebound.local_addr().unwrap();
+        let client = UdpClient::from_socket(prebound, server_addr).await.unwrap();
+        assert_eq!(client.local_addr(), Some(prebound_addr));
+        // open() is an idempotent no-op on an already-open client.
+        client.open().await.unwrap();
+        assert_eq!(client.local_addr(), Some(prebound_addr));
+
+        client.send(b"from-tokio").await.unwrap();
+        let pkt = server.receive().await.unwrap();
+        assert_eq!(pkt.data, b"from-tokio");
+        assert_eq!(pkt.source_address, prebound_addr);
+        server
+            .sendto(b"ack-tokio", pkt.source_address)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.receive(Duration::from_secs(1)).await.unwrap(),
+            b"ack-tokio"
+        );
+
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let std_addr = std_sock.local_addr().unwrap();
+        let client2 = UdpClient::from_std_socket(std_sock, server_addr)
+            .await
+            .unwrap();
+        assert_eq!(client2.local_addr(), Some(std_addr));
+        client2.send(b"from-std").await.unwrap();
+        let pkt2 = server.receive().await.unwrap();
+        assert_eq!(pkt2.data, b"from-std");
+        assert_eq!(pkt2.source_address, std_addr);
+        server
+            .sendto(b"ack-std", pkt2.source_address)
+            .await
+            .unwrap();
+        assert_eq!(
+            client2.receive(Duration::from_secs(1)).await.unwrap(),
+            b"ack-std"
+        );
+
+        server.close().await;
     }
 
     #[test]

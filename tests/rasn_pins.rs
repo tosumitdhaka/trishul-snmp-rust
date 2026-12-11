@@ -1,8 +1,9 @@
-//! rasn 0.28.15 dependency-behavior pins (risk #11 insurance).
+//! rasn 0.30 dependency-behavior pins (risk #11 insurance).
 //!
 //! Executable evidence backing docs/architecture.md §codec: these asserts pin
-//! the exact rasn behaviors the strictness shims compensate for. They are NOT
-//! codec tests — they fail when a rasn upgrade changes decode/encode semantics.
+//! the exact rasn behaviors our native BER codec avoids/compensates for. They
+//! are NOT codec tests — they fail when a rasn upgrade changes decode/encode
+//! semantics.
 
 use rasn::{ber, der, prelude::*};
 
@@ -34,9 +35,10 @@ fn rasn_strips_overwidth_leading_zero_and_corrupts() {
 }
 
 #[test]
-fn rasn_overwidth_strip_inverts_sign_for_i64() {
+fn rasn_overwidth_unsigned_rejected_for_i64() {
+    // Fixed in rasn 0.30 (previously inverted sign to -1 in rasn 0.28).
     let b = hex("02 09 00 FF FF FF FF FF FF FF FF");
-    assert_eq!(ber::decode::<i64>(&b).unwrap(), -1);
+    assert!(ber::decode::<i64>(&b).is_err());
 }
 
 #[test]
@@ -81,16 +83,9 @@ fn rasn_encode_is_minimal_with_leading_zero_for_msb() {
 }
 
 #[test]
-fn rasn_decode_sequence_of_silently_drops_malformed_tail() {
-    // SEQUENCE OF INTEGER `30 05 02 01 05 02 00`: element 1 decodes (5); the
-    // second is a well-framed but EMPTY INTEGER — its decode consumes the whole
-    // TLV then fails, the element loop breaks (ber/de.rs decode_sequence_of),
-    // the extent is fully consumed, and rasn returns Ok([5]) with the
-    // malformed element silently dropped, in BOTH modes. This is why the
-    // varbind list has a manual strict codec (architecture §5.3a item 5).
-    // Contrast: a tag-MISMATCH error leaves the tag byte unconsumed and
-    // surfaces immediately as UnexpectedExtraData.
+fn rasn_decode_sequence_of_rejects_malformed_tail() {
+    // Fixed in rasn 0.30 (previously silently dropped the empty INTEGER tail in rasn 0.28).
     let b = hex("30 05 02 01 05 02 00");
-    assert_eq!(ber::decode::<Vec<u32>>(&b).unwrap(), vec![5]);
-    assert_eq!(der::decode::<Vec<u32>>(&b).unwrap(), vec![5]);
+    assert!(ber::decode::<Vec<u32>>(&b).is_err());
+    assert!(der::decode::<Vec<u32>>(&b).is_err());
 }
