@@ -10,6 +10,26 @@ A native Rust SNMP toolkit — async manager, notifier, notification listener, a
 - **Crate**: `trishul-snmp` · **Binary**: `tsnmp` · **License**: MIT · **MSRV**: 1.88
 - Designed for parity with the Python `trishul-snmp` feature surface using an idiomatic, async-first Rust API and optional compiled-JSON MIB bundles produced by `trishul-smi` (`tsmi`).
 
+## Performance
+
+`v0.2.0` replaces the original BER/OID/USM internals with a single-buffer reverse `BerWriter`, zero-copy `BerReader`, inline 12-arc `Oid`, boxed `VarBindEnrichment` (`VarBind`: `344 B` → `96 B`, **-72.1%**), pre-keyed USM HMAC templates + `UsmKeyCache`, and shared-socket `TransportPool`:
+
+- **Up to 8.17× faster codec & 99.8% fewer allocations** vs `v0.1.1` (25-VB response encode: `633` → `1` heap alloc; 1-VB GET encode: `796 ns` → `97.5 ns`).
+- **5.64× faster warm v3 `authPriv` wrap** (`4.56 µs` → `809 ns`, -97.1% allocs) and **1.98× higher concurrent UDP throughput** (`79.7k` → `157.6k req/s`).
+- **12×–37× faster hot-path codec/crypto**, **8.76× faster 200-OID `bulkwalk`**, **10.94× higher concurrent throughput**, and **~84×–103× faster cold startup** (`1.01 ms`) compared to Python SNMP libraries on the same Linux `x86_64` host.
+
+| Workload | `v0.1.1` (Rust) | **`v0.2.0` (Rust)** | `trishul-snmp` (Py `v0.7.2`) | `pysnmp 7.1.32` |
+|---|---:|---:|---:|---:|
+| v2c 1-VB `GetRequest` encode | 796.4 ns | **97.5 ns** | 2.74 µs | — |
+| v2c 25-VB `Response` decode | 5.63 µs | **1.46 µs** | 47.76 µs | — |
+| v3 `authPriv` warm wrap (SHA-256 + AES-128) | 4.56 µs | **809.4 ns** | 23.40 µs | — |
+| v2c `bulkwalk` 200 OIDs (`-Cr25`) | — | **372.8 µs** | 3.26 ms | — |
+| 500 sequential v2c GET (UDP loopback) | 29,104 req/s | **42,447 req/s** | 12,817 req/s | 2,212 req/s |
+| 32 × 20 concurrent v2c GET (UDP loopback) | 79,655 req/s | **157,559 req/s** | 14,398 req/s | 2,272 req/s |
+| Cold startup (`tsnmp --help` / import) | — | **1.01 ms** | 84.78 ms | 104.06 ms |
+
+See [`docs/benchmarks.md`](docs/benchmarks.md) for full tables (including struct footprints, allocation counts, 16-target shared-socket fleet polling, responder/5k-MIB workloads, and methodology).
+
 ## Library quickstart
 
 Add `trishul-snmp` to `Cargo.toml` (disable default features if you don't need the CLI binary):
@@ -89,6 +109,7 @@ See [`examples/`](examples/) for runnable examples (`get.rs`, `walk.rs`, `listen
 
 ## Documentation
 
+- [`docs/benchmarks.md`](docs/benchmarks.md) — `v0.2.0` vs `v0.1.1` and Rust vs Python (`trishul-snmp` & `pysnmp`) benchmarks and Criterion usage
 - [`docs/architecture.md`](docs/architecture.md) — module tree, public API design, error taxonomy, and test seams
 - [`docs/cli.md`](docs/cli.md) — CLI reference: every subcommand, flag, exit code, and output mode
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes

@@ -1,90 +1,139 @@
-# Benchmarks: tsnmp-r vs the Python reference
+# Benchmarks (`trishul-snmp v0.2.0`)
 
-Measured 2026-10-06, comparing **trishul-snmp 0.1.0 (Rust, cargo-installed,
-release build)** against the **Python reference `trishul-snmp` (venv)**, same
-machine, same agent, same OIDs. Reproduction scripts: `benchmarks/`.
+This document records reproducible performance benchmarks for `trishul-snmp-rust v0.2.0`:
 
-## Environment
+1. **`v0.2.0` vs `v0.1.1`** (previous Rust release) — memory footprint, microbenchmark latency & heap allocations, and UDP loopback throughput.
+2. **`trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`** — microbenchmarks, walk/bulkwalk/responder/fleet/5k-MIB workloads, end-to-end UDP loopback throughput, and cold startup latency.
 
-| | |
+## Running the Criterion Suite
+
+Run all Criterion benchmarks locally with:
+
+```bash
+cargo bench --all-features
+```
+
+You can also target an individual suite:
+
+```bash
+cargo bench --all-features --bench codec
+```
+
+| Benchmark file | Coverage |
 |---|---|
-| OS | WSL2 (Linux 6.6.114), x86_64 |
-| Agent | net-snmpd 5.9.4.pre2, `127.0.0.1:1199`, community `public`, ~10.3k OIDs under `1.3.6.1.2.1` |
-| Rust side | `cargo install trishul-snmp --locked` (toolchain 1.95) |
-| Python side | Python 3.12.3, reference checkout in a venv (zero required deps) |
-| Timing | `time.perf_counter()` around full processes (CLI) or in-process loops (library); medians of N after warmup unless noted |
+| `benches/codec.rs` | BER v2c 1-VB `GetRequest` & 25-VB `Response` encode/decode |
+| `benches/oid.rs` | `Oid::parse`, `Oid::display`, `Oid::clone`, and prefix matching |
+| `benches/usm.rs` | `password_to_ku`, `stamp_auth`, `verify_auth`, and warm v3 `authPriv` wrap/unwrap |
+| `benches/mib.rs` | Fixture bundle `enrich_varbinds` and 5,000-object MIB `lookup_exact` / `lookup_prefix` |
+| `benches/responder.rs` | 1,500-OID bulk load, `lookup_exact`, `lookup_next_many(25)`, and loopback GET / GETBULK |
+| `benches/client_loopback.rs` | Sequential & concurrent (16/32-task) v2c GET, 16-target shared-socket fleet polling, 200-OID `walk` & `bulkwalk`, and v3 `authPriv` GET / `bulkwalk` |
 
-## CLI level (full process: startup + connect + query)
+---
 
-| Workload | Rust | Python | Ratio |
-|---|---|---|---|
-| `get sysDescr.0` (median of 30) | **1.39 ms** | 95.69 ms | ~69× |
-| `walk system` ~37 OIDs (median of 10) | **1.95 ms** | 101.26 ms | ~52× |
-| `bulkwalk system` (median of 10) | **1.89 ms** | 97.67 ms | ~52× |
-| `walk mib-2` 10,345 OIDs (median of 3) | **140.81 ms** | 412.13 ms | ~2.9× |
+## 1. `v0.2.0` vs `v0.1.1` (Previous Version)
 
-The single-query gap is dominated by process startup: Python's interpreter +
-import cost is ~90 ms per invocation (`tsnmp version` ≈ 90 ms vs <5 ms).
+### Struct Memory Footprint (`std::mem::size_of`)
 
-## Library level (in-process, startup excluded)
+| Type | `v0.1.1` | `v0.2.0` | Delta |
+|---|---:|---:|---:|
+| `Oid` | 24 B | 56 B | +32 B (+133.3%) |
+| `SnmpValue` | 32 B | 32 B | +0 B (+0.0%) |
+| `VarBind` | 344 B | 96 B | **-248 B (-72.1%)** |
+| `Pdu` | 80 B | 96 B | +16 B (+20.0%) |
 
-| Workload | Rust | Python | Ratio |
-|---|---|---|---|
-| 200 sequential GETs | **130 µs/req** (7,712 req/s) | 185 µs/req (5,401 req/s) | 1.43× |
-| `walk` mib-2 (single run) | **0.176 s** (~59k varbinds/s) | 0.315 s (~33k varbinds/s) | 1.8× |
+*`Oid` stores up to 12 arcs inline (eliminating heap allocations for typical OIDs), while `VarBind` shrank by 72.1% (`344 B` → `96 B`) by boxing optional MIB enrichment metadata.*
 
-## Why the per-request ratio is 1.43× — decomposition
+### Microbenchmarks (Latency & Heap Allocations)
 
-The agent floor (raw UDP exchange of a pre-encoded GET, no library code,
-median of 500) is **101.6 µs** — the cost both clients pay identically.
+| Benchmark | `v0.1.1` Median | `v0.2.0` Median | Speedup | `v0.1.1` Allocs/op | `v0.2.0` Allocs/op | Alloc Delta | `v0.1.1` Bytes/op | `v0.2.0` Bytes/op |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| v2c 1-VB `GetRequest` encode | 796.4 ns | 97.5 ns | **8.17×** | 35 | 1 | -97.1% | 451 B | 102 B |
+| v2c 1-VB `GetRequest` decode | 374.0 ns | 146.3 ns | **2.56×** | 13 | 2 | -84.6% | 750 B | 102 B |
+| v2c 25-VB `Response` encode | 12.16 µs | 2.35 µs | **5.17×** | 633 | 1 | -99.8% | 11,172 B | 870 B |
+| v2c 25-VB `Response` decode | 5.63 µs | 1.46 µs | **3.87×** | 224 | 7 | -96.9% | 17,031 B | 3,267 B |
+| v3 `authPriv` (SHA-256 + AES-128) warm wrap | 4.56 µs | 809.4 ns | **5.64×** | 136 | 4 | -97.1% | 2,543 B | 317 B |
+| v3 `authPriv` (SHA-256 + AES-128) warm unwrap | 1.40 µs | 678.0 ns | **2.07×** | 32 | 8 | -75.0% | 1,427 B | 253 B |
+| `Oid::parse` (11 arcs, inline) | 115.5 ns | 61.0 ns | **1.89×** | 4 | 0 | -100.0% | 156 B | 0 B |
+| `Oid::display` (11 arcs) | 221.0 ns | 161.9 ns | **1.36×** | 13 | 1 | -92.3% | 298 B | 33 B |
+| `Oid::clone` (11 arcs) | 9.1 ns | 6.1 ns | **1.51×** | 1 | 0 | -100.0% | 44 B | 0 B |
+| USM `password_to_ku` (SHA-256) | 2.16 ms | 2.10 ms | **1.03×** | 3 | 1 | -66.7% | 1,048,640 B | 32 B |
+| USM `stamp_auth` (HMAC-SHA-256, 131 B) | 385.4 ns | 372.8 ns | **1.03×** | 5 | 1 | -80.0% | 476 B | 131 B |
+| USM `verify_auth` (HMAC-SHA-256, 131 B) | 325.6 ns | 346.4 ns | **0.94×** | 3 | 0 | -100.0% | 187 B | 0 B |
+| MIB `enrich_varbinds` (25 VBs, fixture bundle) | 32.76 µs | 14.41 µs | **2.27×** | 957 | 237 | -75.2% | 35,466 B | 15,616 B |
 
-| | Rust | Python |
-|---|---|---|
-| Wall clock per GET | 130 µs | 185 µs |
-| Agent floor (shared) | 101.6 µs | 101.6 µs |
-| **Client-side slice** | **~28 µs** | **~83 µs** → **~2.9×** |
+### End-to-End UDP Loopback Throughput (`127.0.0.1`)
 
-snmpd caps any client at ~9,800 req/s on this loopback; Rust ran at 79% of
-the ceiling, Python at 55%. On a real network (ms-scale RTT) both clients
-converge for single requests — the port's structural wins are startup,
-walk throughput, codec CPU, and memory, not per-request latency.
+| Workload | `v0.1.1` Total | `v0.2.0` Total | `v0.1.1` Throughput | `v0.2.0` Throughput | Speedup | `v0.1.1` p50 | `v0.2.0` p50 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 500 sequential v2c GET | 17.18 ms | 11.78 ms | 29,104 req/s | 42,447 req/s | **1.46×** | 33.4 µs | 23.0 µs |
+| 32 concurrent tasks × 20 v2c GET (640 total, shared `Manager`) | 8.03 ms | 4.06 ms | 79,655 req/s | 157,559 req/s | **1.98×** | 374.9 µs | 185.8 µs |
 
-## Codec-only microbench (pure CPU, no network)
+---
 
-50,000 decodes of the same golden v2c GET datagram:
+## 2. `trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`
 
-| | per decode |
+### Microbenchmarks (Median Latency)
+
+| Benchmark | `trishul-snmp` Python `v0.7.2` | `trishul-snmp-rust v0.2.0` | Rust Speedup |
+|---|---:|---:|---:|
+| v2c 1-VB `GetRequest` encode | 2.74 µs | 97.5 ns | **28.08×** |
+| v2c 1-VB `GetRequest` decode | 5.25 µs | 146.3 ns | **35.91×** |
+| v2c 25-VB `Response` encode | 30.22 µs | 2.35 µs | **12.85×** |
+| v2c 25-VB `Response` decode | 47.76 µs | 1.46 µs | **32.79×** |
+| v3 `authPriv` (SHA-256 + AES-128) warm wrap | 23.40 µs | 809.4 ns | **28.90×** |
+| v3 `authPriv` (SHA-256 + AES-128) warm unwrap | 25.01 µs | 678.0 ns | **36.89×** |
+| `Oid::parse` / `parse_oid` (11 arcs) | 1.38 µs | 61.0 ns | **22.66×** |
+| `Oid::display` / `'.'.join` (11 arcs) | 538.1 ns | 161.9 ns | **3.32×** |
+| USM `password_to_ku` (SHA-256, 1 MiB KDF) | 538.55 µs | 2.10 ms | **0.26×** |
+| MIB `enrich_varbinds` (25 VBs, fixture bundle) | 103.12 µs | 14.41 µs | **7.15×** |
+
+### Walk, Bulkwalk, Responder, Fleet Polling & 5,000-Object MIB Workloads
+
+| Workload | `trishul-snmp` Python `v0.7.2` | `trishul-snmp-rust v0.2.0` | Rust Speedup |
+|---|---:|---:|---:|
+| v2c `walk` 200 OIDs (GetNext) | 34.00 ms | 6.49 ms | **5.24×** |
+| v2c `bulkwalk` 200 OIDs (`-Cr25`) | 3.26 ms | 372.8 µs | **8.76×** |
+| v2c 16 concurrent GET (shared manager) | 2.32 ms (6,885 req/s) | 244.0 µs (65,585 req/s) | **9.53×** |
+| v2c 16-target fleet (1 shared UDP socket) | 2.14 ms (7,483 req/s) | 271.6 µs (58,919 req/s) | **7.87×** |
+| Responder bulk load (1,500 OIDs) | 1.60 ms | 378.5 µs | **4.22×** |
+| Responder `lookup_exact` (1,500 OIDs) | 103.0 ns | 68.4 ns | **1.51×** |
+| Responder v2c GET 1 VB (loopback) | 170.3 µs | 31.53 µs | **5.40×** |
+| Responder v2c GETBULK `-Cr25` (loopback) | 297.8 µs | 39.53 µs | **7.53×** |
+| 5,000-object MIB `lookup_exact` | 2.05 µs | 285.0 ns | **7.18×** |
+| 5,000-object MIB `lookup_prefix` | 2.88 µs | 610.2 ns | **4.71×** |
+
+Additional Rust Criterion baselines (`v0.2.0`):
+
+| Criterion Benchmark | Measured Latency / Throughput |
 |---|---|
-| Rust | **0.392 µs** |
-| Python | 9.171 µs |
+| `v2c_concurrent_32_get` | 380.6 µs (84,080 req/s) |
+| `v3_authpriv_get` | 37.98 µs |
+| `v3_authpriv_bulkwalk_200` | 443.2 µs |
+| `responder/lookup_next_many_25` | 654.8 ns |
 
-**23.4×.** The Python decoder is pure Python (no compiled backend).
+### End-to-End UDP Loopback Throughput (`127.0.0.1`)
 
-## Resource usage (CLI `walk mib-2`, `/usr/bin/time -v`)
+| Workload | `pysnmp 7.1.32` | `trishul-snmp` Python `v0.7.2` | `trishul-snmp-rust v0.2.0` | Rust vs Py `trishul-snmp` | Rust vs `pysnmp` |
+|---|---:|---:|---:|---:|---:|
+| 500 sequential v2c GET | 2,212 req/s (226.0 ms, p50 449.6 µs) | 12,817 req/s (39.0 ms, p50 74.0 µs) | **42,447 req/s** (11.78 ms, p50 23.0 µs) | **3.31×** | **19.19×** |
+| 32 × 20 concurrent v2c GET (640 total, shared client) | 2,272 req/s (281.6 ms, p50 14,049.4 µs) | 14,398 req/s (44.5 ms, p50 2,202.7 µs) | **157,559 req/s** (4.06 ms, p50 185.8 µs) | **10.94×** | **69.34×** |
 
-| Metric | Rust | Python | Ratio |
-|---|---|---|---|
-| Max RSS | **9.8 MB** | 30.4 MB | 3.1× |
-| User CPU | **0.03 s** | 0.36 s | 12× |
-| System CPU | 0.05 s | 0.05 s | 1.0× |
-| Wall clock | 0.26 s | 0.49 s | 1.9× |
+### Cold Startup / CLI Overhead (Median Subprocess Wall Time)
 
-## Footprint
+| Invocation | Median (ms) | vs Rust `tsnmp --help` |
+|---|---:|---:|
+| Rust `tsnmp version` (`v0.2.0` release binary) | **0.99 ms** | 1.0× |
+| Rust `tsnmp --help` (`v0.2.0` release binary) | **1.01 ms** | 1.0× |
+| Empty Python (`python3 -c "pass"`) | 9.33 ms | 9.3× slower |
+| Python `import trishul_snmp` (`v0.7.2` lazy) | 18.31 ms | 18.2× slower |
+| Python `from trishul_snmp import V2cManager` | 84.78 ms | 84.1× slower |
+| Python `import pysnmp.hlapi.v3arch.asyncio` (`7.1.32`) | 104.06 ms | 103.2× slower |
 
-| | Rust | Python |
-|---|---|---|
-| Library LOC | 18,830 (46 files) | 9,155 (42 files) |
-| Test LOC / functions | 15,413 / 699 | 17,786 / 653 |
-| Required runtime deps | 0 (compiled in) | 0 (pure Python) |
-| v3 crypto | built-in (RustCrypto) | optional `cryptography` (15 MB installed) |
-| Shipped artifact | 3.6 MB self-contained binary | 1.0 MB source + interpreter + venv |
+---
 
-## Caveats
+## Methodology & Notes
 
-- WSL2 loopback; snmpd itself is the shared bottleneck — absolute numbers
-  will differ on other hosts, ratios less so.
-- Library-walk and resource numbers are single-run; CLI numbers are
-  medians. Varbind counts varied 10,338–10,345 between runs (live
-  `tcpConnTable`/`udpTable` churn).
-- The floor subtraction is an estimate (the raw probe carries its own small
-  loop overhead); direction and magnitude solid, decimals not gospel.
+- **Environment:** All comparisons ran on the same Linux `x86_64` 2-vCPU host using `rustc 1.100.1` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"`, features `v3,mib`), CPython `3.11.2` with `cryptography` for `trishul-snmp v0.7.2`, and `pysnmp 7.1.32` with `lookupMib=False` and reused `SnmpEngine` / `CommunityData` / `UdpTransportTarget`.
+- **Allocation counting:** Heap allocations and bytes/op in Section 1 were measured in a dedicated pass using a counting `#[global_allocator]` wrapper around `std::alloc::System`.
+- **`password_to_ku` (SHA-256, 1 MiB RFC 3414 KDF):** Python's `hashlib.sha256` delegates to OpenSSL's hand-tuned x86-64/SHA-NI assembly (`0.54 ms`), whereas Rust's pure-Rust `sha2` crate compiled for generic `x86-64` runs in `2.10 ms` (`0.26×`) while reducing heap usage from `1,048,640 B` to `32 B` (-99.997%). Because `Ku` is cached per passphrase across sessions and fleet-wide via `UsmKeyCache`, this ~1.5 ms difference is a one-time cold setup cost, while warm per-packet `authPriv` wrap/unwrap is **28.9×–36.9× faster** in Rust.
+- **Standalone `verify_auth` zero-allocation trade-off:** The standalone `verify_auth` helper drops heap allocations from 3 (`187 B`) to 0 (`0 B`) via streaming 3-slice HMAC verification (`346.4 ns` vs `325.6 ns`, `0.94×`), bound by one-shot HMAC key-schedule setup. Inside `UsmModel::unwrap_message` (measured by `v3 authPriv warm unwrap`), the cached pre-keyed `CompiledAuthKey` template eliminates key-schedule setup and delivers a **2.07×** end-to-end speedup over `v0.1.1`.
