@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-11
+
+### Added
+
+- **Automatic `tooBig` batch splitting for `Manager::get` & `Manager::get_next`**: Multi-OID batches that receive `ErrorStatus::TooBig` are transparently halved and retried recursively, stitching varbinds back in original request order (single-OID `TooBig` responses still propagate cleanly).
+- **Non-increasing / cycle-protected walk mode (`WalkOptions::allow_non_increasing` / `--allow-non-increasing`)**: Optional tolerance for out-of-order OIDs within a subtree using a bounded `HashSet<Oid>` cycle detector (capped by `max_varbinds` or `DEFAULT_MAX_SEEN_OIDS = 100_000`) while keeping strict ordering as the default.
+- **RFC 2579 `DISPLAY-HINT` value rendering**: `src/mib/render.rs` now applies `MibTypeRecord::display_hint` for integer scaling/bases (`d`, `d-<N>`, `x`, `o`, `b`) and octet-string formats (`1x:` MAC addresses, `1d.` IPv4, `2d-1d-1d,1d:1d:1d.1d` `DateAndTime`, `255a` ASCII, `255t` UTF-8, `*` repeat indicators) with graceful fallback on malformed hints.
+- **Ergonomic `oid!` macro & `Manager::get_one` shape validation**: Added crate-root `trishul_snmp::oid!(1, 3, 6, 1, ...)` macro and tightened `Manager::get_one` to reject empty or multi-varbind responses with `Error::Protocol`.
+- **First-class shared-socket `Manager` constructors & prebound sockets**: Added `Manager::connect_v1_shared`, `Manager::connect_v2c_shared`, `Manager::connect_v3_shared`, and `UdpClient::from_socket` / `from_std_socket`.
+- **Shared `EngineCache`, `Manager::rediscover_engine()`, & SNMPv3 proxy polling (`-E` / `--context-engine-id`)**: Added `EngineCache` for sharing discovered engine state across sessions, `Manager::rediscover_engine()` for recovery after agent reboots, and `V3Config::with_context_engine_id` for RFC 3413 proxy polling.
+- **Configurable `RetryPolicy` & zero-cost `tracing` instrumentation**: Added `RetryPolicy` (`Fixed` / `Exponential` with jitter) across client configs and `RequestDispatcher`, plus structured `tracing` events/spans when the `tracing` feature is enabled.
+- **Roadmap**: Added [`docs/roadmap.md`](docs/roadmap.md) outlining `v0.3.0` priorities.
+
+### Fixed
+
+- **`RequestDispatcher` send-before-register lost-wakeup race**: Registered waiter slots before transmitting datagrams in `send_prepared_request_inner` and `send_raw_and_receive`, eliminating a rare concurrency race under high load (verified with a 32×20×5 stress test).
+- **`V3Config::with_key_cache` wiring**: Fixed `SnmpSession::connect_v3` silently dropping configured `UsmKeyCache` instances when constructing `UsmModel`.
+- **Dependencies & Dependabot MSRV hygiene**: Upgraded `rasn` dev-dependency to `0.30.0` (updating `tests/rasn_pins.rs`) and pinned RustCrypto `0.12`/`0.8` in `.github/dependabot.yml` to preserve MSRV 1.88.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added

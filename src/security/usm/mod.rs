@@ -23,10 +23,12 @@ use crate::codec::v3::{
 };
 use crate::error::{EngineReport, Error, ProtocolError};
 use crate::security::usm::auth::CompiledAuthKey;
+pub use crate::security::usm::engine::{
+    CachedEngineState, EngineCache, UsmKeyCache, UsmLocalEngine,
+};
 use crate::security::usm::engine::{
     CompiledUsmKeys, KeyMaterial, UsmEngineState, advance_local_engine,
 };
-pub use crate::security::usm::engine::{UsmKeyCache, UsmLocalEngine};
 use crate::security::usm::kdf::{
     AuthProtocol, PrivProtocol, auth_enabled, auth_localized_key_length, auth_tag_length,
     localize_ku,
@@ -34,6 +36,7 @@ use crate::security::usm::kdf::{
 use crate::security::usm::privacy::CompiledPrivCipher;
 use crate::security::{RawExchange, UnwrapOutcome};
 use crate::time::{Clock, Rng, SystemClock, SystemRng};
+use crate::transport::dispatcher::RetryPolicy;
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::VarBind;
@@ -312,6 +315,9 @@ pub struct V3Config {
     pub user: UsmUser,
     /// Context name carried in the ScopedPDU.
     pub context_name: Vec<u8>,
+    /// Optional ScopedPDU `contextEngineID` override (RFC 3413 proxy polling).
+    /// When `None`, the authoritative engine ID is used.
+    pub context_engine_id: Option<Vec<u8>>,
     /// Optional sender-authoritative engine for traps; `None` means peer
     /// discovery only.
     pub local_engine: Option<UsmLocalEngine>,
@@ -319,12 +325,16 @@ pub struct V3Config {
     pub timeout: Duration,
     /// Retries after the initial attempt.
     pub retries: u32,
+    /// Retry backoff policy (default `Fixed { delay: Duration::ZERO }`).
+    pub retry_policy: RetryPolicy,
     /// Clock seam — engine-time anchors advance with it.
     pub clock: Arc<dyn Clock>,
     /// Randomness seam.
     pub rng: Arc<dyn Rng>,
     /// Optional fleet-shared Ku cache across sessions.
     pub key_cache: Option<UsmKeyCache>,
+    /// Optional fleet-shared peer engine discovery cache keyed by `(host, port)`.
+    pub engine_cache: Option<Arc<EngineCache>>,
 }
 
 impl V3Config {
@@ -336,12 +346,15 @@ impl V3Config {
             port: 161,
             user,
             context_name: Vec::new(),
+            context_engine_id: None,
             local_engine: None,
             timeout: Duration::from_secs(2),
             retries: 1,
+            retry_policy: RetryPolicy::default(),
             clock: Arc::new(SystemClock),
             rng: Arc::new(SystemRng),
             key_cache: None,
+            engine_cache: None,
         }
     }
 
@@ -400,10 +413,31 @@ impl V3Config {
         self
     }
 
+    /// Overrides the ScopedPDU `contextEngineID` (RFC 3413 proxy polling / `-E`).
+    #[must_use]
+    pub fn with_context_engine_id(mut self, context_engine_id: impl Into<Vec<u8>>) -> Self {
+        self.context_engine_id = Some(context_engine_id.into());
+        self
+    }
+
+    /// Sets the retry backoff policy applied between timed-out attempts.
+    #[must_use]
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
     /// Shares a fleet-wide [`UsmKeyCache`] across sessions.
     #[must_use]
     pub fn with_key_cache(mut self, key_cache: UsmKeyCache) -> Self {
         self.key_cache = Some(key_cache);
+        self
+    }
+
+    /// Shares a fleet-wide [`EngineCache`] across sessions targeting the same agents.
+    #[must_use]
+    pub fn with_engine_cache(mut self, engine_cache: Arc<EngineCache>) -> Self {
+        self.engine_cache = Some(engine_cache);
         self
     }
 }
@@ -415,9 +449,11 @@ impl std::fmt::Debug for V3Config {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("context_name", &self.context_name)
+            .field("context_engine_id", &self.context_engine_id)
             .field("local_engine", &self.local_engine)
             .field("timeout", &self.timeout)
             .field("retries", &self.retries)
+            .field("retry_policy", &self.retry_policy)
             .finish()
     }
 }
@@ -433,10 +469,14 @@ pub struct UsmModel {
     pub user: UsmUser,
     /// Context name for outbound ScopedPDUs.
     pub context_name: Vec<u8>,
+    /// Optional ScopedPDU `contextEngineID` override (RFC 3413 proxy polling).
+    pub context_engine_id: Option<Vec<u8>>,
     /// Optional sender-authoritative engine (traps).
     pub local_engine: Option<UsmLocalEngine>,
     /// Shared peer/local engine state.
     state: Mutex<UsmEngineState>,
+    /// Optional fleet-shared peer engine discovery cache bound to `(host, port)`.
+    engine_cache: Option<(Arc<EngineCache>, String, u16)>,
     /// Clock for monotonic engine-time anchors.
     clock: Arc<dyn Clock>,
     /// RNG for privacy salts (AES salt; CBC salt first-octet tweak).
@@ -449,8 +489,10 @@ impl Clone for UsmModel {
         Self {
             user: self.user.clone(),
             context_name: self.context_name.clone(),
+            context_engine_id: self.context_engine_id.clone(),
             local_engine: self.local_engine.clone(),
             state: Mutex::new(state),
+            engine_cache: self.engine_cache.clone(),
             clock: Arc::clone(&self.clock),
             rng: Arc::clone(&self.rng),
         }
@@ -471,11 +513,20 @@ impl UsmModel {
         Self {
             user,
             context_name,
+            context_engine_id: None,
             local_engine,
             state: Mutex::new(UsmEngineState::default()),
+            engine_cache: None,
             clock,
             rng,
         }
+    }
+
+    /// Overrides the ScopedPDU `contextEngineID` (RFC 3413 proxy polling).
+    #[must_use]
+    pub fn with_context_engine_id(mut self, context_engine_id: Vec<u8>) -> Self {
+        self.context_engine_id = Some(context_engine_id);
+        self
     }
 
     /// Attaches a shared fleet [`UsmKeyCache`] to this model.
@@ -485,6 +536,18 @@ impl UsmModel {
             let mut state = self.state.lock_unpoisoned();
             state.ku_cache = key_cache;
         }
+        self
+    }
+
+    /// Attaches a shared fleet [`EngineCache`] scoped to `(host, port)`.
+    #[must_use]
+    pub fn with_engine_cache(
+        mut self,
+        engine_cache: Arc<EngineCache>,
+        host: String,
+        port: u16,
+    ) -> Self {
+        self.engine_cache = Some((engine_cache, host, port));
         self
     }
 
@@ -536,7 +599,11 @@ impl UsmModel {
             (engine, msg_id, salt, compiled)
         };
 
-        let mut scoped = encode_scoped_pdu(&engine.engine_id, &self.context_name, pdu)?;
+        let ctx_engine_id = self
+            .context_engine_id
+            .as_deref()
+            .unwrap_or(&engine.engine_id);
+        let mut scoped = encode_scoped_pdu(ctx_engine_id, &self.context_name, pdu)?;
         let (msg_data, priv_params): (Vec<u8>, &[u8]) =
             if let Some(ref cipher) = compiled.priv_cipher {
                 let encrypted_tlv = cipher.encrypt_scoped_pdu_tlv(
@@ -700,9 +767,21 @@ impl UsmModel {
                         inbound_time,
                         now,
                     );
+                    self.store_cached_engine(
+                        view.usm_params.engine_id.clone(),
+                        inbound_boots,
+                        inbound_time,
+                        now,
+                    );
                 }
             } else if state.peer_engine_id.is_empty() || inbound_boots > state.peer_engine_boots {
                 state.adopt_engine_state(
+                    view.usm_params.engine_id.clone(),
+                    inbound_boots,
+                    inbound_time,
+                    now,
+                );
+                self.store_cached_engine(
                     view.usm_params.engine_id.clone(),
                     inbound_boots,
                     inbound_time,
@@ -870,12 +949,75 @@ impl UsmModel {
     ///
     /// The probe is built under the lock, which is released before awaiting
     /// the dispatcher (module rule).
+    fn store_cached_engine(
+        &self,
+        engine_id: Vec<u8>,
+        engine_boots: u32,
+        engine_time: u32,
+        monotonic_ref: Duration,
+    ) {
+        if let Some((ref cache, ref host, port)) = self.engine_cache {
+            cache.insert(
+                host.clone(),
+                port,
+                CachedEngineState {
+                    engine_id,
+                    engine_boots,
+                    engine_time,
+                    monotonic_ref,
+                },
+            );
+        }
+    }
+
     pub(crate) async fn prepare(&self, exchange: &dyn RawExchange) -> Result<(), Error> {
+        if let Some((ref cache, ref host, port)) = self.engine_cache
+            && let Some(cached) = cache.get(host, port)
+        {
+            crate::log::debug!(
+                host = %host,
+                port,
+                engine_boots = cached.engine_boots,
+                engine_time = cached.engine_time,
+                "using cached SNMPv3 peer engine state"
+            );
+            let mut state = self.state.lock_unpoisoned();
+            state.adopt_engine_state(
+                cached.engine_id,
+                cached.engine_boots,
+                cached.engine_time,
+                cached.monotonic_ref,
+            );
+            return Ok(());
+        }
+        self.run_discovery_probe(exchange).await
+    }
+
+    /// Clears cached peer engine state (including any shared [`EngineCache`]
+    /// entry) and runs a fresh RFC 3414 discovery probe.
+    pub(crate) async fn rediscover_engine(&self, exchange: &dyn RawExchange) -> Result<(), Error> {
+        {
+            let mut state = self.state.lock_unpoisoned();
+            state.clear_peer_state();
+        }
+        if let Some((ref cache, ref host, port)) = self.engine_cache {
+            cache.remove(host, port);
+            crate::log::debug!(
+                host = %host,
+                port,
+                "invalidated cached SNMPv3 engine state for rediscovery"
+            );
+        }
+        self.run_discovery_probe(exchange).await
+    }
+
+    async fn run_discovery_probe(&self, exchange: &dyn RawExchange) -> Result<(), Error> {
         let (msg_id, probe) = {
             let mut state = self.state.lock_unpoisoned();
             let msg_id = state.next_msg_id();
             (msg_id, build_discovery_probe(msg_id)?)
         };
+        crate::log::debug!(msg_id, "sending SNMPv3 RFC 3414 engine discovery probe");
         let response = exchange.send_raw_and_receive(&probe).await?;
         self.parse_discovery_response(&response, msg_id)
     }
@@ -917,8 +1059,18 @@ impl UsmModel {
         let time = u32::try_from(p.engine_time).map_err(|_| {
             Error::Protocol(ProtocolError::new("Engine discovery: negative engineTime"))
         })?;
-        let mut state = self.state.lock_unpoisoned();
-        state.adopt_engine_state(p.engine_id.clone(), boots, time, self.clock.monotonic());
+        let now = self.clock.monotonic();
+        {
+            let mut state = self.state.lock_unpoisoned();
+            state.adopt_engine_state(p.engine_id.clone(), boots, time, now);
+        }
+        self.store_cached_engine(p.engine_id.clone(), boots, time, now);
+        crate::log::debug!(
+            engine_id_len = p.engine_id.len(),
+            engine_boots = boots,
+            engine_time = time,
+            "completed SNMPv3 engine discovery"
+        );
         Ok(())
     }
 
@@ -982,11 +1134,13 @@ impl UsmModel {
                 view.usm_params.engine_time
             )))
         })?;
-        state.adopt_engine_state(
-            engine_id.clone(),
+        let now = self.clock.monotonic();
+        state.adopt_engine_state(engine_id.clone(), engine_boots, engine_time, now);
+        self.store_cached_engine(engine_id.clone(), engine_boots, engine_time, now);
+        crate::log::debug!(
             engine_boots,
             engine_time,
-            self.clock.monotonic(),
+            "adopted usmStatsNotInTimeWindows REPORT engine state"
         );
         state.recovery_report = Some(EngineReport {
             raw: data.to_vec(),

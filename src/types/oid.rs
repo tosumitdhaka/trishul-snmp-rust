@@ -37,6 +37,33 @@ enum OidStorage {
     Heap(Box<[u32]>),
 }
 
+/// Constructs an [`Oid`] from a comma-separated list of `u32` arcs.
+///
+/// # Panics
+///
+/// Panics if the arcs violate ASN.1/SNMP OID shape rules (fewer than 2 arcs,
+/// more than 128 arcs, first arc > 2, or second arc >= 40 when first arc < 2).
+///
+/// # Examples
+///
+/// ```
+/// use trishul_snmp::oid;
+///
+/// let sys_descr = oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+/// assert_eq!(sys_descr.to_string(), "1.3.6.1.2.1.1.1.0");
+///
+/// let if_index = 7u32;
+/// let if_descr = oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 2, if_index);
+/// assert_eq!(if_descr.arcs(), &[1, 3, 6, 1, 2, 1, 2, 2, 1, 2, 7]);
+/// ```
+#[macro_export]
+macro_rules! oid {
+    ($($arc:expr),+ $(,)?) => {{
+        let arcs: &[u32] = &[$($arc),+];
+        $crate::Oid::from_arcs(arcs).expect("invalid SNMP OID arcs in oid!()")
+    }};
+}
+
 /// An OBJECT IDENTIFIER: a non-empty sequence of u32 arcs.
 ///
 /// Stores up to 12 arcs inline without heap allocation; longer OIDs spill to a
@@ -408,5 +435,21 @@ mod tests {
         assert_eq!(base.to_string(), "1.3.6.1");
         assert_eq!(base.as_ref(), &[1, 3, 6, 1]);
         assert_eq!(Oid::try_from(&[1u32, 3, 6, 1][..]).unwrap(), base);
+    }
+
+    #[test]
+    fn oid_macro_constructs_valid_oids() {
+        let static_oid = crate::oid!(1, 3, 6, 1, 2, 1, 1, 1, 0);
+        assert_eq!(static_oid, Oid::parse("1.3.6.1.2.1.1.1.0").unwrap());
+
+        let idx = 42u32;
+        let dynamic_oid = crate::oid!(1, 3, 6, 1, 2, 1, 2, 2, 1, 2, idx,);
+        assert_eq!(dynamic_oid, Oid::parse("1.3.6.1.2.1.2.2.1.2.42").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid SNMP OID arcs")]
+    fn oid_macro_panics_on_invalid_arcs() {
+        let _ = crate::oid!(3, 0);
     }
 }

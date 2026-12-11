@@ -53,8 +53,10 @@ fn parse_cli_security_builds_v3_noauthnopriv() {
         CliSecurity::V3 {
             user,
             context_name,
+            context_engine_id,
             local_engine,
         } => {
+            assert_eq!(context_engine_id, None);
             assert_eq!(user.username(), "alice");
             assert_eq!(user.auth_protocol(), AuthProtocol::None);
             assert_eq!(user.priv_protocol(), PrivProtocol::None);
@@ -680,4 +682,49 @@ fn cli_security_debug_redacts_secrets_and_validates_hex_and_engine_bounds() {
         local_engine_time: Some(0),
     };
     assert!(parse_local_engine(&too_big, true, true, "listener").is_err());
+}
+
+#[test]
+fn parse_cli_security_parses_v3_context_engine_id_and_rejects_on_v2c() {
+    let mut security = SecurityArgs {
+        snmp_version: "3".to_string(),
+        ..Default::default()
+    };
+    security.usm.username = Some("proxy_user".to_string());
+
+    let parsed = parse_cli_security_with_context_engine_id(
+        &security,
+        "vlan10",
+        Some("0x80001f88017f000001"),
+        false,
+        false,
+        &LocalEngineArgs::default(),
+    )
+    .unwrap();
+    match parsed {
+        CliSecurity::V3 {
+            context_name,
+            context_engine_id,
+            ..
+        } => {
+            assert_eq!(context_name, b"vlan10");
+            assert_eq!(
+                context_engine_id,
+                Some(vec![0x80, 0x00, 0x1f, 0x88, 0x01, 0x7f, 0x00, 0x00, 0x01])
+            );
+        }
+        CliSecurity::Community { .. } => panic!("expected V3 security"),
+    }
+
+    let v2c = SecurityArgs::default();
+    let err = parse_cli_security_with_context_engine_id(
+        &v2c,
+        "",
+        Some("80001f8801"),
+        false,
+        false,
+        &LocalEngineArgs::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("--context-engine-id is invalid with --snmp-version 2c"));
 }

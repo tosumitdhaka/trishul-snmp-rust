@@ -19,6 +19,82 @@ const MAX_ENGINE_TIME: u32 = (1 << 31) - 1;
 /// Bounded-LRU capacity for localized-key derivations.
 const KEY_CACHE_CAPACITY: usize = 64;
 
+/// Cached authoritative peer engine state for a `(host, port)` target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedEngineState {
+    /// Authoritative peer `snmpEngineID`.
+    pub engine_id: Vec<u8>,
+    /// Authoritative `snmpEngineBoots` at capture time.
+    pub engine_boots: u32,
+    /// Authoritative `snmpEngineTime` at capture time.
+    pub engine_time: u32,
+    /// Monotonic timestamp when this entry was captured.
+    pub monotonic_ref: Duration,
+}
+
+/// Thread-safe cache of discovered SNMPv3 peer engine states keyed by `(host, port)`.
+///
+/// Sharing an `Arc<EngineCache>` across sessions targeting the same agents
+/// avoids repeating the RFC 3414 discovery round-trip on reconnect while
+/// continuing to advance `engineTime` monotonically and updating entries on
+/// `usmStatsNotInTimeWindows` recovery or explicit rediscovery.
+#[derive(Clone, Default, Debug)]
+pub struct EngineCache {
+    inner: Arc<RwLock<HashMap<(String, u16), CachedEngineState>>>,
+}
+
+impl EngineCache {
+    /// Creates an empty engine cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Looks up a cached peer engine entry for `(host, port)`.
+    #[must_use]
+    pub fn get(&self, host: &str, port: u16) -> Option<CachedEngineState> {
+        let guard = self.inner.read_unpoisoned();
+        guard
+            .iter()
+            .find(|((h, p), _)| *p == port && h.as_str() == host)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Inserts or replaces the cached peer engine entry for `(host, port)`.
+    pub fn insert(&self, host: impl Into<String>, port: u16, state: CachedEngineState) {
+        self.inner
+            .write_unpoisoned()
+            .insert((host.into(), port), state);
+    }
+
+    /// Removes the cached entry for `(host, port)`, returning it if present.
+    pub fn remove(&self, host: &str, port: u16) -> Option<CachedEngineState> {
+        let mut guard = self.inner.write_unpoisoned();
+        let key = guard
+            .keys()
+            .find(|(h, p)| *p == port && h.as_str() == host)
+            .cloned()?;
+        guard.remove(&key)
+    }
+
+    /// Clears all cached peer engine entries.
+    pub fn clear(&self) {
+        self.inner.write_unpoisoned().clear();
+    }
+
+    /// Returns the number of cached peer engine entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.read_unpoisoned().len()
+    }
+
+    /// Returns `true` if no peer engine entries are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.read_unpoisoned().is_empty()
+    }
+}
+
 /// Explicit sender-authoritative engine state for outbound SNMPv3 traps
 ///.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,6 +327,19 @@ impl UsmEngineState {
         self.peer_engine_boots = engine_boots;
         self.peer_engine_time = engine_time;
         self.monotonic_ref = Some(now);
+    }
+
+    /// Clears cached peer engine state and localized key caches so the next
+    /// discovery probe starts from a clean slate.
+    pub(crate) fn clear_peer_state(&mut self) {
+        self.peer_engine_id.clear();
+        self.peer_engine_boots = 0;
+        self.peer_engine_time = 0;
+        self.monotonic_ref = None;
+        self.recovery_report = None;
+        self.localized_cache.clear();
+        self.priv_key_cache.clear();
+        self.active_keys = None;
     }
 
     /// Peer engine time now: discovery value plus elapsed monotonic time

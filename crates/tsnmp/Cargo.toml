@@ -27,4 +27,4 @@ required-features = ["cli"]
 [dependencies]
 # Path for local dev; crates.io resolves the version requirement when the
 # alias is published (the workflow publishes trishul-snmp first).
-trishul-snmp = { path = "../..", version = "=0.2.1", default-features = false }
+trishul-snmp = { path = "../..", version = "=0.2.2", default-features = false }

@@ -46,6 +46,9 @@ fn v3_config(port: u16, user: UsmUser) -> V3Config {
         retries: 0,
         clock: Arc::new(trishul_snmp::time::SystemClock),
         rng: Arc::new(trishul_snmp::time::SystemRng),
+        context_engine_id: None,
+        retry_policy: Default::default(),
+        engine_cache: None,
         key_cache: None,
     }
 }
@@ -360,4 +363,185 @@ async fn v3_manager_ipv6_loopback_roundtrip() {
         SnmpValue::OctetString(b"v3 ipv6 agent".to_vec())
     );
     agent.stop();
+}
+
+#[tokio::test]
+async fn v3_key_cache_and_engine_cache_reuse_across_sessions() {
+    use trishul_snmp::{EngineCache, UsmKeyCache};
+
+    let u = user("cacheuser", AuthProtocol::Sha256);
+    let (agent, port) = v3_agent(&u).await;
+
+    let key_cache = UsmKeyCache::new();
+    let engine_cache = Arc::new(EngineCache::new());
+    assert!(engine_cache.is_empty());
+
+    // First session performs RFC 3414 discovery and populates both caches.
+    let mgr1 = Manager::connect_v3(
+        v3_config(port, u.clone())
+            .with_key_cache(key_cache.clone())
+            .with_engine_cache(Arc::clone(&engine_cache)),
+    )
+    .await
+    .unwrap();
+    let resp1 = mgr1.get(["1.3.6.1.2.1.1.1.0"]).await.unwrap();
+    assert_eq!(
+        resp1.varbinds[0].value,
+        SnmpValue::OctetString(b"v3 agent".to_vec())
+    );
+    assert_eq!(engine_cache.len(), 1);
+    let cached = engine_cache.get("127.0.0.1", port).expect("cached engine");
+    assert_eq!(cached.engine_id, ENGINE_ID.to_vec());
+
+    // Count packets received by agent before connecting the second session.
+    let sent_before = agent.received().len();
+
+    // Second session sharing the same EngineCache + UsmKeyCache skips discovery!
+    let mgr2 = Manager::connect_v3(
+        v3_config(port, u.clone())
+            .with_key_cache(key_cache)
+            .with_engine_cache(Arc::clone(&engine_cache)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        agent.received().len(),
+        sent_before,
+        "second session with warm EngineCache must not send a discovery probe"
+    );
+
+    let resp2 = mgr2.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap();
+    assert_eq!(resp2.varbinds[0].value, SnmpValue::TimeTicks(12345));
+    agent.stop();
+}
+
+#[tokio::test]
+async fn v3_rediscover_engine_refreshes_local_and_shared_cache() {
+    use trishul_snmp::EngineCache;
+
+    let u = user("rediscover", AuthProtocol::Sha256);
+    let (agent, port) = v3_agent(&u).await;
+    let engine_cache = Arc::new(EngineCache::new());
+
+    let mgr = Manager::connect_v3(
+        v3_config(port, u.clone()).with_engine_cache(Arc::clone(&engine_cache)),
+    )
+    .await
+    .unwrap();
+    let resp1 = mgr.get(["1.3.6.1.2.1.1.1.0"]).await.unwrap();
+    assert_eq!(
+        resp1.varbinds[0].value,
+        SnmpValue::OctetString(b"v3 agent".to_vec())
+    );
+
+    // Overwrite cache entry with stale engine_id to prove rediscover_engine invalidates & refreshes it.
+    engine_cache.insert(
+        "127.0.0.1",
+        port,
+        trishul_snmp::CachedEngineState {
+            engine_id: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01],
+            engine_boots: 99,
+            engine_time: 9999,
+            monotonic_ref: Duration::from_secs(0),
+        },
+    );
+
+    let before_probes = agent.received().len();
+    mgr.rediscover_engine().await.unwrap();
+    assert!(
+        agent.received().len() > before_probes,
+        "rediscover_engine must send a fresh discovery probe"
+    );
+    let refreshed = engine_cache
+        .get("127.0.0.1", port)
+        .expect("refreshed entry");
+    assert_eq!(refreshed.engine_id, ENGINE_ID.to_vec());
+    assert_eq!(refreshed.engine_boots, 1);
+
+    let resp2 = mgr.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap();
+    assert_eq!(resp2.varbinds[0].value, SnmpValue::TimeTicks(12345));
+    agent.stop();
+}
+
+#[tokio::test]
+async fn v3_context_engine_id_overrides_scoped_pdu_field() {
+    use trishul_snmp::codec::v3::decode_scoped_pdu;
+
+    let u = user("proxyuser", AuthProtocol::Sha256);
+    let (agent, port) = v3_agent(&u).await;
+    let proxy_engine_id = vec![0x80, 0x00, 0x13, 0x70, 0x01, 0x0A, 0x00, 0x00, 0x05];
+
+    let mgr = Manager::connect_v3(
+        v3_config(port, u)
+            .with_context_name(b"vlan42".to_vec())
+            .with_context_engine_id(proxy_engine_id.clone()),
+    )
+    .await
+    .unwrap();
+    let resp = mgr.get(["1.3.6.1.2.1.1.1.0"]).await.unwrap();
+    assert_eq!(
+        resp.varbinds[0].value,
+        SnmpValue::OctetString(b"v3 agent".to_vec())
+    );
+
+    // Inspect the last wire request captured by the agent (authNoPriv -> plaintext ScopedPDU).
+    let raw_requests = agent.received();
+    let last_raw = raw_requests.last().expect("at least one GET request");
+    let view = decode_v3_message(last_raw).unwrap();
+    assert_eq!(view.usm_params.engine_id, ENGINE_ID.to_vec());
+    let (ctx_engine_id, ctx_name, _pdu) = decode_scoped_pdu(&view.msg_data_bytes).unwrap();
+    assert_eq!(ctx_engine_id, proxy_engine_id);
+    assert_eq!(ctx_name, b"vlan42");
+    agent.stop();
+}
+
+#[tokio::test]
+async fn manager_connect_v3_shared_multiplexes_two_v3_agents() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use trishul_snmp::{EngineCache, SharedUdpTransport, UsmKeyCache};
+
+    let u = user("sharedv3", AuthProtocol::Sha256);
+    let (agent_a, port_a) = v3_agent(&u).await;
+    let (agent_b, port_b) = v3_agent(&u).await;
+
+    let shared = SharedUdpTransport::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let key_cache = UsmKeyCache::new();
+    let engine_cache = Arc::new(EngineCache::new());
+
+    let mgr_a = Manager::connect_v3_shared(
+        v3_config(port_a, u.clone())
+            .with_key_cache(key_cache.clone())
+            .with_engine_cache(Arc::clone(&engine_cache)),
+        &shared,
+    )
+    .await
+    .unwrap();
+    let mgr_b = Manager::connect_v3_shared(
+        v3_config(port_b, u)
+            .with_key_cache(key_cache)
+            .with_engine_cache(Arc::clone(&engine_cache)),
+        &shared,
+    )
+    .await
+    .unwrap();
+
+    let (resp_a, resp_b) = tokio::join!(
+        mgr_a.get(["1.3.6.1.2.1.1.1.0"]),
+        mgr_b.get(["1.3.6.1.2.1.1.3.0"])
+    );
+    assert_eq!(
+        resp_a.unwrap().varbinds[0].value,
+        SnmpValue::OctetString(b"v3 agent".to_vec())
+    );
+    assert_eq!(
+        resp_b.unwrap().varbinds[0].value,
+        SnmpValue::TimeTicks(12345)
+    );
+    assert_eq!(engine_cache.len(), 2);
+
+    shared.close().await;
+    agent_a.stop();
+    agent_b.stop();
 }

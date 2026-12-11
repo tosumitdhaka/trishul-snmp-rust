@@ -79,6 +79,17 @@ impl SecurityModel {
         }
     }
 
+    /// Clears cached peer engine state and re-runs RFC 3414 discovery for USM
+    /// sessions; no-op for community sessions.
+    #[allow(unused_variables)]
+    pub(crate) async fn rediscover_engine(&self, exchange: &dyn RawExchange) -> Result<(), Error> {
+        match self {
+            SecurityModel::Community(_) => Ok(()),
+            #[cfg(feature = "v3")]
+            SecurityModel::Usm(model) => model.rediscover_engine(exchange).await,
+        }
+    }
+
     /// Claims a pending engine-recovery report (community: never).
     #[must_use]
     pub fn take_recovery(&self) -> Option<EngineReport> {

@@ -57,6 +57,7 @@ async fn concurrent_36_tasks_share_single_v2c_manager_with_reordering() {
             community: "public".to_string(),
             timeout: Duration::from_secs(2),
             retries: 1,
+            retry_policy: Default::default(),
             rng: Arc::new(FastRng),
         })
         .await
@@ -135,6 +136,9 @@ async fn concurrent_32_tasks_share_single_v3_manager() {
             retries: 1,
             clock: Arc::new(SystemClock),
             rng: Arc::new(SystemRng),
+            context_engine_id: None,
+            retry_policy: Default::default(),
+            engine_cache: None,
             key_cache: None,
         })
         .await
@@ -199,6 +203,7 @@ async fn sixteen_managers_poll_single_snmp_responder() {
                 community: "public".to_string(),
                 timeout: Duration::from_secs(2),
                 retries: 1,
+                retry_policy: Default::default(),
                 rng: Arc::new(SystemRng),
             })
             .await
@@ -266,6 +271,7 @@ async fn retry_preserves_request_id_without_early_release_under_drop() {
         community: "public".to_string(),
         timeout: Duration::from_millis(50),
         retries: 2,
+        retry_policy: Default::default(),
         rng: Arc::new(SystemRng),
     })
     .await
@@ -296,6 +302,7 @@ async fn cancellation_id_leak_stress_test() {
             community: "public".to_string(),
             timeout: Duration::from_secs(30),
             retries: 1,
+            retry_policy: Default::default(),
             rng: Arc::new(SystemRng),
         })
         .await
@@ -308,6 +315,7 @@ async fn cancellation_id_leak_stress_test() {
             community: "public".to_string(),
             timeout: Duration::from_secs(30),
             retries: 1,
+            retry_policy: Default::default(),
             rng: Arc::new(SystemRng),
         })
         .await
@@ -382,6 +390,7 @@ async fn notification_listener_and_responder_teardown_never_hang() {
         community: "public".to_string(),
         timeout: Duration::from_secs(1),
         retries: 0,
+        retry_policy: Default::default(),
         rng: Arc::new(SystemRng),
     })
     .await
@@ -432,6 +441,7 @@ async fn ipv6_loopback_manager_responder_and_listener_roundtrip() {
         community: "public".to_string(),
         timeout: Duration::from_secs(1),
         retries: 0,
+        retry_policy: Default::default(),
         rng: Arc::new(SystemRng),
     })
     .await
@@ -457,6 +467,7 @@ async fn ipv6_loopback_manager_responder_and_listener_roundtrip() {
         community: "public".to_string(),
         timeout: Duration::from_secs(1),
         retries: 0,
+        retry_policy: Default::default(),
         rng: Arc::new(SystemRng),
     })
     .await
@@ -471,4 +482,64 @@ async fn ipv6_loopback_manager_responder_and_listener_roundtrip() {
         .unwrap()
         .unwrap();
     assert_eq!(event.uptime, Some(77));
+}
+
+#[tokio::test]
+async fn single_socket_32x20_stress_zero_lost_wakeups() {
+    let mut objects = Vec::new();
+    for i in 1..=32u32 {
+        objects.push((
+            oid(&[1, 3, 6, 1, 4, 1, 8888, i]),
+            SnmpValue::Integer(i as i32 * 100),
+        ));
+    }
+    let (agent, port) = FakeAgent::spawn_configured(
+        multi_object_logic(objects, false),
+        FakeAgentConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    // Tight 500ms timeout with 0 retries: ANY lost wakeup causes an immediate
+    // timeout failure rather than silently recovering after a 2s retry stall.
+    let manager = Arc::new(
+        Manager::connect_v2c(
+            CommunityConfig::new("127.0.0.1", "public")
+                .with_port(port)
+                .with_timeout(Duration::from_millis(500))
+                .with_retries(0)
+                .with_rng(Arc::new(FastRng)),
+        )
+        .await
+        .unwrap(),
+    );
+
+    for _round in 0..5 {
+        let mut handles = Vec::with_capacity(32);
+        for task_id in 1..=32u32 {
+            let mgr = Arc::clone(&manager);
+            handles.push(tokio::spawn(async move {
+                let target = format!("1.3.6.1.4.1.8888.{task_id}");
+                for _ in 0..20 {
+                    let resp = mgr.get([target.as_str()]).await.unwrap();
+                    assert_eq!(resp.error_status, ErrorStatus::NoError);
+                    assert_eq!(
+                        resp.varbinds[0].value,
+                        SnmpValue::Integer(task_id as i32 * 100)
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    }
+    assert!(
+        manager
+            .session()
+            .dispatcher()
+            .issued_request_ids()
+            .is_empty()
+    );
+    agent.stop();
 }

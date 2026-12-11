@@ -1,6 +1,10 @@
 //! Subtree walk stop rules and streaming walker.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+
+/// Default upper bound on tracked OIDs when [`WalkOptions::allow_non_increasing`]
+/// is enabled and [`WalkOptions::max_varbinds`] is `None`.
+pub const DEFAULT_MAX_SEEN_OIDS: usize = 100_000;
 use std::future::Future;
 
 use crate::codec::message::SnmpVersion;
@@ -21,6 +25,13 @@ pub struct WalkOptions {
     pub max_varbinds: Option<usize>,
     /// Optional cap on total SNMP round-trips (`None` = unlimited).
     pub max_requests: Option<usize>,
+    /// Allow out-of-order (non-increasing) OIDs within the subtree instead of
+    /// stopping immediately on `oid < prev_oid`.
+    ///
+    /// When enabled, seen OIDs are tracked in a bounded `HashSet` (capped by
+    /// `max_varbinds` or [`DEFAULT_MAX_SEEN_OIDS`]) so cycles terminate cleanly
+    /// without unbounded memory growth. Defaults to `false`.
+    pub allow_non_increasing: bool,
 }
 
 impl Default for WalkOptions {
@@ -30,6 +41,7 @@ impl Default for WalkOptions {
             max_repetitions: 25,
             max_varbinds: None,
             max_requests: None,
+            allow_non_increasing: false,
         }
     }
 }
@@ -62,6 +74,13 @@ impl WalkOptions {
         self.max_requests = Some(max_requests);
         self
     }
+
+    /// Enables or disables out-of-order OID tolerance with bounded cycle detection.
+    #[must_use]
+    pub fn with_allow_non_increasing(mut self, allow: bool) -> Self {
+        self.allow_non_increasing = allow;
+        self
+    }
 }
 
 /// Async streaming subtree walker returned by [`Manager::walk_stream`].
@@ -74,6 +93,9 @@ pub struct WalkStream<'a> {
     max_varbinds: Option<usize>,
     max_requests: Option<usize>,
     v1: bool,
+    allow_non_increasing: bool,
+    max_seen: usize,
+    seen: Option<HashSet<Oid>>,
     yielded: usize,
     requests: usize,
     buffer: VecDeque<VarBind>,
@@ -98,6 +120,9 @@ impl<'a> WalkStream<'a> {
             max_varbinds: opts.max_varbinds,
             max_requests: opts.max_requests,
             v1,
+            allow_non_increasing: opts.allow_non_increasing,
+            max_seen: opts.max_varbinds.unwrap_or(DEFAULT_MAX_SEEN_OIDS),
+            seen: opts.allow_non_increasing.then(HashSet::new),
             yielded: 0,
             requests: 0,
             buffer: VecDeque::new(),
@@ -172,20 +197,40 @@ impl<'a> WalkStream<'a> {
                     stop = true;
                     break;
                 }
-                let prev_oid = if progressed {
-                    &self.buffer.back().expect("progressed").oid
+                if self.allow_non_increasing {
+                    let seen = self.seen.as_mut().expect("seen set initialized");
+                    if !progressed && varbind.oid == self.current && !seen.contains(&varbind.oid) {
+                        // Agent echoed the starting root before advancing.
+                        continue;
+                    }
+                    if seen.contains(&varbind.oid) {
+                        // Cycle detected: already yielded this OID.
+                        stop = true;
+                        break;
+                    }
+                    if seen.len() >= self.max_seen {
+                        stop = true;
+                        break;
+                    }
+                    seen.insert(varbind.oid.clone());
+                    self.buffer.push_back(varbind);
+                    progressed = true;
                 } else {
-                    &self.current
-                };
-                if varbind.oid < *prev_oid {
-                    stop = true;
-                    break;
+                    let prev_oid = if progressed {
+                        &self.buffer.back().expect("progressed").oid
+                    } else {
+                        &self.current
+                    };
+                    if varbind.oid < *prev_oid {
+                        stop = true;
+                        break;
+                    }
+                    if varbind.oid == *prev_oid {
+                        continue;
+                    }
+                    self.buffer.push_back(varbind);
+                    progressed = true;
                 }
-                if varbind.oid == *prev_oid {
-                    continue;
-                }
-                self.buffer.push_back(varbind);
-                progressed = true;
             }
             if progressed && let Some(last) = self.buffer.back() {
                 self.current = last.oid.clone();

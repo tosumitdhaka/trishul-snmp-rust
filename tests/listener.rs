@@ -501,6 +501,9 @@ fn v3_config(
         retries: 0,
         clock,
         rng: common::notify::fixture_rng(),
+        context_engine_id: None,
+        retry_policy: Default::default(),
+        engine_cache: None,
         key_cache: None,
     }
 }

@@ -10,6 +10,7 @@ use crate::codec::pdu::Pdu;
 use crate::error::Error;
 use crate::security::UnwrapOutcome;
 use crate::time::{Rng, SystemRng};
+use crate::transport::dispatcher::RetryPolicy;
 
 /// Community-based SNMP version (v1 or v2c), making `SnmpVersion::V3`
 /// unrepresentable for community models.
@@ -43,6 +44,8 @@ pub struct CommunityConfig {
     pub timeout: Duration,
     /// Retries after the initial attempt (default 1).
     pub retries: u32,
+    /// Retry backoff policy (default `Fixed { delay: Duration::ZERO }`).
+    pub retry_policy: RetryPolicy,
     /// Randomness seam (default SystemRng).
     pub rng: Arc<dyn Rng>,
 }
@@ -90,6 +93,13 @@ impl CommunityConfig {
         self
     }
 
+    /// Sets the retry backoff policy applied between timed-out attempts.
+    #[must_use]
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
     /// Sets the randomness source.
     #[must_use]
     pub fn with_rng(mut self, rng: Arc<dyn Rng>) -> Self {
@@ -106,6 +116,7 @@ impl std::fmt::Debug for CommunityConfig {
             .field("community", &"<redacted>")
             .field("timeout", &self.timeout)
             .field("retries", &self.retries)
+            .field("retry_policy", &self.retry_policy)
             .finish()
     }
 }
@@ -118,6 +129,7 @@ impl Default for CommunityConfig {
             community: "public".to_string(),
             timeout: Duration::from_secs(2),
             retries: 1,
+            retry_policy: RetryPolicy::default(),
             rng: Arc::new(SystemRng),
         }
     }

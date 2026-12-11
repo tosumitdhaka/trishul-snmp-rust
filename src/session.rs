@@ -1,16 +1,18 @@
 //! SnmpSession — open SNMP transport, security model, and dispatcher.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::codec::pdu::{Pdu, PduKind, response_error_status};
-use crate::error::{Error, ProtocolError};
+use crate::error::{Error, ProtocolError, TransportError};
 #[cfg(feature = "mib")]
 use crate::mib::MibBundle;
 use crate::security::SecurityModel;
 use crate::target::Target;
 use crate::time::Rng;
-use crate::transport::dispatcher::RequestDispatcher;
+use crate::transport::dispatcher::{RequestDispatcher, RetryPolicy};
+use crate::transport::shared::SharedUdpTransport;
 use crate::transport::udp::{UdpClient, UdpTransport};
 use crate::types::oid::Oid;
 use crate::types::varbind::{Response, VarBind};
@@ -25,8 +27,37 @@ pub(crate) struct SessionConfig {
     pub bundle: Option<MibBundle>,
     pub timeout: Duration,
     pub retries: u32,
+    pub retry_policy: RetryPolicy,
     pub rng: Arc<dyn Rng>,
     pub skip_prepare: bool,
+}
+
+async fn resolve_matching_peer(
+    host: &str,
+    port: u16,
+    local_addr: SocketAddr,
+) -> Result<SocketAddr, Error> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| Error::Transport(TransportError::io(e)))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Error::Transport(TransportError::io(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("Unable to resolve UDP target {host}:{port}"),
+        ))));
+    }
+    addrs
+        .into_iter()
+        .find(|addr| addr.is_ipv4() == local_addr.is_ipv4())
+        .ok_or_else(|| {
+            Error::Transport(TransportError::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Resolved addresses for {host}:{port} do not match SharedUdpTransport family ({local_addr})"
+                ),
+            )))
+        })
 }
 
 /// An open SNMP session: security model + transport + dispatcher.
@@ -47,12 +78,14 @@ pub struct SnmpSession {
 
 impl SnmpSession {
     /// Connects a community-based (v1/v2c) session.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn connect_community(
         host: String,
         port: u16,
         community: String,
         timeout: Duration,
         retries: u32,
+        retry_policy: RetryPolicy,
         rng: Arc<dyn Rng>,
         version: crate::security::community::CommunityVersion,
     ) -> Result<Self, Error> {
@@ -70,10 +103,70 @@ impl SnmpSession {
             bundle: None,
             timeout,
             retries,
+            retry_policy,
             rng,
             skip_prepare: false,
         })
         .await
+    }
+
+    /// Connects a community-based (v1/v2c) session over a [`SharedUdpTransport`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn connect_community_shared(
+        host: String,
+        port: u16,
+        community: String,
+        timeout: Duration,
+        retries: u32,
+        retry_policy: RetryPolicy,
+        rng: Arc<dyn Rng>,
+        version: crate::security::community::CommunityVersion,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        let security = Arc::new(SecurityModel::Community(
+            crate::security::community::CommunityModel::new(
+                community.into_bytes(),
+                version.into(),
+            )?,
+        ));
+        Self::connect_shared(
+            SessionConfig {
+                host,
+                port,
+                security,
+                #[cfg(feature = "mib")]
+                bundle: None,
+                timeout,
+                retries,
+                retry_policy,
+                rng,
+                skip_prepare: false,
+            },
+            shared,
+        )
+        .await
+    }
+
+    #[cfg(feature = "v3")]
+    fn build_v3_security(config: &crate::security::usm::V3Config) -> Arc<SecurityModel> {
+        let mut model = crate::security::usm::UsmModel::new(
+            config.user.clone(),
+            config.context_name.clone(),
+            config.local_engine.clone(),
+            Arc::clone(&config.clock),
+            Arc::clone(&config.rng),
+        );
+        if let Some(ref key_cache) = config.key_cache {
+            model = model.with_key_cache(key_cache.clone());
+        }
+        if let Some(ref context_engine_id) = config.context_engine_id {
+            model = model.with_context_engine_id(context_engine_id.clone());
+        }
+        if let Some(ref engine_cache) = config.engine_cache {
+            model =
+                model.with_engine_cache(Arc::clone(engine_cache), config.host.clone(), config.port);
+        }
+        Arc::new(SecurityModel::Usm(Box::new(model)))
     }
 
     /// Connects an SNMPv3 USM session.
@@ -82,14 +175,7 @@ impl SnmpSession {
         config: crate::security::usm::V3Config,
         skip_prepare: bool,
     ) -> Result<Self, Error> {
-        let model = crate::security::usm::UsmModel::new(
-            config.user,
-            config.context_name,
-            config.local_engine,
-            Arc::clone(&config.clock),
-            config.rng.clone(),
-        );
-        let security = Arc::new(SecurityModel::Usm(Box::new(model)));
+        let security = Self::build_v3_security(&config);
         Self::connect(SessionConfig {
             host: config.host,
             port: config.port,
@@ -98,9 +184,36 @@ impl SnmpSession {
             bundle: None,
             timeout: config.timeout,
             retries: config.retries,
+            retry_policy: config.retry_policy,
             rng: config.rng,
             skip_prepare,
         })
+        .await
+    }
+
+    /// Connects an SNMPv3 USM session over a [`SharedUdpTransport`].
+    #[cfg(feature = "v3")]
+    pub(crate) async fn connect_v3_shared(
+        config: crate::security::usm::V3Config,
+        skip_prepare: bool,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        let security = Self::build_v3_security(&config);
+        Self::connect_shared(
+            SessionConfig {
+                host: config.host,
+                port: config.port,
+                security,
+                #[cfg(feature = "mib")]
+                bundle: None,
+                timeout: config.timeout,
+                retries: config.retries,
+                retry_policy: config.retry_policy,
+                rng: config.rng,
+                skip_prepare,
+            },
+            shared,
+        )
         .await
     }
 
@@ -115,7 +228,37 @@ impl SnmpSession {
             config.timeout,
             config.retries,
             Arc::clone(&config.rng),
-        )?;
+        )?
+        .with_retry_policy(config.retry_policy);
+        client.open().await.map_err(Error::Transport)?;
+        if !config.skip_prepare {
+            config.security.prepare(&dispatcher).await?;
+        }
+        Ok(Self {
+            #[cfg(feature = "mib")]
+            bundle: config.bundle,
+            security: config.security,
+            client,
+            dispatcher,
+            request_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Connects over a caller-owned [`SharedUdpTransport`].
+    pub(crate) async fn connect_shared(
+        config: SessionConfig,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        let peer = resolve_matching_peer(&config.host, config.port, shared.local_addr()).await?;
+        let client: Arc<dyn UdpTransport> = Arc::new(shared.target(peer));
+        let dispatcher = RequestDispatcher::new(
+            Arc::clone(&client),
+            Arc::clone(&config.security),
+            config.timeout,
+            config.retries,
+            Arc::clone(&config.rng),
+        )?
+        .with_retry_policy(config.retry_policy);
         client.open().await.map_err(Error::Transport)?;
         if !config.skip_prepare {
             config.security.prepare(&dispatcher).await?;
@@ -167,6 +310,12 @@ impl SnmpSession {
     #[must_use]
     pub fn dispatcher(&self) -> &RequestDispatcher {
         &self.dispatcher
+    }
+
+    /// Clears cached USM peer engine state (including any shared `EngineCache`
+    /// entry) and runs a fresh RFC 3414 discovery probe. No-op for v1/v2c.
+    pub async fn rediscover_engine(&self) -> Result<(), Error> {
+        self.security.rediscover_engine(&self.dispatcher).await
     }
 
     /// Closes the session.
@@ -244,6 +393,9 @@ impl SnmpSession {
         {
             Ok(pdu) => Ok(pdu),
             Err(Error::EngineRecovery(_)) => {
+                crate::log::debug!(
+                    "retrying SNMPv3 request once after engine time-window recovery"
+                );
                 match self
                     .dispatcher
                     .send_pdu(kind, varbinds, error_status, error_index)
@@ -261,6 +413,9 @@ impl SnmpSession {
                 if self.security.take_recovery().is_none() {
                     return Err(timeout);
                 }
+                crate::log::debug!(
+                    "retrying SNMPv3 request once after deferred engine time-window recovery"
+                );
                 self.dispatcher
                     .send_pdu(kind, varbinds, error_status, error_index)
                     .await

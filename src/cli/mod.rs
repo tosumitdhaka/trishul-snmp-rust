@@ -27,9 +27,9 @@ use crate::cli::args::{
     LocalEngineArgs, TargetsArgs, TranslateArgs, TrapArgs, WalkArgs,
 };
 use crate::cli::common::{
-    CliSecurity, ListenerCliSecurity, parse_cli_security, parse_decode_notification_user,
-    parse_listener_cli_security, parse_notification_varbinds, validate_inform_version,
-    validate_trap_version_flags,
+    CliSecurity, ListenerCliSecurity, parse_cli_security_with_context_engine_id,
+    parse_decode_notification_user, parse_listener_cli_security, parse_notification_varbinds,
+    validate_inform_version, validate_trap_version_flags,
 };
 use crate::cli::output::{
     render_notification_event, render_request_id, render_response, render_translation,
@@ -121,13 +121,22 @@ async fn handle_walk(args: WalkArgs) -> Result<i32, String> {
         &args.root,
         args.max_repetitions,
         !args.no_bulk,
+        args.allow_non_increasing,
         false,
     )
     .await
 }
 
 async fn handle_bulk_walk(args: BulkWalkArgs) -> Result<i32, String> {
-    run_walk(&args.live, &args.root, args.max_repetitions, true, true).await
+    run_walk(
+        &args.live,
+        &args.root,
+        args.max_repetitions,
+        true,
+        args.allow_non_increasing,
+        true,
+    )
+    .await
 }
 
 async fn run_walk(
@@ -135,12 +144,14 @@ async fn run_walk(
     root: &str,
     max_repetitions: u32,
     bulk: bool,
+    allow_non_increasing: bool,
     use_bulkwalk: bool,
 ) -> Result<i32, String> {
     let manager = connect_live_manager(live).await?;
     let opts = WalkOptions::default()
         .with_bulk(bulk)
-        .with_max_repetitions(max_repetitions);
+        .with_max_repetitions(max_repetitions)
+        .with_allow_non_increasing(allow_non_increasing);
     let varbinds = if use_bulkwalk {
         manager.bulkwalk(root, opts).await
     } else {
@@ -160,9 +171,10 @@ async fn handle_trap(args: TrapArgs) -> Result<i32, String> {
     )?;
     let bundle = load_optional_bundle(args.notifier.bundle.as_ref())?;
     let varbinds = parse_notification_varbinds(&args.notifier.varbinds, bundle.as_ref())?;
-    let security = parse_cli_security(
+    let security = parse_cli_security_with_context_engine_id(
         &args.notifier.security,
         &args.notifier.context_name,
+        args.notifier.context_engine_id.as_deref(),
         true,
         true,
         &args.local_engine,
@@ -239,9 +251,10 @@ async fn handle_inform(args: InformArgs) -> Result<i32, String> {
     };
     let bundle = load_optional_bundle(args.notifier.bundle.as_ref())?;
     let varbinds = parse_notification_varbinds(&args.notifier.varbinds, bundle.as_ref())?;
-    let security = parse_cli_security(
+    let security = parse_cli_security_with_context_engine_id(
         &args.notifier.security,
         &args.notifier.context_name,
+        args.notifier.context_engine_id.as_deref(),
         false,
         false,
         &args.local_engine,
@@ -403,9 +416,10 @@ where
 
 async fn connect_live_manager(live: &LiveArgs) -> Result<Manager, String> {
     let bundle = load_optional_bundle(live.bundle.as_ref())?;
-    let security = parse_cli_security(
+    let security = parse_cli_security_with_context_engine_id(
         &live.security,
         &live.context_name,
+        live.context_engine_id.as_deref(),
         false,
         false,
         &LocalEngineArgs::default(),
@@ -440,6 +454,7 @@ fn parse_timeout(timeout: f64) -> Result<Duration, String> {
         .map_err(|_| format!("--timeout is out of range: {timeout}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_v3_config(
     host: &str,
     port: u16,
@@ -447,6 +462,7 @@ fn build_v3_config(
     retries: u32,
     user: &crate::security::usm::UsmUser,
     context_name: &[u8],
+    context_engine_id: &Option<Vec<u8>>,
     local_engine: &Option<crate::security::usm::UsmLocalEngine>,
 ) -> V3Config {
     let mut config = V3Config::new(host, user.clone())
@@ -454,6 +470,9 @@ fn build_v3_config(
         .with_context_name(context_name.to_vec())
         .with_timeout(timeout)
         .with_retries(retries);
+    if let Some(ceid) = context_engine_id {
+        config = config.with_context_engine_id(ceid.clone());
+    }
     if let Some(engine) = local_engine {
         config = config.with_local_engine(engine.clone());
     }
@@ -484,6 +503,7 @@ async fn connect_manager(
         CliSecurity::V3 {
             user,
             context_name,
+            context_engine_id,
             local_engine,
         } => {
             let config = build_v3_config(
@@ -493,6 +513,7 @@ async fn connect_manager(
                 retries,
                 user,
                 context_name,
+                context_engine_id,
                 local_engine,
             );
             Manager::connect_v3(config).await
@@ -530,6 +551,7 @@ async fn connect_notifier(
         CliSecurity::V3 {
             user,
             context_name,
+            context_engine_id,
             local_engine,
         } => {
             let config = build_v3_config(
@@ -539,6 +561,7 @@ async fn connect_notifier(
                 retries,
                 user,
                 context_name,
+                context_engine_id,
                 local_engine,
             );
             Notifier::connect_v3(config).await

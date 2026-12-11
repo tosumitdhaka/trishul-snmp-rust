@@ -15,7 +15,7 @@ use crate::security::community::{CommunityConfig, CommunityVersion};
 use crate::session::SnmpSession;
 use crate::target::{IntoTarget, Target};
 use crate::time::{Rng, SystemRng};
-use crate::transport::dispatcher::IdGuard;
+use crate::transport::dispatcher::{IdGuard, RetryPolicy};
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::{Response, VarBind};
@@ -38,6 +38,8 @@ pub struct NotifierConfig {
     pub timeout: Duration,
     /// Retries after the initial attempt (default `1`).
     pub retries: u32,
+    /// Retry backoff policy (default `Fixed { delay: Duration::ZERO }`).
+    pub retry_policy: RetryPolicy,
     /// Randomness seam.
     pub rng: Arc<dyn Rng>,
 }
@@ -74,6 +76,13 @@ impl NotifierConfig {
         self
     }
 
+    /// Sets the retry backoff policy applied between timed-out attempts.
+    #[must_use]
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
     /// Sets the randomness source.
     #[must_use]
     pub fn with_rng(mut self, rng: Arc<dyn Rng>) -> Self {
@@ -90,6 +99,7 @@ impl std::fmt::Debug for NotifierConfig {
             .field("community", &"<redacted>")
             .field("timeout", &self.timeout)
             .field("retries", &self.retries)
+            .field("retry_policy", &self.retry_policy)
             .finish()
     }
 }
@@ -102,6 +112,7 @@ impl Default for NotifierConfig {
             community: "public".to_string(),
             timeout: Duration::from_secs(2),
             retries: 1,
+            retry_policy: RetryPolicy::default(),
             rng: Arc::new(SystemRng),
         }
     }
@@ -115,6 +126,7 @@ impl From<CommunityConfig> for NotifierConfig {
             community: config.community,
             timeout: config.timeout,
             retries: config.retries,
+            retry_policy: config.retry_policy,
             rng: config.rng,
         }
     }
@@ -175,6 +187,7 @@ impl Notifier {
             config.community,
             config.timeout,
             config.retries,
+            config.retry_policy,
             config.rng,
             version,
         )

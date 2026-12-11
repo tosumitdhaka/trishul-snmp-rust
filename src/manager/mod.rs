@@ -3,6 +3,8 @@
 pub mod v1_bulk;
 pub mod walk;
 
+use std::sync::Arc;
+
 use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::PduKind;
 use crate::error::{Error, ProtocolError};
@@ -12,6 +14,7 @@ use crate::mib::MibBundle;
 use crate::security::community::{CommunityConfig, CommunityVersion};
 use crate::session::SnmpSession;
 use crate::target::IntoTarget;
+use crate::transport::shared::SharedUdpTransport;
 use crate::types::oid::Oid;
 use crate::types::value::SnmpValue;
 use crate::types::varbind::{ErrorStatus, Response, VarBind};
@@ -42,8 +45,32 @@ impl Manager {
             config.community,
             config.timeout,
             config.retries,
+            config.retry_policy,
             config.rng,
             version,
+        )
+        .await?;
+        Ok(Self {
+            session,
+            version: version.into(),
+        })
+    }
+
+    async fn connect_community_shared(
+        config: CommunityConfig,
+        version: CommunityVersion,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        let session = SnmpSession::connect_community_shared(
+            config.host,
+            config.port,
+            config.community,
+            config.timeout,
+            config.retries,
+            config.retry_policy,
+            config.rng,
+            version,
+            shared,
         )
         .await?;
         Ok(Self {
@@ -62,10 +89,40 @@ impl Manager {
         Self::connect_community(config, CommunityVersion::V2c).await
     }
 
-    /// Connects a v3 manager (RFC 3414 discovery runs during connect).
+    /// Connects a v3 manager (RFC 3414 discovery runs during connect unless
+    /// satisfied by a configured [`crate::EngineCache`]).
     #[cfg(feature = "v3")]
     pub async fn connect_v3(config: crate::security::usm::V3Config) -> Result<Self, Error> {
         let session = SnmpSession::connect_v3(config, false).await?;
+        Ok(Self {
+            session,
+            version: SnmpVersion::V3,
+        })
+    }
+
+    /// Connects a v1 manager multiplexing over a shared [`SharedUdpTransport`].
+    pub async fn connect_v1_shared(
+        config: V1Config,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        Self::connect_community_shared(config, CommunityVersion::V1, shared).await
+    }
+
+    /// Connects a v2c manager multiplexing over a shared [`SharedUdpTransport`].
+    pub async fn connect_v2c_shared(
+        config: V2cConfig,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        Self::connect_community_shared(config, CommunityVersion::V2c, shared).await
+    }
+
+    /// Connects a v3 manager multiplexing over a shared [`SharedUdpTransport`].
+    #[cfg(feature = "v3")]
+    pub async fn connect_v3_shared(
+        config: crate::security::usm::V3Config,
+        shared: &Arc<SharedUdpTransport>,
+    ) -> Result<Self, Error> {
+        let session = SnmpSession::connect_v3_shared(config, false, shared).await?;
         Ok(Self {
             session,
             version: SnmpVersion::V3,
@@ -101,20 +158,38 @@ impl Manager {
         &self.session
     }
 
+    /// Clears cached SNMPv3 peer engine state (including any shared
+    /// [`crate::EngineCache`] entry) and runs a fresh RFC 3414 discovery probe.
+    ///
+    /// Useful after an agent reboot, engine-ID change, or failover. No-op for
+    /// SNMPv1/v2c managers.
+    pub async fn rediscover_engine(&self) -> Result<(), Error> {
+        self.session.rediscover_engine().await
+    }
+
     /// Closes the manager session.
     pub async fn close(&self) {
         self.session.close().await;
     }
 
     /// Issues a GET request for one or more targets.
+    ///
+    /// If a multi-OID batch returns [`ErrorStatus::TooBig`], it is
+    /// automatically split in half and retried recursively, stitching the
+    /// resulting varbinds back in the original request order. Single-OID
+    /// `TooBig` responses are returned as-is.
     pub async fn get(
         &self,
         targets: impl IntoIterator<Item = impl IntoTarget>,
     ) -> Result<Response, Error> {
-        self.request(PduKind::GetRequest, targets, 0, 0).await
+        self.request_with_toobig_split(PduKind::GetRequest, targets)
+            .await
     }
 
     /// Issues a GET request for a single target and returns its varbind.
+    ///
+    /// Rejects non-zero SNMP `error_status`, empty responses, and responses
+    /// containing more than one varbind.
     pub async fn get_one(&self, target: impl IntoTarget) -> Result<VarBind, Error> {
         let response = self.get([target]).await?;
         if response.error_status != ErrorStatus::NoError {
@@ -123,19 +198,36 @@ impl Manager {
                 index: response.error_index,
             });
         }
-        response.varbinds.into_iter().next().ok_or_else(|| {
-            Error::Protocol(ProtocolError::new(
+        let count = response.varbinds.len();
+        if count == 0 {
+            return Err(Error::Protocol(ProtocolError::new(
                 "GET response contained no varbinds for get_one",
-            ))
-        })
+            )));
+        }
+        if count != 1 {
+            return Err(Error::Protocol(ProtocolError::new(format!(
+                "GET response contained {count} varbinds for get_one, expected exactly 1"
+            ))));
+        }
+        Ok(response
+            .varbinds
+            .into_iter()
+            .next()
+            .expect("checked len == 1"))
     }
 
     /// Issues a GETNEXT request.
+    ///
+    /// If a multi-OID batch returns [`ErrorStatus::TooBig`], it is
+    /// automatically split in half and retried recursively, stitching the
+    /// resulting varbinds back in the original request order. Single-OID
+    /// `TooBig` responses are returned as-is.
     pub async fn get_next(
         &self,
         targets: impl IntoIterator<Item = impl IntoTarget>,
     ) -> Result<Response, Error> {
-        self.request(PduKind::GetNextRequest, targets, 0, 0).await
+        self.request_with_toobig_split(PduKind::GetNextRequest, targets)
+            .await
     }
 
     /// Issues a GETBULK request. For v1 this transparently downgrades to a
@@ -225,18 +317,24 @@ impl Manager {
         self.session.response_from_pdu(pdu)
     }
 
-    async fn request(
+    async fn resolve_target_oids(
         &self,
-        kind: PduKind,
         targets: impl IntoIterator<Item = impl IntoTarget>,
-        error_status: i32,
-        error_index: i32,
-    ) -> Result<Response, Error> {
+    ) -> Result<Vec<Oid>, Error> {
         let mut targets_vec = Vec::new();
         for target in targets {
             targets_vec.push(target.try_into_target()?);
         }
-        let oids = self.session.resolve_targets(&targets_vec)?;
+        self.session.resolve_targets(&targets_vec)
+    }
+
+    async fn request_oids(
+        &self,
+        kind: PduKind,
+        oids: &[Oid],
+        error_status: i32,
+        error_index: i32,
+    ) -> Result<Response, Error> {
         let varbinds: Vec<VarBind> = oids
             .iter()
             .map(|oid| VarBind::new(oid.clone(), SnmpValue::Null))
@@ -246,5 +344,62 @@ impl Manager {
             .exchange_with_recovery(kind, varbinds, error_status, error_index)
             .await?;
         self.session.response_from_pdu(pdu)
+    }
+
+    async fn request_with_toobig_split(
+        &self,
+        kind: PduKind,
+        targets: impl IntoIterator<Item = impl IntoTarget>,
+    ) -> Result<Response, Error> {
+        let oids = self.resolve_target_oids(targets).await?;
+        let first = self.request_oids(kind, &oids, 0, 0).await?;
+        if first.error_status != ErrorStatus::TooBig || oids.len() <= 1 {
+            return Ok(first);
+        }
+
+        // Iterative DFS split preserving exact left-to-right OID order.
+        let mid = oids.len() / 2;
+        let mut stack: Vec<&[Oid]> = vec![&oids[mid..], &oids[..mid]];
+        let mut accumulated: Vec<VarBind> = Vec::with_capacity(oids.len());
+        let mut last_request_id = first.request_id;
+
+        while let Some(chunk) = stack.pop() {
+            let mut resp = self.request_oids(kind, chunk, 0, 0).await?;
+            last_request_id = resp.request_id;
+            if resp.error_status == ErrorStatus::TooBig && chunk.len() > 1 {
+                let split = chunk.len() / 2;
+                stack.push(&chunk[split..]);
+                stack.push(&chunk[..split]);
+                continue;
+            }
+            if resp.error_status != ErrorStatus::NoError {
+                if resp.error_index > 0 {
+                    resp.error_index = resp
+                        .error_index
+                        .saturating_add(u32::try_from(accumulated.len()).unwrap_or(u32::MAX));
+                }
+                return Ok(resp);
+            }
+            accumulated.extend(resp.varbinds);
+        }
+
+        Ok(Response {
+            request_id: last_request_id,
+            error_status: ErrorStatus::NoError,
+            error_index: 0,
+            varbinds: accumulated,
+        })
+    }
+
+    async fn request(
+        &self,
+        kind: PduKind,
+        targets: impl IntoIterator<Item = impl IntoTarget>,
+        error_status: i32,
+        error_index: i32,
+    ) -> Result<Response, Error> {
+        let oids = self.resolve_target_oids(targets).await?;
+        self.request_oids(kind, &oids, error_status, error_index)
+            .await
     }
 }

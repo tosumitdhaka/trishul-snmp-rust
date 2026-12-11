@@ -180,6 +180,7 @@ oid, uptime = v3.get("1.3.6.1.2.1.1.3.0")
 - [`docs/benchmarks.md`](docs/benchmarks.md) — 5-way `pysnmp` baseline, `v0.2.0` vs `v0.1.1` alloc/latency tables, expanded workloads, PyO3 FFI breakdown, and Criterion usage
 - [`docs/architecture.md`](docs/architecture.md) — module tree, public API design, error taxonomy, and test seams
 - [`docs/cli.md`](docs/cli.md) — complete `tsnmp` CLI reference (subcommands, flags, exit codes, output modes)
+- [`docs/roadmap.md`](docs/roadmap.md) — planned `v0.3.0` roadmap
 - [`CHANGELOG.md`](CHANGELOG.md) — release history
 
 ## Trishul SNMP Stack

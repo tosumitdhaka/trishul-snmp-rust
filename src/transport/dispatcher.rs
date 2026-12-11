@@ -1,4 +1,4 @@
-//! RequestDispatcher, request-id pool, dual-key leader-follower demux
+//! RequestDispatcher, request-id pool, dual-key leader-follower demux, and retry backoff
 
 use crate::util::MutexExt;
 use std::collections::{HashMap, HashSet};
@@ -15,6 +15,101 @@ use crate::error::{Error, ProtocolError, TransportError};
 use crate::security::{RawExchange, SecurityModel, UnwrapOutcome};
 use crate::time::Rng;
 use crate::transport::udp::{UdpClient, UdpTransport};
+
+/// Backoff policy applied between retry attempts in [`RequestDispatcher`].
+///
+/// The default policy is `Fixed { delay: Duration::ZERO }`, which retries
+/// immediately after a timeout for full backward compatibility.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RetryPolicy {
+    /// Constant delay before each retry (`Duration::ZERO` retries immediately).
+    Fixed {
+        /// Wait duration before each retry attempt.
+        delay: Duration,
+    },
+    /// Exponential backoff with optional symmetric uniform jitter.
+    Exponential {
+        /// Delay before the first retry (`retry_index == 0`).
+        initial_delay: Duration,
+        /// Upper bound on the base backoff delay before jitter is applied.
+        max_delay: Duration,
+        /// Growth multiplier per retry (values `< 1.0` or non-finite clamp to `1.0`).
+        multiplier: f64,
+        /// Symmetric jitter fraction in `0.0..=1.0` (e.g. `0.25` applies `±25%`
+        /// uniform jitter around the base delay).
+        jitter: f64,
+    },
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self::Fixed {
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Creates a fixed-delay retry policy.
+    #[must_use]
+    pub const fn fixed(delay: Duration) -> Self {
+        Self::Fixed { delay }
+    }
+
+    /// Creates an exponential-backoff retry policy with `multiplier = 2.0` and
+    /// `jitter = 0.25` (`±25%`).
+    #[must_use]
+    pub const fn exponential(initial_delay: Duration, max_delay: Duration) -> Self {
+        Self::Exponential {
+            initial_delay,
+            max_delay,
+            multiplier: 2.0,
+            jitter: 0.25,
+        }
+    }
+
+    /// Computes the backoff delay before retry `retry_index` (`0` = first retry
+    /// after the initial attempt times out).
+    #[must_use]
+    pub fn delay_for_retry(&self, retry_index: u32, rng: &dyn Rng) -> Duration {
+        match *self {
+            Self::Fixed { delay } => delay,
+            Self::Exponential {
+                initial_delay,
+                max_delay,
+                multiplier,
+                jitter,
+            } => {
+                if initial_delay.is_zero() || max_delay.is_zero() {
+                    return Duration::ZERO;
+                }
+                let mult = if multiplier.is_finite() && multiplier >= 1.0 {
+                    multiplier
+                } else {
+                    1.0
+                };
+                let max_secs = max_delay.as_secs_f64();
+                let exp = i32::try_from(retry_index).unwrap_or(i32::MAX);
+                let base_secs = (initial_delay.as_secs_f64() * mult.powi(exp)).min(max_secs);
+                let j = if jitter.is_finite() {
+                    jitter.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let secs = if j > 0.0 {
+                    let mut buf = [0u8; 8];
+                    rng.fill_bytes(&mut buf);
+                    let u = (u64::from_be_bytes(buf) as f64) / (u64::MAX as f64);
+                    let factor = (1.0 - j) + (2.0 * j * u);
+                    (base_secs * factor).max(0.0)
+                } else {
+                    base_secs
+                };
+                Duration::try_from_secs_f64(secs).unwrap_or(max_delay)
+            }
+        }
+    }
+}
 
 /// A prepared (wrapped) request datagram with a reserved request id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +284,7 @@ pub struct RequestDispatcher {
     security: Arc<SecurityModel>,
     timeout: Duration,
     retries: u32,
+    retry_policy: RetryPolicy,
     issued: Mutex<HashSet<i32>>,
     demux: Mutex<DemuxState>,
     leader_notify: Notify,
@@ -245,11 +341,25 @@ impl RequestDispatcher {
             security,
             timeout,
             retries,
+            retry_policy: RetryPolicy::default(),
             issued: Mutex::new(HashSet::new()),
             demux: Mutex::new(DemuxState::default()),
             leader_notify: Notify::new(),
             rng,
         })
+    }
+
+    /// Configures the retry backoff policy applied between timed-out attempts.
+    #[must_use]
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
+    /// Returns the configured retry backoff policy.
+    #[must_use]
+    pub fn retry_policy(&self) -> &RetryPolicy {
+        &self.retry_policy
     }
 
     /// Currently reserved request ids (test/diagnostic surface).
@@ -336,9 +446,64 @@ impl RequestDispatcher {
         self.send_prepared_request_inner(&request).await
     }
 
+    fn register_waiter(
+        &self,
+        request_id: i32,
+        msg_id: Option<u32>,
+    ) -> (oneshot::Receiver<WaiterResult>, WaiterGuard<'_>) {
+        let (tx, rx) = oneshot::channel();
+        let slot: WaiterSlot = Arc::new(Mutex::new(Some(tx)));
+        {
+            let mut demux = self.demux.lock_unpoisoned();
+            demux.request_waiters.insert(request_id, Arc::clone(&slot));
+            if let Some(mid) = msg_id {
+                demux.msg_id_waiters.insert(mid, Arc::clone(&slot));
+            }
+        }
+        let guard = WaiterGuard {
+            dispatcher: self,
+            request_id,
+            msg_id,
+        };
+        (rx, guard)
+    }
+
+    fn register_raw_waiter(
+        &self,
+        mid: u32,
+    ) -> (
+        oneshot::Receiver<Result<Vec<u8>, Error>>,
+        RawWaiterGuard<'_>,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let slot: RawSlot = Arc::new(Mutex::new(Some(tx)));
+        {
+            let mut demux = self.demux.lock_unpoisoned();
+            demux.raw_waiters.insert(mid, Arc::clone(&slot));
+        }
+        let guard = RawWaiterGuard {
+            dispatcher: self,
+            msg_id: mid,
+        };
+        (rx, guard)
+    }
+
     async fn send_prepared_request_inner(&self, request: &PreparedRequest) -> Result<Pdu, Error> {
         let attempts = self.retries.saturating_add(1);
         for attempt in 0..attempts {
+            if attempt > 0 {
+                let backoff = self.retry_policy.delay_for_retry(attempt - 1, &*self.rng);
+                crate::log::debug!(
+                    request_id = request.request_id,
+                    attempt,
+                    max_attempts = attempts,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "retrying SNMP request after timeout"
+                );
+                if !backoff.is_zero() {
+                    tokio::time::sleep(backoff).await;
+                }
+            }
             let (encoded_owned, msg_id) = if attempt > 0
                 && is_v3_security(&self.security)
                 && let Some(pdu) = &request.pdu
@@ -350,10 +515,20 @@ impl RequestDispatcher {
                 (None, request.msg_id)
             };
             let payload = encoded_owned.as_deref().unwrap_or(&request.encoded_message);
+            // Register the waiter BEFORE sending so an already-active leader
+            // task receiving an immediate reply can never drop our response.
+            let (mut rx, _waiter_guard) = self.register_waiter(request.request_id, msg_id);
             self.client.send(payload).await.map_err(Error::Transport)?;
-            match self.wait_for_response(request.request_id, msg_id).await {
+            match self.wait_on_registered_waiter(&mut rx).await {
                 Ok(pdu) => return Ok(pdu),
-                Err(Error::Timeout { .. }) => {}
+                Err(Error::Timeout { .. }) => {
+                    crate::log::debug!(
+                        request_id = request.request_id,
+                        attempt,
+                        max_attempts = attempts,
+                        "SNMP request attempt timed out"
+                    );
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -363,24 +538,14 @@ impl RequestDispatcher {
     /// Waits for a response matching `request_id`, releasing the id on exit.
     pub async fn receive_response(&self, request_id: i32) -> Result<Pdu, Error> {
         let _guard = IdGuard::new(self, request_id);
-        self.wait_for_response(request_id, None).await
+        let (mut rx, _waiter_guard) = self.register_waiter(request_id, None);
+        self.wait_on_registered_waiter(&mut rx).await
     }
 
-    async fn wait_for_response(&self, request_id: i32, msg_id: Option<u32>) -> Result<Pdu, Error> {
-        let (tx, mut rx) = oneshot::channel();
-        let slot: WaiterSlot = Arc::new(Mutex::new(Some(tx)));
-        {
-            let mut demux = self.demux.lock_unpoisoned();
-            demux.request_waiters.insert(request_id, Arc::clone(&slot));
-            if let Some(mid) = msg_id {
-                demux.msg_id_waiters.insert(mid, Arc::clone(&slot));
-            }
-        }
-        let _waiter_guard = WaiterGuard {
-            dispatcher: self,
-            request_id,
-            msg_id,
-        };
+    async fn wait_on_registered_waiter(
+        &self,
+        rx: &mut oneshot::Receiver<WaiterResult>,
+    ) -> Result<Pdu, Error> {
         let deadline = Instant::now() + self.timeout;
 
         loop {
@@ -432,7 +597,7 @@ impl RequestDispatcher {
                     continue;
                 }
                 tokio::select! {
-                    res = &mut rx => {
+                    res = &mut *rx => {
                         return match res {
                             Ok(result) => check_response_pdu(result),
                             Err(_) => Err(Error::Timeout { attempts: 1 }),
@@ -469,15 +634,42 @@ impl RequestDispatcher {
                 };
                 if let Some(slot) = slot {
                     deliver_waiter(&slot, Ok(pdu));
+                } else {
+                    crate::log::debug!(
+                        request_id,
+                        bytes = data.len(),
+                        "dropping inbound SNMP response with no matching waiter"
+                    );
                 }
             }
-            UnwrapOutcome::NotForUs | UnwrapOutcome::Malformed(_) => {}
+            UnwrapOutcome::NotForUs => {
+                crate::log::trace!(
+                    bytes = data.len(),
+                    "dropping inbound SNMP datagram not matching session security"
+                );
+            }
+            UnwrapOutcome::Malformed(err) => {
+                let _ = &err;
+                crate::log::debug!(
+                    bytes = data.len(),
+                    error = %err,
+                    "dropping malformed inbound SNMP datagram"
+                );
+            }
             UnwrapOutcome::AuthFailed => {
+                crate::log::debug!(
+                    msg_id = ?inbound_msg_id,
+                    "SNMPv3 inbound authentication failed"
+                );
                 if let Some(slot) = self.claim_error_waiter(inbound_msg_id) {
                     deliver_waiter(&slot, Err(Error::Authentication));
                 }
             }
             UnwrapOutcome::EngineRecoveryPending => {
+                crate::log::debug!(
+                    msg_id = ?inbound_msg_id,
+                    "routing SNMPv3 engine time-window recovery report"
+                );
                 if let Some(report) = self.security.take_recovery()
                     && let Some(slot) = self.claim_error_waiter(inbound_msg_id)
                 {
@@ -502,27 +694,43 @@ impl RequestDispatcher {
             ))
         })?;
         let attempts = self.retries.saturating_add(1);
-        for _ in 0..attempts {
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                let backoff = self.retry_policy.delay_for_retry(attempt - 1, &*self.rng);
+                crate::log::debug!(
+                    msg_id = mid,
+                    attempt,
+                    max_attempts = attempts,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "retrying raw SNMPv3 exchange after timeout"
+                );
+                if !backoff.is_zero() {
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+            // Register the raw waiter BEFORE sending to prevent lost wakeups.
+            let (mut rx, _raw_guard) = self.register_raw_waiter(mid);
             self.client.send(data).await.map_err(Error::Transport)?;
-            match self.wait_for_raw(mid).await {
-                Err(Error::Timeout { .. }) => {}
+            match self.wait_on_registered_raw(mid, &mut rx).await {
+                Err(Error::Timeout { .. }) => {
+                    crate::log::debug!(
+                        msg_id = mid,
+                        attempt,
+                        max_attempts = attempts,
+                        "raw SNMPv3 exchange attempt timed out"
+                    );
+                }
                 other => return other,
             }
         }
         Err(Error::Timeout { attempts })
     }
 
-    async fn wait_for_raw(&self, mid: u32) -> Result<Vec<u8>, Error> {
-        let (tx, mut rx) = oneshot::channel();
-        let slot: RawSlot = Arc::new(Mutex::new(Some(tx)));
-        {
-            let mut demux = self.demux.lock_unpoisoned();
-            demux.raw_waiters.insert(mid, Arc::clone(&slot));
-        }
-        let _raw_guard = RawWaiterGuard {
-            dispatcher: self,
-            msg_id: mid,
-        };
+    async fn wait_on_registered_raw(
+        &self,
+        mid: u32,
+        rx: &mut oneshot::Receiver<Result<Vec<u8>, Error>>,
+    ) -> Result<Vec<u8>, Error> {
         let deadline = Instant::now() + self.timeout;
 
         loop {
@@ -577,7 +785,7 @@ impl RequestDispatcher {
                     continue;
                 }
                 tokio::select! {
-                    res = &mut rx => {
+                    res = &mut *rx => {
                         return match res {
                             Ok(result) => result,
                             Err(_) => Err(Error::Timeout { attempts: 1 }),
@@ -622,7 +830,10 @@ mod tests {
             let mut next = self.next.lock().unwrap();
             let value = *next;
             *next = next.wrapping_add(1);
-            buf.copy_from_slice(&value.to_be_bytes());
+            let bytes = value.to_be_bytes();
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = bytes[i % bytes.len()];
+            }
         }
     }
 
@@ -630,7 +841,18 @@ mod tests {
 
     impl Rng for ConstantRng {
         fn fill_bytes(&self, buf: &mut [u8]) {
-            buf.copy_from_slice(&self.0.to_be_bytes());
+            let bytes = self.0.to_be_bytes();
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = bytes[i % bytes.len()];
+            }
+        }
+    }
+
+    struct ByteFillRng(u8);
+
+    impl Rng for ByteFillRng {
+        fn fill_bytes(&self, buf: &mut [u8]) {
+            buf.fill(self.0);
         }
     }
 
@@ -649,6 +871,65 @@ mod tests {
         Arc::new(SecurityModel::Community(
             CommunityModel::new(b"public".to_vec(), CommunityVersion::V2c.into()).unwrap(),
         ))
+    }
+
+    #[test]
+    fn retry_policy_default_is_zero_fixed() {
+        let policy = RetryPolicy::default();
+        let rng = ByteFillRng(0x80);
+        assert_eq!(
+            policy,
+            RetryPolicy::Fixed {
+                delay: Duration::ZERO
+            }
+        );
+        assert_eq!(policy.delay_for_retry(0, &rng), Duration::ZERO);
+        assert_eq!(policy.delay_for_retry(5, &rng), Duration::ZERO);
+    }
+
+    #[test]
+    fn retry_policy_fixed_returns_constant_delay() {
+        let policy = RetryPolicy::fixed(Duration::from_millis(125));
+        let rng = ByteFillRng(0xFF);
+        assert_eq!(policy.delay_for_retry(0, &rng), Duration::from_millis(125));
+        assert_eq!(policy.delay_for_retry(3, &rng), Duration::from_millis(125));
+    }
+
+    #[test]
+    fn retry_policy_exponential_progresses_and_clamps_to_max() {
+        let policy = RetryPolicy::Exponential {
+            initial_delay: Duration::from_millis(100),
+            max_delay: Duration::from_millis(500),
+            multiplier: 2.0,
+            jitter: 0.0,
+        };
+        let rng = ByteFillRng(0x00);
+        assert_eq!(policy.delay_for_retry(0, &rng), Duration::from_millis(100));
+        assert_eq!(policy.delay_for_retry(1, &rng), Duration::from_millis(200));
+        assert_eq!(policy.delay_for_retry(2, &rng), Duration::from_millis(400));
+        assert_eq!(policy.delay_for_retry(3, &rng), Duration::from_millis(500));
+        assert_eq!(policy.delay_for_retry(20, &rng), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn retry_policy_exponential_jitter_stays_within_bounds() {
+        let policy = RetryPolicy::Exponential {
+            initial_delay: Duration::from_millis(200),
+            max_delay: Duration::from_secs(2),
+            multiplier: 2.0,
+            jitter: 0.25,
+        };
+        // Min RNG (0x00) -> 0.75 * base; Max RNG (0xFF) -> 1.25 * base.
+        let min_delay = policy.delay_for_retry(0, &ByteFillRng(0x00));
+        let max_delay = policy.delay_for_retry(0, &ByteFillRng(0xFF));
+        assert_eq!(min_delay, Duration::from_millis(150));
+        assert_eq!(max_delay, Duration::from_millis(250));
+
+        // On retry 1 (base = 400ms): [300ms, 500ms].
+        let min_1 = policy.delay_for_retry(1, &ByteFillRng(0x00));
+        let max_1 = policy.delay_for_retry(1, &ByteFillRng(0xFF));
+        assert_eq!(min_1, Duration::from_millis(300));
+        assert_eq!(max_1, Duration::from_millis(500));
     }
 
     #[test]
