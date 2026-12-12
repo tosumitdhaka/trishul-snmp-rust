@@ -1,15 +1,27 @@
-# trishul-snmp-rust (`trishul-snmp` / `tsnmp`)
+<div align="center">
 
-[![CI](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml)
-[![crates.io trishul-snmp](https://img.shields.io/crates/v/trishul-snmp.svg)](https://crates.io/crates/trishul-snmp)
-[![trishul-snmp downloads](https://img.shields.io/crates/d/trishul-snmp.svg)](https://crates.io/crates/trishul-snmp)
-[![crates.io tsnmp](https://img.shields.io/crates/v/tsnmp.svg)](https://crates.io/crates/tsnmp)
-[![tsnmp downloads](https://img.shields.io/crates/d/tsnmp.svg)](https://crates.io/crates/tsnmp)
-[![PyPI trishul-snmp-rust](https://img.shields.io/pypi/v/trishul-snmp-rust.svg)](https://pypi.org/project/trishul-snmp-rust/)
-[![PyPI monthly downloads](https://img.shields.io/pypi/dm/trishul-snmp-rust.svg)](https://pypi.org/project/trishul-snmp-rust/)
-[![docs.rs](https://docs.rs/trishul-snmp/badge.svg)](https://docs.rs/trishul-snmp)
-[![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-blue.svg)](Cargo.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+# trishul-snmp-rust
+
+**Pure-Rust, zero-unsafe SNMPv1/v2c/v3 async toolkit, `tsnmp` CLI, and PyO3 Python bindings.**
+
+[![crates.io trishul-snmp](https://img.shields.io/crates/v/trishul-snmp?style=flat&label=crates.io%20trishul-snmp&color=E8792A)](https://crates.io/crates/trishul-snmp)
+[![crates.io tsnmp](https://img.shields.io/crates/v/tsnmp?style=flat&label=crates.io%20tsnmp&color=E8792A)](https://crates.io/crates/tsnmp)
+[![docs.rs](https://img.shields.io/docsrs/trishul-snmp?style=flat&color=2563EB)](https://docs.rs/trishul-snmp)
+[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-snmp-rust/ci.yml?branch=main&style=flat)](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/tosumitdhaka/trishul-snmp-rust?style=flat&color=16A34A)](LICENSE)
+<br>
+[![crates.io downloads](https://img.shields.io/crates/d/trishul-snmp?style=flat&label=crates%20downloads&color=0EA5E9)](https://crates.io/crates/trishul-snmp)
+[![PyPI (PyO3)](https://img.shields.io/pypi/v/trishul-snmp-rust?style=flat&label=PyPI%20%28PyO3%29&color=2563EB)](https://pypi.org/project/trishul-snmp-rust/)
+[![PyPI Monthly Downloads](https://img.shields.io/pypi/dm/trishul-snmp-rust?style=flat&label=PyPI%20monthly&color=0EA5E9)](https://pypistats.org/packages/trishul-snmp-rust)
+[![GitHub Stars](https://img.shields.io/github/stars/tosumitdhaka/trishul-snmp-rust?style=flat&logo=github&color=F59E0B)](https://github.com/tosumitdhaka/trishul-snmp-rust/stargazers)
+
+**`#![forbid(unsafe_code)]`** · **19×–77× faster** than `pysnmp` (**157.6k req/s** native / **89.4k req/s** PyO3) · **~1 ms** CLI cold start · **Rust + PyO3**
+
+[Quickstart](#quickstart) · [Benchmarks](#performance-pysnmp-7132--100-baseline) · [CLI](#cli-tsnmp) · [Python Bindings](#python-bindings-trishul-snmp-rust) · [Docs](#documentation) · [Python Edition](https://github.com/tosumitdhaka/trishul-snmp)
+
+<sub>Part of the <a href="https://www.trishul-dev.com">Trishul Ecosystem</a> · Live stats: <a href="https://crates.io/crates/trishul-snmp">crates.io</a> · <a href="https://pypistats.org/packages/trishul-snmp-rust">PyPI Stats</a> · <a href="https://docs.rs/trishul-snmp">docs.rs</a></sub>
+
+</div>
 
 A high-performance, pure-Rust SNMPv1, SNMPv2c, and SNMPv3 (USM) toolkit — async manager, notifier, notification listener, read-only responder, `tsnmp` CLI, and `trishul-snmp-rust` PyO3 Python bindings.
 
