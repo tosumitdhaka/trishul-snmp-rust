@@ -1,14 +1,26 @@
+<div align="center">
+
 # Trishul SNMP for Rust
 
-[![crates.io trishul-snmp](https://img.shields.io/crates/v/trishul-snmp?style=flat&label=crates.io%20trishul-snmp&color=E8792A)](https://crates.io/crates/trishul-snmp)
-[![crates.io tsnmp](https://img.shields.io/crates/v/tsnmp?style=flat&label=crates.io%20tsnmp&color=E8792A)](https://crates.io/crates/tsnmp)
-[![PyPI (PyO3)](https://img.shields.io/pypi/v/trishul-snmp-rust?style=flat&label=PyPI%20%28PyO3%29&color=2563EB)](https://pypi.org/project/trishul-snmp-rust/)
-[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-snmp-rust/ci.yml?branch=main&style=flat)](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml)
+**Poll devices, receive notifications or run a read-only SNMP responder with Tokio.**
+
+[![crates.io trishul-snmp](https://img.shields.io/crates/v/trishul-snmp?style=flat&color=E8792A)](https://crates.io/crates/trishul-snmp)
+[![PyPI bindings](https://img.shields.io/pypi/v/trishul-snmp-rust?style=flat&label=PyPI%20%28PyO3%29&color=2563EB)](https://pypi.org/project/trishul-snmp-rust/)
+[![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-snmp-rust/ci.yml?branch=main&style=flat&label=CI)](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/tosumitdhaka/trishul-snmp-rust?style=flat&color=16A34A)](LICENSE)
 
-Poll devices, receive notifications or run a read-only SNMP responder with Tokio. The Rust library supports SNMPv1, v2c and v3 (USM). It reads compiled MIB bundles and does not perform SNMP `SET` operations. Use the `tsnmp` CLI for a quick check or call the same engine from Python through PyO3.
+[![crates.io downloads](https://img.shields.io/crates/d/trishul-snmp?style=flat&label=crates%20downloads&color=0EA5E9)](https://crates.io/crates/trishul-snmp)
+[![GitHub Stars](https://img.shields.io/github/stars/tosumitdhaka/trishul-snmp-rust?style=flat&logo=github&color=F59E0B)](https://github.com/tosumitdhaka/trishul-snmp-rust/stargazers)
 
-[Quickstart](#quickstart) · [Local demo](#local-demo) · [Benchmarks](#benchmarks) · [Rust guide](docs/guide.md) · [CLI reference](docs/cli.md) · [Trishul ecosystem](https://www.trishul-dev.com)
+**[159,766 requests/s](docs/benchmarks.md)** · **32 × 20** native SNMPv2c GETs on loopback (Rust v0.2.3)
+
+[Quick start](#quickstart) · [Local demo](#local-demo) · [Benchmarks](#benchmarks) · [Rust guide](docs/guide.md)
+
+<sub>Part of the <a href="https://www.trishul-dev.com/">Trishul Ecosystem</a></sub>
+
+</div>
+
+The Rust library supports SNMPv1, v2c and v3 (USM). It reads compiled MIB bundles and does not perform SNMP `SET` operations. Use the `tsnmp` CLI for a quick check or call the same engine from Python through PyO3.
 
 ## Quickstart
 
