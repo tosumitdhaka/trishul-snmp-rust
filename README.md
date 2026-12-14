@@ -1,44 +1,117 @@
 <div align="center">
 
-# Trishul SNMP for Rust
+# trishul-snmp-rust
 
-**Poll devices, receive notifications or run a read-only SNMP responder with Tokio.**
+**Pure-Rust, zero-unsafe SNMPv1/v2c/v3 async toolkit, `tsnmp` CLI, and PyO3 Python bindings.**
 
-[![crates.io trishul-snmp](https://img.shields.io/crates/v/trishul-snmp?style=flat&color=E8792A)](https://crates.io/crates/trishul-snmp)
-[![PyPI bindings](https://img.shields.io/pypi/v/trishul-snmp-rust?style=flat&label=PyPI%20%28PyO3%29&color=2563EB)](https://pypi.org/project/trishul-snmp-rust/)
+[![crates.io trishul-snmp](https://img.shields.io/crates/v/trishul-snmp?style=flat&label=crates.io%20trishul-snmp&color=E8792A)](https://crates.io/crates/trishul-snmp)
+[![crates.io tsnmp](https://img.shields.io/crates/v/tsnmp?style=flat&label=crates.io%20tsnmp&color=E8792A)](https://crates.io/crates/tsnmp)
+[![docs.rs](https://img.shields.io/docsrs/trishul-snmp?style=flat&color=2563EB)](https://docs.rs/trishul-snmp)
 [![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-snmp-rust/ci.yml?branch=main&style=flat&label=CI)](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml)
+[![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-EA580C?style=flat&logo=rust&logoColor=white)](Cargo.toml)
 [![License: MIT](https://img.shields.io/github/license/tosumitdhaka/trishul-snmp-rust?style=flat&color=16A34A)](LICENSE)
-
+<br>
 [![crates.io downloads](https://img.shields.io/crates/d/trishul-snmp?style=flat&label=crates%20downloads&color=0EA5E9)](https://crates.io/crates/trishul-snmp)
+[![PyPI (PyO3)](https://img.shields.io/pypi/v/trishul-snmp-rust?style=flat&label=PyPI%20%28PyO3%29&color=2563EB)](https://pypi.org/project/trishul-snmp-rust/)
+[![PyPI Monthly Downloads](https://img.shields.io/pypi/dm/trishul-snmp-rust?style=flat&label=PyPI%20monthly&color=0EA5E9)](https://pypistats.org/packages/trishul-snmp-rust)
 [![GitHub Stars](https://img.shields.io/github/stars/tosumitdhaka/trishul-snmp-rust?style=flat&logo=github&color=F59E0B)](https://github.com/tosumitdhaka/trishul-snmp-rust/stargazers)
 
-**[159,766 requests/s](docs/benchmarks.md)** · **32 × 20** native SNMPv2c GETs on loopback (Rust v0.2.3)
+**`#![forbid(unsafe_code)]`** · **153.9k req/s** shared-socket fleet · **18×–58× faster** than `pysnmp` · **~1 ms** CLI cold start
 
-[Quick start](#quickstart) · [Local demo](#local-demo) · [Benchmarks](#benchmarks) · [Rust guide](docs/guide.md)
+[Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Feature Flags](#feature-flags) · [Capabilities](#feature-surface--non-goals) · [Docs](#documentation)
 
-<sub>Part of the <a href="https://www.trishul-dev.com/">Trishul Ecosystem</a></sub>
+<sub>Part of the <a href="https://www.trishul-dev.com">Trishul Ecosystem</a> · Live stats: <a href="https://crates.io/crates/trishul-snmp">crates.io</a> · <a href="https://docs.rs/trishul-snmp">docs.rs</a> · <a href="https://pypistats.org/packages/trishul-snmp-rust">PyPI Stats</a></sub>
 
 </div>
 
-The Rust library supports SNMPv1, v2c and v3 (USM). It reads compiled MIB bundles and does not perform SNMP `SET` operations. Use the `tsnmp` CLI for a quick check or call the same engine from Python through PyO3.
+A high-performance, pure-Rust SNMPv1, SNMPv2c, and SNMPv3 (USM) toolkit — async manager, notifier, unified notification listener, read-only responder, standalone `tsnmp` CLI, and GIL-releasing `trishul-snmp-rust` PyO3 Python bindings.
+
+- **Zero `unsafe` in production**: `#![forbid(unsafe_code)]` across library, CLI, and PyO3 bindings, with strict bounded BER decoding and `Zeroizing` key material.
+- **Full SNMPv1 / v2c / v3 (USM)**: MD5, SHA-1, and SHA-2 (SHA-224/256/384/512) auth; AES-128/192/256-CFB and 3DES-EDE privacy; RFC 3413 proxy polling (`-E` / `context_engine_id`); automatic engine discovery, `Manager::rediscover_engine()`, and bounded shared `UsmKeyCache` + `EngineCache`.
+- **Zero-copy BER & inline OIDs**: Single-buffer reverse `BerWriter`, slice-borrowing `BerReader`, 12-arc stack-inline `Oid` (`56 B`) + `oid!` macro, and lazily boxed MIB enrichment (`VarBind` = `96 B`).
+- **Async Tokio multiplexing & resilience**: Concurrent lock-free `RequestDispatcher`, single-socket multi-target `SharedUdpTransport` (`Manager::connect_*_shared`), prebound `UdpClient::from_socket`, configurable `RetryPolicy`, automatic `tooBig` batch splitting, and cycle-protected `WalkOptions::allow_non_increasing`.
+- **MIB enrichment, CLI & Python**: Compiled-JSON MIB resolution (`trishul-smi` / `tsmi`) with enums, `BITS`, `UNITS`, and RFC 2579 `DISPLAY-HINT` rendering; `~1 ms` standalone `tsnmp` CLI; prebuilt `abi3-py310` Python wheels.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Interfaces["Interfaces"]
+        RS["Rust Library (trishul-snmp)"]
+        CLI["CLI Binary (tsnmp)"]
+        PY["Python Bindings (PyO3 abi3)"]
+    end
+
+    subgraph Engine["Async Tokio Engine"]
+        MGR["Manager & WalkStream"]
+        NTF["Notifier & Listener"]
+        RSP["SnmpResponder (Read-Only)"]
+    end
+
+    subgraph Pipeline["Protocol & Enrichment"]
+        SEC["SecurityModel (Community / USM v3)"]
+        BER["Zero-Copy BER & Inline Oid"]
+        MIB["MibBundle (trishul-smi JSON)"]
+    end
+
+    subgraph Transport["Multiplexed UDP"]
+        DSP["RequestDispatcher (Dual-Key Demux)"]
+        UDP["UdpClient / SharedUdpTransport"]
+    end
+
+    RS --> Engine
+    CLI --> Engine
+    PY -->|"GIL-released FFI"| Engine
+    Engine --> SEC
+    Engine --> MIB
+    SEC --> BER
+    BER --> DSP
+    DSP --> UDP
+```
+
+See [`docs/architecture.md`](docs/architecture.md) for the full module dependency DAG, USM key/engine cache design, replay guard, and deterministic test seams.
+
+## Benchmarks
+
+All measurements below were run on the current `v0.2.3` codebase in release mode (`--release`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) on Linux `x86_64` (2-vCPU Intel Xeon 6985P-C, `rustc 1.100.1`, `CPython 3.11.2`) over `127.0.0.1` UDP loopback against a 301-OID `SnmpResponder`. These figures measure local protocol processing and loopback UDP, not WAN/device latency.
+
+### Cross-Language Loopback Comparison (`pysnmp 7.1.32 = 1.00×` Baseline)
+
+All four clients polled the same external 301-OID `SnmpResponder` process (medians across 5–7 rounds; 15 subprocess runs for cold startup/import):
+
+| Workload | `pysnmp 7.1.32` (1.00×) | Pure Python `trishul-snmp v0.7.2` | PyO3 `trishul-snmp-rust` (PyPI `v0.2.1`) | **Native Rust `v0.2.3`** |
+|---|---:|---:|---:|---:|
+| **500 seq v2c `GET`** | 2,129 req/s (p50 467.1 µs) | 11,288 req/s (p50 85.9 µs, **5.3×**) | 29,441 req/s (p50 33.3 µs, **13.8×**) | **38,982 req/s** (p50 25.4 µs, **18.3×**) |
+| **32 × 20 conc v2c `GET`** (640 total) | 2,243 req/s (p50 14.17 ms) | 14,366 req/s (p50 2.22 ms, **6.4×**) | 73,157 req/s\* (**32.6×**) | **130,043 req/s** (p50 204.9 µs, **58.0×**) |
+| **200-OID v2c `walk`** (`GetNext`) | 120.08 ms | 19.90 ms (**6.0×**) | 7.50 ms (**16.0×**) | **9.12 ms** (**13.2×**) / **5.12 ms** in-proc |
+| **200-OID v2c `bulkwalk`** (`-Cr25`) | 16.64 ms | 1.48 ms (**11.2×**) | 423.6 µs (**39.3×**) | **440.8 µs** (**37.7×**) / **249.8 µs** in-proc |
+| **Cold startup / import** | 163.16 ms | 81.96 ms (**2.0×**) | 9.34 ms (**17.5×**) | **1.01 ms** `tsnmp version` (**161.5×**) |
+
+*\*PyO3 concurrent throughput measured via batched `V2cClient.get_many` (32 OIDs × 20 batches = 640 GETs) releasing the GIL during Tokio fan-out.*
+
+### Native Rust `v0.2.3` Release & Criterion Benchmarks
+
+Measured directly on `v0.2.3` (`cargo bench --all-features` and in-process release loopback harness):
+
+| Benchmark | `v0.2.3` Measured | Notes |
+|---|---:|---|
+| **16-target `SharedUdpTransport` fleet** (32 × 20 GET, 1 socket) | **153,975 req/s** | Single UDP socket fanning out across 16 responders |
+| **32 × 20 concurrent v2c `GET`** (shared `Manager`) | **151,848 req/s** | p50 `203.1 µs` (in-process loopback) |
+| **200 seq v3 `authPriv` `GET`** (SHA-256 + AES-128) | **34,781 req/s** | p50 `28.0 µs` (warm USM key/engine cache) |
+| **200-OID v2c / v3 `authPriv` `bulkwalk`** (`-Cr25`) | **249.8 µs** / **471.8 µs** | Criterion `client_loopback` |
+| **BER v2c 1-VB `GetRequest` encode / decode** | **62.4 ns** / **136.9 ns** | Zero-copy `BerWriter` / `BerReader` |
+| **`Oid::parse` / `Oid::display`** (11 arcs, inline) | **58.8 ns** / **159.8 ns** | Stack-inline (`56 B`), zero heap alloc on parse |
+| **5,000-object MIB `lookup_exact` / `lookup_prefix`** | **211.9 ns** / **509.5 ns** | `mib/resolve`: **8.8 ns** |
+| **1,500-OID `SnmpResponder` `lookup_exact` / `next_many(25)`** | **51.8 ns** / **521.9 ns** | Bulk load 1,500 OIDs: **227.3 µs** |
+| **Cold CLI startup** (`tsnmp version` / `tsnmp --help`) | **1.01 ms** / **1.07 ms** | Release binary, median of 15 runs |
+
+Core struct sizes (`std::mem::size_of`): `Oid` = `56 B`, `SnmpValue` = `32 B`, `VarBind` = `96 B`, `Pdu` = `96 B`. Reproduce locally with `cargo bench --all-features`; see [`docs/benchmarks.md`](docs/benchmarks.md) for full details.
 
 ## Quickstart
 
-Choose one interface. The Rust crate and the Python package have different names and release versions.
+### Rust Library (`trishul-snmp`)
 
-### CLI (`tsnmp`)
-
-With Rust 1.88 or newer, install the [CLI crate](https://crates.io/crates/tsnmp) and check the version. No device is required.
-
-```sh
-cargo install tsnmp --version 0.2.3 --locked
-tsnmp version
-# 0.2.3
-```
-
-### Rust library (`trishul-snmp`)
-
-Add these dependencies to your project's `Cargo.toml` (Rust 1.88+). This keeps SNMPv3 and compiled MIB support without pulling in the CLI.
+Add `trishul-snmp` to `Cargo.toml` (Rust `1.88+`; disable default features if you don't need the CLI):
 
 ```toml
 [dependencies]
@@ -46,87 +119,116 @@ trishul-snmp = { version = "0.2.3", default-features = false, features = ["v3", 
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-For a minimal v1/v2c client, omit the `features` list and keep `default-features = false`. See [feature flags](#feature-flags).
-
-### Python bindings (`trishul-snmp-rust`)
-
-In a Python 3.10+ virtual environment, install the [PyPI release](https://pypi.org/project/trishul-snmp-rust/) and parse an object identifier offline:
-
-```sh
-python -m pip install trishul-snmp-rust==0.2.1
-python -c "import trishul_snmp_rust as s; print(s.parse_oid('1.3.6.1.2.1.1.1.0'))"
-# [1, 3, 6, 1, 2, 1, 1, 1, 0]
-```
-
-The [v0.2.1 bindings](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/v0.2.1/crates/trishul-snmp-py/README.md) support `V2cClient`, `V3Client` and `SharedPoller`. The [v0.2.3 source examples](crates/trishul-snmp-py/README.md) also use context managers, typed exception sentinels and `SharedPoller(max_concurrency=...)`. Those additions are not part of the 0.2.1 wheel.
-
-Looking for the pure-Python library instead? See [`trishul-snmp` for Python](https://github.com/tosumitdhaka/trishul-snmp).
-
-## Local demo
-
-Read the same system description (`sysDescr.0`) from the CLI, Rust or Python. You don't need a router or a lab network.
-
-From a checkout of this repository, start the [example responder](examples/responder.rs) in its own terminal:
-
-```sh
-cargo run --example responder
-```
-
-Wait for `Listening on 127.0.0.1:1161`. Leave it running while you try one of the clients below. The example uses the community `public` on loopback only. The returned description is `trishul-snmp example responder`.
-
-**CLI** · In a second terminal:
-
-```sh
-tsnmp get --host 127.0.0.1 --port 1161 1.3.6.1.2.1.1.1.0
-```
-
-**Rust** · In the project you configured above, use this as `src/main.rs` and run `cargo run`:
-
 ```rust
-use trishul_snmp::{Manager, V2cConfig, oid};
+use std::time::Duration;
+use trishul_snmp::{
+    AuthKey, AuthProtocol, Manager, PrivKey, PrivProtocol, RetryPolicy, UsmUser, V2cConfig,
+    V3Config, WalkOptions, oid,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), trishul_snmp::Error> {
-    let cfg = V2cConfig::new("127.0.0.1", "public").with_port(1161);
-    let manager = Manager::connect_v2c(cfg).await?;
-    let description = manager.get_one(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await?;
-    println!("{} = {}", description.oid, description.value);
+    // SNMPv2c GET, single-varbind get_one, and bulkwalk
+    let cfg = V2cConfig::new("10.0.0.10", "public")
+        .with_port(161)
+        .with_timeout(Duration::from_secs(2))
+        .with_retry_policy(RetryPolicy::exponential(
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+        ));
+    let mgr = Manager::connect_v2c(cfg).await?;
+
+    let sys_descr = mgr.get_one(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0)).await?;
+    println!("{} = {}", sys_descr.oid, sys_descr.value);
+
+    let rows = mgr.bulkwalk(oid!(1, 3, 6, 1, 2, 1, 2, 2), WalkOptions::default()).await?;
+    println!("walked {} varbinds", rows.len());
+
+    // SNMPv3 USM (authPriv: SHA-256 + AES-128)
+    let user = UsmUser::auth_priv(
+        "monitor",
+        AuthProtocol::Sha256,
+        AuthKey::passphrase(b"authpassphrase"),
+        PrivProtocol::Aes128,
+        PrivKey::passphrase(b"privpassphrase"),
+    )?;
+    let v3 = Manager::connect_v3(V3Config::new("10.0.0.10", user)).await?;
+    let uptime = v3.get_one(oid!(1, 3, 6, 1, 2, 1, 1, 3, 0)).await?;
+    println!("sysUpTime = {}", uptime.value);
     Ok(())
 }
 ```
 
-**Python** · Use the virtual environment with the 0.2.1 wheel:
+See [`docs/guide.md`](docs/guide.md) for fleet polling (`SharedUdpTransport`, `EngineCache`, `UsmKeyCache`), prebound sockets (`UdpClient::from_socket`), proxy polling, `DISPLAY-HINT`, and `tracing`, plus runnable examples under [`examples/`](examples/).
 
-```python
-from trishul_snmp_rust import V2cClient
+### CLI (`tsnmp`)
 
-client = V2cClient("127.0.0.1", port=1161, community="public")
-oid, value = client.get("1.3.6.1.2.1.1.1.0")
-print(oid, value.decode("ascii"))
+Install the standalone `tsnmp` binary from crates.io (Rust `1.88+`):
+
+```bash
+cargo install tsnmp --locked
 ```
 
-Stop the responder with Ctrl+C. For the next step:
+```bash
+# Polling (v1 / v2c / v3 + RFC 3413 proxy -E)
+tsnmp get --host 10.0.0.10 1.3.6.1.2.1.1.3.0
+tsnmp get --host 10.0.0.10 --bundle ./IF-MIB.json IF-MIB::ifDescr.1
+tsnmp get --host 10.0.0.10 --snmp-version 3 --username monitor \
+  --auth-protocol sha256 --auth-key-env TSNMP_AUTH -E 80001f8801020304 1.3.6.1.2.1.1.3.0
+tsnmp bulkwalk --host 10.0.0.10 --max-repetitions 25 --allow-non-increasing 1.3.6.1.2.1.2.2
 
-- [Rust guide](docs/guide.md): poll multiple targets through one socket, configure retries and load compiled JSON MIB bundles.
-- [SNMPv3 example](examples/v3_get.rs): configure an authenticated client. For the CLI, use `--auth-key-env` and `--priv-key-env` to keep passphrases out of command arguments.
-- [CLI reference](docs/cli.md): walk tables, translate names, send and receive notifications, decode saved notifications and select JSON or numeric output.
+# Notifications (v1 / v2c / v3 trap & inform send, listener, offline decode)
+tsnmp trap --host 10.0.0.20 1.3.6.1.6.3.1.1.5.3
+tsnmp inform --host 10.0.0.20 1.3.6.1.6.3.1.1.5.3
+tsnmp listen --host 127.0.0.1 --port 9162 --count 1
+tsnmp decode-notification --hex 302602010104067075626c6963...
+tsnmp translate --bundle ./IF-MIB.json IF-MIB::ifDescr.1
+```
 
-## Benchmarks
+Passphrases via `--auth-key-env` / `--priv-key-env` are read from environment variables so secrets never appear in process arguments. Output defaults to `NAME = VALUE` (`--json` for structured JSON, `--numeric` for raw OIDs). Full reference: [`docs/cli.md`](docs/cli.md).
 
-**Rust v0.2.3 vs v0.2.2.** In a UDP loopback test, v0.2.3 handled **159,766 requests/s** for concurrent SNMPv2c GETs (32 × 20), up **14.1%**. Polling multiple targets on a shared socket reached **147,176 requests/s**, up **20.7%**.
+### Python Bindings (`trishul-snmp-rust`)
 
-**Native Rust vs Python.** A separate v0.2.0 comparison used a 301-OID responder on the same two-vCPU Linux host. The figures below are medians over 5–7 rounds. The Python bindings used a separate responder process.
+Install prebuilt ABI3 wheels (Python `3.10+`) from PyPI:
 
-| SNMPv2c workload | Rust v0.2.0 | PyO3 v0.2.0 | Pure Python `trishul-snmp` v0.7.2 | `pysnmp` 7.1.32 |
-|---|---:|---:|---:|---:|
-| Sequential GET (500) | 42,447 req/s | 29,250 req/s | 12,817 req/s | 2,212 req/s |
-| Concurrent GET (32 × 20) | 157,559 req/s | 89,390 req/s | 14,398 req/s | 2,272 req/s |
-| Walk (200 OIDs) | 5.37 ms | 5.97 ms | 34.00 ms | 153.92 ms |
-| Bulkwalk (200 OIDs, 25 repetitions) | 270.5 µs | 423.4 µs | 3.26 ms | 20.78 ms |
+```bash
+pip install trishul-snmp-rust
+```
 
-These numbers measure local processing and UDP loopback, not throughput on a device network. See the [full benchmark report](docs/benchmarks.md) for latency, startup, comparisons with v0.1.1, allocation counts, Python call overhead and Criterion commands.
+```python
+from trishul_snmp_rust import V2cClient, V3Client
 
-The [Rust implementation](docs/architecture.md) writes BER messages into one buffer and borrows slices when decoding. OIDs with up to 12 arcs fit inline. Boxing optional MIB metadata reduced `VarBind` from 344 to 96 bytes between v0.1.1 and v0.2.0.
+client = V2cClient("10.0.0.10", port=161, community="public", timeout=2.0, retries=2)
+oid, sys_descr = client.get("1.3.6.1.2.1.1.1.0")
+batch = client.get_many(["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0"])
+rows = client.bulkwalk("1.3.6.1.2.1.2.2", max_repetitions=25)
+
+v3 = V3Client(
+    "10.0.0.10",
+    port=161,
+    username="monitor",
+    auth_protocol="sha256",
+    auth_key="authpassphrase",
+    priv_protocol="aes128",
+    priv_key="privpassphrase",
+)
+oid, uptime = v3.get("1.3.6.1.2.1.1.3.0")
+```
+
+> **PyPI vs. source note:** PyPI currently serves `v0.2.1` (the snippet above works on both `v0.2.1` and `v0.2.3`). Building from source (`crates/trishul-snmp-py/`) also includes `v0.2.3` context managers (`with V2cClient(...)`), typed SNMPv2 exception sentinels (`NoSuchObject`, `NoSuchInstance`, `EndOfMibView`), and `SharedPoller(max_concurrency=...)` — see [`crates/trishul-snmp-py/README.md`](crates/trishul-snmp-py/README.md). Looking for the pure-Python library instead? See [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp).
+
+### Local Loopback Demo (No Hardware Required)
+
+Try the responder and client on `127.0.0.1:1161` from a checkout of this repository:
+
+```bash
+# Terminal 1: start the built-in read-only example responder
+cargo run --example responder
+
+# Terminal 2: query it with tsnmp (or point the Rust/Python examples to 127.0.0.1:1161)
+tsnmp get --host 127.0.0.1 --port 1161 1.3.6.1.2.1.1.1.0
+# 1.3.6.1.2.1.1.1.0 = "trishul-snmp example responder"
+```
 
 ## Feature Flags
 
@@ -159,7 +261,7 @@ The [Rust implementation](docs/architecture.md) writes BER messages into one buf
 | [`docs/guide.md`](docs/guide.md) | Practical Rust cookbook: `oid!`, fleet polling (`SharedUdpTransport`, `EngineCache`, `UsmKeyCache`), `UdpClient::from_socket`, `RetryPolicy`, `tooBig`, cycle-protected walks, proxy polling, `DISPLAY-HINT`, `tracing` |
 | [`docs/cli.md`](docs/cli.md) | Complete `tsnmp` CLI reference (11 subcommands, flags including `-E` & `--allow-non-increasing`, exit codes, output modes) |
 | [`docs/architecture.md`](docs/architecture.md) | `v0.2.3` workspace layout, zero-copy BER/OID/USM internals, concurrent demuxer, error taxonomy, and test seams |
-| [`docs/benchmarks.md`](docs/benchmarks.md) | 5-way `pysnmp` baseline, `v0.2.3` optimization gains, `v0.2.0` vs `v0.1.1` alloc/latency tables, PyO3 FFI breakdown, and Criterion usage |
+| [`docs/benchmarks.md`](docs/benchmarks.md) | Detailed Criterion suites, allocation analysis, PyO3 FFI overhead breakdown, and methodology |
 | [`docs/roadmap.md`](docs/roadmap.md) | Planned `v0.3.0` roadmap (`SET`, production responder, table index codec, TCP, optional FIPS) |
 | [`docs/releasing.md`](docs/releasing.md) | Synchronized crates.io + PyPI + GitHub Release runbook |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history |
@@ -169,10 +271,19 @@ The [Rust implementation](docs/architecture.md) writes BER messages into one buf
 | Project | Role |
 |---|---|
 | [`trishul-smi`](https://github.com/tosumitdhaka/trishul-smi) (`tsmi`) | SMIv1/SMIv2 MIB parser and compiler producing language-agnostic compiled-JSON bundles |
+| [`trishul-smi-rust`](https://github.com/tosumitdhaka/trishul-smi-rust) | Pure-Rust, `#![forbid(unsafe_code)]` MIB compiler with JSON IR v1.1 parity & PyO3 bindings |
 | [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp) | Pure-Python async SNMPv1/v2c/v3 library and CLI reference implementation |
 | [`trishul-snmp-rust`](https://github.com/tosumitdhaka/trishul-snmp-rust) (`tsnmp`) | This repository — native Rust SNMP library, `tsnmp` CLI, and `trishul-snmp-rust` PyO3 Python bindings |
 | [`trishul-snmp-suite`](https://github.com/tosumitdhaka/trishul-snmp-suite) | Full-stack SNMP workbench and network operations suite built on the Trishul stack |
 
+## Commercial Support & Consulting
+
+Need custom SNMP/telemetry pipelines, high-throughput Rust network tooling, MIB integration, or enterprise support? Reach out via [trishul-dev.com/hire](https://www.trishul-dev.com/hire) or email [sumit.dhaka@trishul-dev.com](mailto:sumit.dhaka@trishul-dev.com).
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+<div align="center">
+<sub>Built with care by <a href="https://www.trishul-dev.com">Trishul Developers</a> · Part of the <a href="https://www.trishul-dev.com">Trishul Open-Source Ecosystem</a></sub>
+</div>
