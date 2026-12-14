@@ -16,7 +16,7 @@
 [![PyPI Monthly Downloads](https://img.shields.io/pypi/dm/trishul-snmp-rust?style=flat&label=PyPI%20monthly&color=0EA5E9)](https://pypistats.org/packages/trishul-snmp-rust)
 [![GitHub Stars](https://img.shields.io/github/stars/tosumitdhaka/trishul-snmp-rust?style=flat&logo=github&color=F59E0B)](https://github.com/tosumitdhaka/trishul-snmp-rust/stargazers)
 
-**`#![forbid(unsafe_code)]`** · **153.9k req/s** shared-socket fleet · **18×–58× faster** than `pysnmp` · **~1 ms** CLI cold start
+**`#![forbid(unsafe_code)]`** · **2.4× faster** than `snmp2` (**144k req/s** conc) · **2.5×–2.8× faster** CLI than Net-SNMP · **13×–39×** PyO3 vs `pysnmp`
 
 [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Feature Flags](#feature-flags) · [Capabilities](#feature-surface--non-goals) · [Docs](#documentation)
 
@@ -73,39 +73,62 @@ See [`docs/architecture.md`](docs/architecture.md) for the full module dependenc
 
 ## Benchmarks
 
-All measurements below were run on the current `v0.2.3` codebase in release mode (`--release`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) on Linux `x86_64` (2-vCPU Intel Xeon 6985P-C, `rustc 1.100.1`, `CPython 3.11.2`) over `127.0.0.1` UDP loopback against a 301-OID `SnmpResponder`. These figures measure local protocol processing and loopback UDP, not WAN/device latency.
+Every table below compares **same-ecosystem alternatives** apples-to-apples on the same idle Linux `x86_64` host (2-vCPU Intel Xeon 6985P-C, `rustc 1.100.1` `--release` with `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `CPython 3.11.2`, Net-SNMP `5.9.3`) over `127.0.0.1` UDP loopback against the same external 301-OID `SnmpResponder`. Rust library and CLI tables compare the pre-sprint `v0.1.1` release (`2026-10-06`) against current `v0.2.3` and the ecosystem flagbearer. These figures measure local protocol processing and loopback UDP, not WAN/device latency.
 
-### Cross-Language Loopback Comparison (`pysnmp 7.1.32 = 1.00×` Baseline)
+### 1. Native Rust Library: `trishul-snmp` vs. `snmp2` (Rust Ecosystem Flagbearer)
 
-All four clients polled the same external 301-OID `SnmpResponder` process (medians across 5–7 rounds; 15 subprocess runs for cold startup/import):
+Compared against [`snmp2 v0.5.3`](https://crates.io/crates/snmp2) (`AsyncSession` on Tokio; 1.54M+ crates.io downloads) and pre-sprint `trishul-snmp v0.1.1` (medians across 7 rounds):
 
-| Workload | `pysnmp 7.1.32` (1.00×) | Pure Python `trishul-snmp v0.7.2` | PyO3 `trishul-snmp-rust` (PyPI `v0.2.1`) | **Native Rust `v0.2.3`** |
+| Workload | `snmp2 v0.5.3` (1.00×) | `trishul-snmp v0.1.1` (pre-sprint) | **`trishul-snmp v0.2.3` (current)** | `v0.2.3` vs `v0.1.1` | `v0.2.3` vs `snmp2` |
+|---|---:|---:|---:|---:|---:|
+| **500 seq v2c `GET`** | 15,860 req/s (p50 72.5 µs) | 14,777 req/s (p50 66.7 µs) | **38,419 req/s** (p50 25.8 µs) | **2.60×** | **2.42×** |
+| **32 × 20 conc v2c `GET`** (640 total) | 98,966 req/s\* (p50 271.4 µs) | 22,392 req/s (p50 1,391.5 µs) | **144,171 req/s** (p50 187.9 µs) | **6.44×** | **1.46×** |
+| **200-OID v2c `walk`** (`GetNext`) | 7.15 ms | 10.50 ms | **9.38 ms** (5.12 ms in-proc) | **1.12×** | 0.76× |
+| **200-OID v2c `bulkwalk`** (`-Cr25`) | 307.3 µs | 564.5 µs | **447.6 µs** (249.8 µs in-proc) | **1.26×** | 0.69× |
+
+*\*`trishul-snmp` multiplexes all 32 concurrent tasks over a **single** shared `Manager`/UDP socket; `snmp2::AsyncSession` requires `&mut self`, so its concurrent run used 32 separate sessions/sockets.*
+
+### 2. Standalone CLI: `tsnmp` vs. Net-SNMP `5.9.3` (C CLI Flagbearer)
+
+Full-process wall time (medians across 15 runs; numeric mode `-m "" -On` for Net-SNMP and `--numeric` for `tsnmp` so neither parses MIB files):
+
+| CLI Command | Net-SNMP `5.9.3` (1.00×) | `tsnmp v0.1.1` (pre-sprint) | **`tsnmp v0.2.3` (current)** | `v0.2.3` vs Net-SNMP |
 |---|---:|---:|---:|---:|
-| **500 seq v2c `GET`** | 2,129 req/s (p50 467.1 µs) | 11,288 req/s (p50 85.9 µs, **5.3×**) | 29,441 req/s (p50 33.3 µs, **13.8×**) | **38,982 req/s** (p50 25.4 µs, **18.3×**) |
-| **32 × 20 conc v2c `GET`** (640 total) | 2,243 req/s (p50 14.17 ms) | 14,366 req/s (p50 2.22 ms, **6.4×**) | 73,157 req/s\* (**32.6×**) | **130,043 req/s** (p50 204.9 µs, **58.0×**) |
-| **200-OID v2c `walk`** (`GetNext`) | 120.08 ms | 19.90 ms (**6.0×**) | 7.50 ms (**16.0×**) | **9.12 ms** (**13.2×**) / **5.12 ms** in-proc |
-| **200-OID v2c `bulkwalk`** (`-Cr25`) | 16.64 ms | 1.48 ms (**11.2×**) | 423.6 µs (**39.3×**) | **440.8 µs** (**37.7×**) / **249.8 µs** in-proc |
-| **Cold startup / import** | 163.16 ms | 81.96 ms (**2.0×**) | 9.34 ms (**17.5×**) | **1.01 ms** `tsnmp version` (**161.5×**) |
+| **Cold `--version` / `version`** | 1.85 ms | 0.95 ms | **0.97 ms** | **1.91×** |
+| **Single v2c `GET`** (`sysDescr.0`) | 3.70 ms | 1.30 ms | **1.33 ms** | **2.78×** |
+| **200-OID v2c `bulkwalk`** (`-Cr25`) | 4.17 ms | 1.82 ms | **1.68 ms** | **2.48×** |
+| **200-OID v2c `walk`**\* | 9.18 ms | 2.16 ms | **1.98 ms** | **4.64×** |
+
+*\*`tsnmp walk` uses `GETBULK` by default on v2c; `snmpwalk` uses `GetNext`.*
+
+### 3. Python Bindings (PyO3): `trishul-snmp-rust` vs. Pure Python & `pysnmp`
+
+Apples-to-apples within the Python ecosystem (`CPython 3.11.2`, medians across 5–7 rounds; 15 runs for cold import):
+
+| Python Workload | `pysnmp 7.1.32` (1.00×) | Pure Python `trishul-snmp v0.7.2` | **`trishul-snmp-rust` PyO3 (`v0.2.1`)** | PyO3 vs `pysnmp` |
+|---|---:|---:|---:|---:|
+| **500 seq v2c `GET`** | 2,129 req/s (p50 467.1 µs) | 11,288 req/s (p50 85.9 µs, **5.3×**) | **29,441 req/s** (p50 33.3 µs) | **13.8×** |
+| **32 × 20 conc v2c `GET`** (640 total) | 2,243 req/s (p50 14.17 ms) | 14,366 req/s (p50 2.22 ms, **6.4×**) | **73,157 req/s**\* | **32.6×** |
+| **200-OID v2c `walk`** (`GetNext`) | 120.08 ms | 19.90 ms (**6.0×**) | **7.50 ms** | **16.0×** |
+| **200-OID v2c `bulkwalk`** (`-Cr25`) | 16.64 ms | 1.48 ms (**11.2×**) | **423.6 µs** | **39.3×** |
+| **Cold module import** | 163.16 ms | 81.96 ms (**2.0×**) | **9.34 ms** | **17.5×** |
 
 *\*PyO3 concurrent throughput measured via batched `V2cClient.get_many` (32 OIDs × 20 batches = 640 GETs) releasing the GIL during Tokio fan-out.*
 
-### Native Rust `v0.2.3` Release & Criterion Benchmarks
-
-Measured directly on `v0.2.3` (`cargo bench --all-features` and in-process release loopback harness):
+### 4. Native Rust `v0.2.3` In-Process & Criterion Microbenchmarks
 
 | Benchmark | `v0.2.3` Measured | Notes |
 |---|---:|---|
 | **16-target `SharedUdpTransport` fleet** (32 × 20 GET, 1 socket) | **153,975 req/s** | Single UDP socket fanning out across 16 responders |
-| **32 × 20 concurrent v2c `GET`** (shared `Manager`) | **151,848 req/s** | p50 `203.1 µs` (in-process loopback) |
+| **32 × 20 concurrent v2c `GET`** (in-proc loopback) | **151,848 req/s** | p50 `203.1 µs`, shared `Manager` |
 | **200 seq v3 `authPriv` `GET`** (SHA-256 + AES-128) | **34,781 req/s** | p50 `28.0 µs` (warm USM key/engine cache) |
 | **200-OID v2c / v3 `authPriv` `bulkwalk`** (`-Cr25`) | **249.8 µs** / **471.8 µs** | Criterion `client_loopback` |
 | **BER v2c 1-VB `GetRequest` encode / decode** | **62.4 ns** / **136.9 ns** | Zero-copy `BerWriter` / `BerReader` |
 | **`Oid::parse` / `Oid::display`** (11 arcs, inline) | **58.8 ns** / **159.8 ns** | Stack-inline (`56 B`), zero heap alloc on parse |
 | **5,000-object MIB `lookup_exact` / `lookup_prefix`** | **211.9 ns** / **509.5 ns** | `mib/resolve`: **8.8 ns** |
 | **1,500-OID `SnmpResponder` `lookup_exact` / `next_many(25)`** | **51.8 ns** / **521.9 ns** | Bulk load 1,500 OIDs: **227.3 µs** |
-| **Cold CLI startup** (`tsnmp version` / `tsnmp --help`) | **1.01 ms** / **1.07 ms** | Release binary, median of 15 runs |
 
-Core struct sizes (`std::mem::size_of`): `Oid` = `56 B`, `SnmpValue` = `32 B`, `VarBind` = `96 B`, `Pdu` = `96 B`. Reproduce locally with `cargo bench --all-features`; see [`docs/benchmarks.md`](docs/benchmarks.md) for full details.
+Core struct sizes (`std::mem::size_of`): `Oid` = `56 B`, `SnmpValue` = `32 B`, `VarBind` = `96 B`, `Pdu` = `96 B`. Reproduce locally with `cargo bench --all-features`; see [`docs/benchmarks.md`](docs/benchmarks.md) for full Criterion details.
 
 ## Quickstart
 
