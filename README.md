@@ -6,13 +6,13 @@
 
 [![crates.io trishul-snmp](https://img.shields.io/crates/v/trishul-snmp?style=flat&label=crates.io%20trishul-snmp&color=E8792A)](https://crates.io/crates/trishul-snmp)
 [![crates.io tsnmp](https://img.shields.io/crates/v/tsnmp?style=flat&label=crates.io%20tsnmp&color=E8792A)](https://crates.io/crates/tsnmp)
+[![PyPI (PyO3)](https://img.shields.io/pypi/v/trishul-snmp-rust?style=flat&label=PyPI%20%28PyO3%29&color=2563EB)](https://pypi.org/project/trishul-snmp-rust/)
 [![docs.rs](https://img.shields.io/docsrs/trishul-snmp?style=flat&color=2563EB)](https://docs.rs/trishul-snmp)
 [![CI](https://img.shields.io/github/actions/workflow/status/tosumitdhaka/trishul-snmp-rust/ci.yml?branch=main&style=flat&label=CI)](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/workflows/ci.yml)
 [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-EA580C?style=flat&logo=rust&logoColor=white)](Cargo.toml)
 [![License: MIT](https://img.shields.io/github/license/tosumitdhaka/trishul-snmp-rust?style=flat&color=16A34A)](LICENSE)
 <br>
 [![crates.io downloads](https://img.shields.io/crates/d/trishul-snmp?style=flat&label=crates%20downloads&color=0EA5E9)](https://crates.io/crates/trishul-snmp)
-[![PyPI (PyO3)](https://img.shields.io/pypi/v/trishul-snmp-rust?style=flat&label=PyPI%20%28PyO3%29&color=2563EB)](https://pypi.org/project/trishul-snmp-rust/)
 [![PyPI Monthly Downloads](https://img.shields.io/pypi/dm/trishul-snmp-rust?style=flat&label=PyPI%20monthly&color=0EA5E9)](https://pypistats.org/packages/trishul-snmp-rust)
 [![GitHub Stars](https://img.shields.io/github/stars/tosumitdhaka/trishul-snmp-rust?style=flat&logo=github&color=F59E0B)](https://github.com/tosumitdhaka/trishul-snmp-rust/stargazers)
 
