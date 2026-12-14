@@ -103,15 +103,15 @@ Full-process wall time (medians across 15 runs; numeric mode `-m "" -On` for Net
 
 ### 3. Python Ecosystem: Pure-Python `trishul-snmp` & PyO3 `trishul-snmp-rust` vs. `pysnmp`
 
-Apples-to-apples within the Python ecosystem (`CPython 3.11.2`, medians across 5–7 rounds; 15 runs for cold import). Pure-Python [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp) (`v0.7.2`) already outperforms `pysnmp 7.1.32` by **5.3×–11.2×** across polling and walks, and the `trishul-snmp-rust` PyO3 wheel (`v0.2.1`) accelerates those same Python workloads further to **13.8×–39.3×**:
+Apples-to-apples within the Python ecosystem (`CPython 3.11.2`, medians across 5–7 rounds; 15 runs for cold import). Pure-Python [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp) (`v0.7.2`) already outperforms `pysnmp 7.1.32` by **5.3×–11.2×** across polling and walks, and the `trishul-snmp-rust` PyO3 wheel (`v0.2.1`) accelerates those same Python workloads a further **2.6×–8.8×** (**13.8×–39.3×** vs. `pysnmp`):
 
-| Python Workload | `pysnmp 7.1.32` | [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp) `v0.7.2` (Pure Py) | `trishul-snmp-rust` PyO3 (`v0.2.1`) | Pure Py vs `pysnmp` | PyO3 vs `pysnmp` |
+| Python Workload | `pysnmp 7.1.32` | [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp) `v0.7.2` (Pure Py) | `trishul-snmp-rust` PyO3 (`v0.2.1`) | PyO3 vs `pysnmp` | PyO3 vs Pure Py |
 |---|---:|---:|---:|---:|---:|
-| **500 seq v2c GET** | 2,129 req/s | 11,288 req/s | **29,441 req/s** | **5.3×** | **13.8×** |
-| **32 × 20 conc v2c GET** (640 total) | 2,243 req/s | 14,366 req/s | **73,157 req/s**\* | **6.4×** | **32.6×** |
-| **200-OID v2c walk** (GetNext) | 120.08 ms | 19.90 ms | **7.50 ms** | **6.0×** | **16.0×** |
-| **200-OID v2c bulkwalk** (-Cr25) | 16.64 ms | 1.48 ms | **423.6 µs** | **11.2×** | **39.3×** |
-| **Cold module import** | 163.16 ms | 81.96 ms | **9.34 ms** | **2.0×** | **17.5×** |
+| **500 seq v2c GET** | 2,129 req/s | 11,288 req/s | **29,441 req/s** | **13.8×** | **2.6×** |
+| **32 × 20 conc v2c GET** (640 total) | 2,243 req/s | 14,366 req/s | **73,157 req/s**\* | **32.6×** | **5.1×** |
+| **200-OID v2c walk** (GetNext) | 120.08 ms | 19.90 ms | **7.50 ms** | **16.0×** | **2.7×** |
+| **200-OID v2c bulkwalk** (-Cr25) | 16.64 ms | 1.48 ms | **423.6 µs** | **39.3×** | **3.5×** |
+| **Cold module import** | 163.16 ms | 81.96 ms | **9.34 ms** | **17.5×** | **8.8×** |
 
 *\*PyO3 concurrent throughput measured via batched `V2cClient.get_many` (32 OIDs × 20 batches = 640 GETs) releasing the GIL during Tokio fan-out; sequential p50 latencies: 467.1 µs (`pysnmp`), 85.9 µs (`trishul-snmp`), 33.3 µs (PyO3).*
 
