@@ -28,9 +28,9 @@ A high-performance, pure-Rust SNMPv1, SNMPv2c, and SNMPv3 (USM) toolkit — asyn
 
 - **Zero `unsafe` in production**: `#![forbid(unsafe_code)]` across library, CLI, and PyO3 bindings, with strict bounded BER decoding and `Zeroizing` key material.
 - **Full SNMPv1 / v2c / v3 (USM)**: MD5, SHA-1, and SHA-2 (SHA-224/256/384/512) auth; AES-128/192/256-CFB and 3DES-EDE privacy; RFC 3413 proxy polling (`-E` / `context_engine_id`); automatic engine discovery, `Manager::rediscover_engine()`, and bounded shared `UsmKeyCache` + `EngineCache`.
-- **Zero-copy BER & inline OIDs**: Single-buffer reverse `BerWriter`, slice-borrowing `BerReader`, 12-arc stack-inline `Oid` (`56 B`) + `oid!` macro, and lazily boxed MIB enrichment (`VarBind` = `96 B`).
+- **Zero-copy BER & inline OIDs**: Single-buffer reverse `BerWriter`, slice-borrowing `BerReader`, 12-arc stack-inline `Oid` (56 B) + `oid!` macro, and lazily boxed MIB enrichment (`VarBind` = 96 B).
 - **Async Tokio multiplexing & resilience**: Concurrent lock-free `RequestDispatcher`, single-socket multi-target `SharedUdpTransport` (`Manager::connect_*_shared`), prebound `UdpClient::from_socket`, configurable `RetryPolicy`, automatic `tooBig` batch splitting, and cycle-protected `WalkOptions::allow_non_increasing`.
-- **MIB enrichment, CLI & Python**: Compiled-JSON MIB resolution (`trishul-smi` / `tsmi`) with enums, `BITS`, `UNITS`, and RFC 2579 `DISPLAY-HINT` rendering; `~1 ms` standalone `tsnmp` CLI; prebuilt `abi3-py310` Python wheels.
+- **MIB enrichment, CLI & Python**: Compiled-JSON MIB resolution (`trishul-smi` / `tsmi`) with enums, `BITS`, `UNITS`, and RFC 2579 `DISPLAY-HINT` rendering; ~1 ms standalone `tsnmp` CLI; prebuilt `abi3-py310` Python wheels.
 
 ## Architecture
 
@@ -79,56 +79,56 @@ Every table below compares **same-ecosystem alternatives** apples-to-apples on t
 
 Compared against [`snmp2 v0.5.3`](https://crates.io/crates/snmp2) (`AsyncSession` on Tokio; 1.54M+ crates.io downloads) and pre-sprint `trishul-snmp v0.1.1` (medians across 7 rounds):
 
-| Workload | snmp2 v0.5.3 | v0.1.1 (Pre-Sprint) | v0.2.3 (Current) | vs v0.1.1 | vs snmp2 |
+| Workload | `snmp2 v0.5.3` | `trishul-snmp v0.1.1` | **`trishul-snmp v0.2.3`** | `v0.2.3` vs `v0.1.1` | `v0.2.3` vs `snmp2` |
 |---|---:|---:|---:|---:|---:|
-| 500 Sequential v2c GET | 15,860 req/s | 14,777 req/s | **38,419 req/s** | **2.60×** | **2.42×** |
-| 32 × 20 Concurrent v2c GET | 98,966 req/s\* | 22,392 req/s | **144,171 req/s** | **6.44×** | **1.46×** |
-| 200-OID v2c Walk (`GetNext`) | 7.15 ms | 10.5 ms | **9.38 ms** | **1.12×** | 0.76× |
-| 200-OID v2c Bulkwalk (`-Cr25`) | 307 µs | 565 µs | **448 µs** | **1.26×** | 0.69× |
+| **500 seq v2c GET** | 15,860 req/s | 14,777 req/s | **38,419 req/s** | **2.60×** | **2.42×** |
+| **32 × 20 conc v2c GET** (640 total) | 98,966 req/s\* | 22,392 req/s | **144,171 req/s** | **6.44×** | **1.46×** |
+| **200-OID v2c walk** (GetNext) | 7.15 ms | 10.50 ms | **9.38 ms** | **1.12×** | 0.76× |
+| **200-OID v2c bulkwalk** (-Cr25) | 307.3 µs | 564.5 µs | **447.6 µs** | **1.26×** | 0.69× |
 
-*\*`trishul-snmp` multiplexes all 32 concurrent tasks (640 GETs) over a **single** shared `Manager`/UDP socket; `snmp2::AsyncSession` requires `&mut self`, so its concurrent run used 32 separate sessions/sockets. Median p50 latencies (v0.2.3 / v0.1.1 / snmp2): 25.8 / 66.7 / 72.5 µs (seq GET) and 187.9 / 1,392 / 271.4 µs (concurrent GET). In-process loopback walk / bulkwalk in v0.2.3: 5.12 ms / 249.8 µs.*
+*\*`trishul-snmp` multiplexes all 32 concurrent tasks over a single shared `Manager`/UDP socket; `snmp2::AsyncSession` requires `&mut self`, so its concurrent run used 32 separate sessions/sockets. Sequential/concurrent p50 latencies: `v0.2.3` 25.8 µs / 187.9 µs, `v0.1.1` 66.7 µs / 1,391.5 µs, `snmp2` 72.5 µs / 271.4 µs. In-process Criterion `v0.2.3` walk / bulkwalk: 5.12 ms / 249.8 µs.*
 
 ### 2. Standalone CLI: `tsnmp` vs. Net-SNMP `5.9.3` (C CLI Flagbearer)
 
 Full-process wall time (medians across 15 runs; numeric mode `-m "" -On` for Net-SNMP and `--numeric` for `tsnmp` so neither parses MIB files):
 
-| CLI Command | Net-SNMP 5.9.3 | tsnmp v0.1.1 (Pre-Sprint) | tsnmp v0.2.3 (Current) | vs Net-SNMP |
+| CLI Command | Net-SNMP 5.9.3 | `tsnmp v0.1.1` | **`tsnmp v0.2.3`** | `v0.2.3` vs Net-SNMP |
 |---|---:|---:|---:|---:|
-| Cold `--version` / `version` | 1.85 ms | 0.95 ms | **0.97 ms** | **1.91×** |
-| Single v2c GET (`sysDescr.0`) | 3.70 ms | 1.30 ms | **1.33 ms** | **2.78×** |
-| 200-OID v2c Bulkwalk (`-Cr25`) | 4.17 ms | 1.82 ms | **1.68 ms** | **2.48×** |
-| 200-OID v2c Walk\* | 9.18 ms | 2.16 ms | **1.98 ms** | **4.64×** |
+| **Cold `--version` / `version`** | 1.85 ms | 0.95 ms | **0.97 ms** | **1.91×** |
+| **Single v2c GET** (`sysDescr.0`) | 3.70 ms | 1.30 ms | **1.33 ms** | **2.78×** |
+| **200-OID v2c bulkwalk** (-Cr25) | 4.17 ms | 1.82 ms | **1.68 ms** | **2.48×** |
+| **200-OID v2c walk**\* | 9.18 ms | 2.16 ms | **1.98 ms** | **4.64×** |
 
 *\*`tsnmp walk` uses `GETBULK` by default on v2c; `snmpwalk` uses `GetNext`.*
 
-### 3. Python Bindings (PyO3): `trishul-snmp-rust` vs. Pure Python & `pysnmp`
+### 3. Python Ecosystem: Pure-Python `trishul-snmp` & PyO3 `trishul-snmp-rust` vs. `pysnmp`
 
-Apples-to-apples within the Python ecosystem (`CPython 3.11.2`, medians across 5–7 rounds; 15 runs for cold import):
+Apples-to-apples within the Python ecosystem (`CPython 3.11.2`, medians across 5–7 rounds; 15 runs for cold import). Pure-Python [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp) (`v0.7.2`) already outperforms `pysnmp 7.1.32` by **5.3×–11.2×** across polling and walks, and the `trishul-snmp-rust` PyO3 wheel (`v0.2.1`) accelerates those same Python workloads further to **13.8×–39.3×**:
 
-| Python Workload | pysnmp 7.1.32 | trishul-snmp v0.7.2 | PyO3 v0.2.1 (Current) | PyO3 vs pysnmp |
-|---|---:|---:|---:|---:|
-| 500 Sequential v2c GET | 2,129 req/s | 11,288 req/s | **29,441 req/s** | **13.8×** |
-| 32 × 20 Concurrent v2c GET | 2,243 req/s | 14,366 req/s | **73,157 req/s**\* | **32.6×** |
-| 200-OID v2c Walk (`GetNext`) | 120.1 ms | 19.9 ms | **7.50 ms** | **16.0×** |
-| 200-OID v2c Bulkwalk (`-Cr25`) | 16.6 ms | 1.48 ms | **424 µs** | **39.3×** |
-| Cold Module Import | 163.2 ms | 82.0 ms | **9.34 ms** | **17.5×** |
+| Python Workload | `pysnmp 7.1.32` | [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp) `v0.7.2` (Pure Py) | `trishul-snmp-rust` PyO3 (`v0.2.1`) | Pure Py vs `pysnmp` | PyO3 vs `pysnmp` |
+|---|---:|---:|---:|---:|---:|
+| **500 seq v2c GET** | 2,129 req/s | 11,288 req/s | **29,441 req/s** | **5.3×** | **13.8×** |
+| **32 × 20 conc v2c GET** (640 total) | 2,243 req/s | 14,366 req/s | **73,157 req/s**\* | **6.4×** | **32.6×** |
+| **200-OID v2c walk** (GetNext) | 120.08 ms | 19.90 ms | **7.50 ms** | **6.0×** | **16.0×** |
+| **200-OID v2c bulkwalk** (-Cr25) | 16.64 ms | 1.48 ms | **423.6 µs** | **11.2×** | **39.3×** |
+| **Cold module import** | 163.16 ms | 81.96 ms | **9.34 ms** | **2.0×** | **17.5×** |
 
-*\*PyO3 concurrent throughput measured via batched `V2cClient.get_many` (32 OIDs × 20 batches = 640 GETs) releasing the GIL during Tokio fan-out. Sequential GET p50: 33.3 µs (PyO3) vs 85.9 µs (pure Python) vs 467.1 µs (pysnmp).*
+*\*PyO3 concurrent throughput measured via batched `V2cClient.get_many` (32 OIDs × 20 batches = 640 GETs) releasing the GIL during Tokio fan-out; sequential p50 latencies: 467.1 µs (`pysnmp`), 85.9 µs (`trishul-snmp`), 33.3 µs (PyO3).*
 
 ### 4. Native Rust `v0.2.3` In-Process & Criterion Microbenchmarks
 
-| Benchmark | v0.2.3 Measured | Notes |
+| Benchmark | `v0.2.3` Measured | Notes |
 |---|---:|---|
-| 16-target `SharedUdpTransport` fleet (32 × 20 GET) | **153,975 req/s** | Single UDP socket across 16 responders |
-| 32 × 20 concurrent v2c GET (in-proc loopback) | **151,848 req/s** | p50 203.1 µs, shared `Manager` |
-| 200 sequential v3 `authPriv` GET (SHA-256 + AES-128) | **34,781 req/s** | p50 28.0 µs, warm USM key/engine cache |
-| 200-OID v2c / v3 `authPriv` bulkwalk (`-Cr25`) | **250 µs** / **472 µs** | Criterion `client_loopback` |
-| BER v2c 1-VB `GetRequest` encode / decode | **62.4 ns** / **136.9 ns** | Zero-copy `BerWriter` / `BerReader` |
-| `Oid::parse` / `Oid::display` (11 arcs, inline) | **58.8 ns** / **159.8 ns** | Stack-inline (56 B), zero heap alloc on parse |
-| 5,000-object MIB `lookup_exact` / `lookup_prefix` | **212 ns** / **510 ns** | `mib/resolve`: 8.8 ns |
-| 1,500-OID `SnmpResponder` `lookup_exact` / `next_many(25)` | **51.8 ns** / **522 ns** | Bulk load 1,500 OIDs: 227 µs |
+| **16-target `SharedUdpTransport` fleet** (32 × 20 GET, 1 socket) | **153,975 req/s** | Single UDP socket fanning out across 16 responders |
+| **32 × 20 concurrent v2c GET** (in-proc loopback) | **151,848 req/s** | p50 203.1 µs, shared `Manager` |
+| **200 seq v3 `authPriv` GET** (SHA-256 + AES-128) | **34,781 req/s** | p50 28.0 µs (warm USM key/engine cache) |
+| **200-OID v2c / v3 `authPriv` bulkwalk** (-Cr25) | **249.8 µs** / **471.8 µs** | Criterion `client_loopback` |
+| **BER v2c 1-VB `GetRequest` encode / decode** | **62.4 ns** / **136.9 ns** | Zero-copy `BerWriter` / `BerReader` |
+| **`Oid::parse` / `Oid::display`** (11 arcs, inline) | **58.8 ns** / **159.8 ns** | Stack-inline (56 B), zero heap alloc on parse |
+| **5,000-object MIB `lookup_exact` / `lookup_prefix`** | **211.9 ns** / **509.5 ns** | `mib/resolve`: 8.8 ns |
+| **1,500-OID `SnmpResponder` `lookup_exact` / `next_many(25)`** | **51.8 ns** / **521.9 ns** | Bulk load 1,500 OIDs: 227.3 µs |
 
-Core struct sizes (`std::mem::size_of`): `Oid` = `56 B`, `SnmpValue` = `32 B`, `VarBind` = `96 B`, `Pdu` = `96 B`. Reproduce locally with `cargo bench --all-features`; see [`docs/benchmarks.md`](docs/benchmarks.md) for full Criterion details.
+Core struct sizes (`std::mem::size_of`): `Oid` = 56 B, `SnmpValue` = 32 B, `VarBind` = 96 B, `Pdu` = 96 B. Reproduce locally with `cargo bench --all-features`; see [`docs/benchmarks.md`](docs/benchmarks.md) for full Criterion details.
 
 ## Quickstart
 
