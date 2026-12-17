@@ -24,6 +24,10 @@
 
 </div>
 
+![The tsnmp CLI compares four simulated switch ports and finds uplink-b enabled but down](./.github/media/trishul-snmp-rust-port-status.gif)
+
+[Download the full walkthrough (MP4, 59 seconds)](./.github/media/trishul-snmp-rust-link-check.mp4?raw=true)
+
 A high-performance, pure-Rust SNMPv1, SNMPv2c, and SNMPv3 (USM) toolkit — async manager, notifier, unified notification listener, read-only responder, standalone `tsnmp` CLI, and GIL-releasing `trishul-snmp-rust` PyO3 Python bindings.
 
 - **Zero `unsafe` in production**: `#![forbid(unsafe_code)]` across library, CLI, and PyO3 bindings, with strict bounded BER decoding and `Zeroizing` key material.
