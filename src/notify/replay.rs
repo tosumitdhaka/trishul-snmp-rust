@@ -330,7 +330,7 @@ impl V3ReplayGuard {
             return V3ReceiveVerdict::OutsideTimeWindow;
         }
         let mut state = self.state.lock_unpoisoned();
-        self.touch_engine(&mut state, engine_id);
+        let was_known = state.baselines.contains_key(engine_id);
         let verdict =
             self.check_boots_and_time(&mut state, engine_id, engine_boots, engine_time, false);
         if verdict != V3ReceiveVerdict::Accept {
@@ -351,6 +351,9 @@ impl V3ReplayGuard {
         if authenticated {
             let _ =
                 self.check_boots_and_time(&mut state, engine_id, engine_boots, engine_time, true);
+        }
+        if was_known {
+            self.touch_engine(&mut state, engine_id);
         }
         V3ReceiveVerdict::Accept
     }
