@@ -804,7 +804,21 @@ impl UsmModel {
     #[must_use]
     pub fn take_recovery(&self) -> Option<EngineReport> {
         let mut state = self.state.lock_unpoisoned();
-        state.recovery_report.take()
+        state.recovery_report.take().or_else(|| {
+            let key = *state.recovery_by_msg_id.keys().next()?;
+            state.recovery_by_msg_id.remove(&key)
+        })
+    }
+
+    /// Claims a pending engine-recovery report for a specific SNMPv3 `msg_id`.
+    #[must_use]
+    pub(crate) fn take_recovery_for_msg_id(&self, msg_id: u32) -> Option<EngineReport> {
+        let mut state = self.state.lock_unpoisoned();
+        let report = state.recovery_by_msg_id.remove(&msg_id);
+        if state.recovery_by_msg_id.is_empty() {
+            state.recovery_report = None;
+        }
+        report
     }
 
     /// The SNMP version for this model.
@@ -1152,12 +1166,19 @@ impl UsmModel {
             engine_time,
             "adopted usmStatsNotInTimeWindows REPORT engine state"
         );
-        state.recovery_report = Some(EngineReport {
+        let report = EngineReport {
             raw: data.to_vec(),
             engine_id,
             engine_boots,
             engine_time,
-        });
+        };
+        if let Ok(msg_id) = u32::try_from(view.msg_id) {
+            if state.recovery_by_msg_id.len() >= 64 {
+                state.recovery_by_msg_id.clear();
+            }
+            state.recovery_by_msg_id.insert(msg_id, report.clone());
+        }
+        state.recovery_report = Some(report);
         Ok(true)
     }
 
