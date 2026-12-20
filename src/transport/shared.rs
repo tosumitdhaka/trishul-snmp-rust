@@ -33,6 +33,7 @@ pub struct SharedUdpTransport {
     socket: Arc<UdpSocket>,
     targets: Arc<RwLock<TargetMap>>,
     next_id: AtomicU64,
+    dropped_datagrams: Arc<AtomicU64>,
     shutdown: tokio::sync::watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -46,10 +47,12 @@ impl SharedUdpTransport {
         configure_socket_buffers(&socket);
         let socket = Arc::new(socket);
         let targets: Arc<RwLock<TargetMap>> = Arc::new(RwLock::new(HashMap::new()));
+        let dropped_datagrams = Arc::new(AtomicU64::new(0));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
         let task_socket = Arc::clone(&socket);
         let task_targets = Arc::clone(&targets);
+        let task_dropped = Arc::clone(&dropped_datagrams);
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM_SIZE];
             loop {
@@ -75,10 +78,20 @@ impl SharedUdpTransport {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if let Some(senders) = map.get(&peer) {
                                 for (id, tx) in senders {
-                                    if let Err(mpsc::error::TrySendError::Closed(_)) =
-                                        tx.try_send(buf[..n].to_vec())
-                                    {
-                                        closed_ids.push(*id);
+                                    match tx.try_send(buf[..n].to_vec()) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            closed_ids.push(*id);
+                                        }
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            let total =
+                                                task_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                                            if total == 1 || total.is_power_of_two() {
+                                                crate::log::warn!(
+                                                    "SharedUdpTransport target channel full for {peer}; dropping inbound datagram (total dropped: {total})"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -103,6 +116,7 @@ impl SharedUdpTransport {
             socket,
             targets,
             next_id: AtomicU64::new(0),
+            dropped_datagrams,
             shutdown: shutdown_tx,
             task: Mutex::new(Some(task)),
         }))
@@ -126,6 +140,13 @@ impl SharedUdpTransport {
             .values()
             .map(Vec::len)
             .sum()
+    }
+
+    /// Returns the total number of inbound datagrams dropped because a target's
+    /// bounded receive channel was full.
+    #[must_use]
+    pub fn dropped_datagrams(&self) -> u64 {
+        self.dropped_datagrams.load(Ordering::Relaxed)
     }
 
     /// Creates a [`SharedTargetTransport`] bound to `peer` that shares this
@@ -338,5 +359,32 @@ mod tests {
         shared.close().await;
         server_a.close().await;
         server_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn shared_transport_counts_dropped_datagrams_when_channel_full() {
+        let server = UdpServer::bind("127.0.0.1", 0).await.unwrap();
+        let shared = SharedUdpTransport::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+
+        let target = shared.target(server.local_addr());
+        target.open().await.unwrap();
+        let dest = shared.local_addr();
+
+        let flood_count = DEFAULT_TARGET_CHANNEL_CAPACITY + 64;
+        for _ in 0..flood_count {
+            server.sendto(b"flood", dest).await.unwrap();
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            shared.dropped_datagrams() > 0,
+            "expected dropped_datagrams > 0 after flooding {flood_count} packets"
+        );
+
+        target.close().await.unwrap();
+        shared.close().await;
+        server.close().await;
     }
 }

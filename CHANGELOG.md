@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Concurrent SNMPv3 `EngineRecoveryPending` race & leaked waiter entries (#30)**: Keyed pending SNMPv3 recovery reports by `msg_id` (`UsmEngineState::recovery_by_msg_id`, bounded at 64 entries) with `SecurityModel::take_recovery_for_msg_id`, preserving `take_recovery()` fallback for single-slot callers and unmatched reports. Updated `RequestDispatcher::claim_error_waiter` to remove the matching `request_waiters` entry alongside `msg_id_waiters` so error/recovery paths never leave stale entries.
+- **`v1_get_bulk` empty non-repeater handling & `error_index` remapping (#31)**: Preserved empty `NoError` `GetNext` responses for non-repeaters and repeaters as `SnmpValue::EndOfMibView`, and remapped forwarded `error_index` to the caller's 1-based input OID index instead of the single-OID sub-request index.
+- **`V3ReplayGuard::check_with_auth` LRU ordering (#32)**: Deferred `touch_engine` until after boots, time-window, and duplicate-salt checks succeed (and skipped redundant touches for newly adopted engines) so rejected or replayed packets cannot keep stale engine entries hot in the LRU cache.
+- **`SharedUdpTransport` full-channel drop accounting (#33)**: Added an atomic `dropped_datagrams` counter exposed via `SharedUdpTransport::dropped_datagrams()` and a power-of-two rate-limited warning log when inbound datagrams are dropped due to `TrySendError::Full`.
+
+### Changed
+
+- **`raw_waiters` `AtomicU32` fast path & `SharedPoller` `std::sync::RwLock` (#35)**: Guarded `RequestDispatcher::route_inbound`'s `raw_waiters` lookup with an `AtomicU32` active-waiter count so the common path skips locking `demux`, and switched Python `SharedPoller::sessions` from `tokio::sync::Mutex` to `std::sync::RwLock` (never holding guards across `.await`).
+- **`decode_unsigned` `u64` fast path (#37)**: Used `u64` accumulation for 1–8 byte unsigned BER integers in `decode_unsigned`, reserving `u128` for the 9-byte boundary/overflow path with identical validation and error messages.
+
 ## [0.2.3] - 2026-12-11
 
 ### Added

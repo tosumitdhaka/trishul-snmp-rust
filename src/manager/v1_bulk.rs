@@ -25,13 +25,15 @@ pub(crate) async fn v1_get_bulk(
     let mut last_request_id: i32 = 0;
 
     // Non-repeater columns: single GETNEXT each.
-    for oid in &oids[..split] {
+    for (idx, oid) in oids[..split].iter().enumerate() {
         let response = manager.get_oid(oid, None).await?;
         last_request_id = response.request_id;
         match response.error_status {
             ErrorStatus::NoError => {
                 if let Some(varbind) = response.varbinds.into_iter().next() {
                     collected.push(varbind);
+                } else {
+                    collected.push(VarBind::new(oid.clone(), SnmpValue::EndOfMibView));
                 }
             }
             ErrorStatus::NoSuchName => {
@@ -41,7 +43,7 @@ pub(crate) async fn v1_get_bulk(
                 return Ok(error_response(
                     last_request_id,
                     status,
-                    response.error_index,
+                    (idx + 1) as u32,
                     collected,
                 ));
             }
@@ -55,7 +57,7 @@ pub(crate) async fn v1_get_bulk(
         if current.iter().all(Option::is_none) {
             break;
         }
-        for column in current.iter_mut() {
+        for (col_idx, column) in current.iter_mut().enumerate() {
             let Some(oid) = column.as_ref() else {
                 continue;
             };
@@ -71,6 +73,7 @@ pub(crate) async fn v1_get_bulk(
                         }
                         collected.push(varbind);
                     } else {
+                        collected.push(VarBind::new(oid.clone(), SnmpValue::EndOfMibView));
                         *column = None;
                     }
                 }
@@ -82,7 +85,7 @@ pub(crate) async fn v1_get_bulk(
                     return Ok(error_response(
                         last_request_id,
                         status,
-                        response.error_index,
+                        (split + col_idx + 1) as u32,
                         collected,
                     ));
                 }
@@ -263,7 +266,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.error_status, ErrorStatus::GenErr);
-        assert_eq!(resp.error_index, 1);
+        assert_eq!(resp.error_index, 2);
         assert_eq!(resp.varbinds.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn v1_get_bulk_preserves_empty_non_repeater_response() {
+        let transport = ScriptTransport::new(|req| {
+            let msg = decode_message(req).unwrap();
+            encode_message(&SnmpMessage {
+                version: SnmpVersion::V1,
+                community: b"public".to_vec(),
+                pdu: Pdu::response(msg.pdu.request_id(), 0, 0, Vec::new()),
+            })
+            .unwrap()
+        });
+        let mgr = v1_manager(transport);
+        let resp = v1_get_bulk(&mgr, ["1.3.6.1.2.1.1.1"], 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(resp.error_status, ErrorStatus::NoError);
+        assert_eq!(resp.varbinds.len(), 1);
+        assert_eq!(resp.varbinds[0].value, SnmpValue::EndOfMibView);
+        assert_eq!(resp.varbinds[0].oid.display(), "1.3.6.1.2.1.1.1");
     }
 }

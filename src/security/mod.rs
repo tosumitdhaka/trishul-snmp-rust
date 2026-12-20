@@ -112,6 +112,17 @@ impl SecurityModel {
         }
     }
 
+    /// Claims a pending engine-recovery report for a specific SNMPv3 `msg_id`
+    /// (community: never).
+    #[must_use]
+    pub(crate) fn take_recovery_for_msg_id(&self, msg_id: u32) -> Option<EngineReport> {
+        match self {
+            SecurityModel::Community(_) => None,
+            #[cfg(feature = "v3")]
+            SecurityModel::Usm(model) => model.take_recovery_for_msg_id(msg_id),
+        }
+    }
+
     /// The SNMP version this security model speaks.
     #[must_use]
     pub fn version(&self) -> SnmpVersion {
