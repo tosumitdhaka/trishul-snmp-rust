@@ -259,6 +259,9 @@ impl Drop for RawWaiterGuard<'_> {
             && Arc::ptr_eq(existing, &self.slot)
         {
             demux.raw_waiters.remove(&self.msg_id);
+            self.dispatcher
+                .raw_waiters_count
+                .fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -395,6 +398,7 @@ pub struct RequestDispatcher {
     retry_policy: RetryPolicy,
     id_pool: RequestIdPool,
     demux: Mutex<DemuxState>,
+    raw_waiters_count: AtomicU32,
     leader_notify: Notify,
     rng: Arc<dyn Rng>,
 }
@@ -494,6 +498,7 @@ impl RequestDispatcher {
             retry_policy: RetryPolicy::default(),
             id_pool,
             demux: Mutex::new(DemuxState::default()),
+            raw_waiters_count: AtomicU32::new(0),
             leader_notify: Notify::new(),
             rng,
         })
@@ -672,7 +677,9 @@ impl RequestDispatcher {
         let slot: RawSlot = Arc::new(Mutex::new(Some(tx)));
         {
             let mut demux = self.demux.lock_unpoisoned();
-            demux.raw_waiters.insert(mid, Arc::clone(&slot));
+            if demux.raw_waiters.insert(mid, Arc::clone(&slot)).is_none() {
+                self.raw_waiters_count.fetch_add(1, Ordering::Release);
+            }
         }
         let guard = RawWaiterGuard {
             dispatcher: self,
@@ -816,13 +823,16 @@ impl RequestDispatcher {
         } else {
             None
         };
-        if let Some(mid) = inbound_msg_id {
+        if let Some(mid) = inbound_msg_id
+            && self.raw_waiters_count.load(Ordering::Acquire) > 0
+        {
             let raw_slot = {
                 let mut demux = self.demux.lock_unpoisoned();
-                if demux.raw_waiters.is_empty() {
-                    None
+                if let Some(slot) = demux.raw_waiters.remove(&mid) {
+                    self.raw_waiters_count.fetch_sub(1, Ordering::Release);
+                    Some(slot)
                 } else {
-                    demux.raw_waiters.remove(&mid)
+                    None
                 }
             };
             if let Some(slot) = raw_slot {
@@ -880,10 +890,13 @@ impl RequestDispatcher {
                     msg_id = ?inbound_msg_id,
                     "routing SNMPv3 engine time-window recovery report"
                 );
-                if let Some(slot) = self.claim_error_waiter(inbound_msg_id)
-                    && let Some(report) = self.security.take_recovery()
-                {
-                    deliver_waiter_slot(&slot, Err(Error::EngineRecovery(report)));
+                if let Some(slot) = self.claim_error_waiter(inbound_msg_id) {
+                    let report = inbound_msg_id
+                        .and_then(|mid| self.security.take_recovery_for_msg_id(mid))
+                        .or_else(|| self.security.take_recovery());
+                    if let Some(report) = report {
+                        deliver_waiter_slot(&slot, Err(Error::EngineRecovery(report)));
+                    }
                 }
             }
         }
@@ -892,7 +905,11 @@ impl RequestDispatcher {
     fn claim_error_waiter(&self, msg_id: Option<u32>) -> Option<WaiterSlot> {
         let mid = msg_id?;
         let mut demux = self.demux.lock_unpoisoned();
-        demux.msg_id_waiters.remove(&mid)
+        let slot = demux.msg_id_waiters.remove(&mid)?;
+        demux.request_waiters.retain(|_, entry| {
+            !matches!(entry, WaiterEntry::Shared(existing) if Arc::ptr_eq(existing, &slot))
+        });
+        Some(slot)
     }
 
     /// Sends a raw datagram and returns the first decoded response (or the
@@ -1369,5 +1386,122 @@ mod tests {
             security.take_recovery().is_some(),
             "pending recovery report must not be silently consumed when no waiter matches"
         );
+    }
+
+    #[test]
+    fn raw_waiters_count_tracks_register_drop_and_overwrite() {
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(crate::transport::udp::UdpClient::new(
+                "127.0.0.1".into(),
+                161,
+            )),
+            test_security(),
+            Duration::from_secs(1),
+            1,
+            Arc::new(DeterministicRng {
+                next: Mutex::new(1),
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 0);
+        let (_rx1, guard1) = dispatcher.register_raw_waiter(100);
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 1);
+        let (_rx2, guard2) = dispatcher.register_raw_waiter(100);
+        // Overwriting the same msg_id must not double-count.
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 1);
+        drop(guard1);
+        // Dropping the superseded guard must not decrement the active entry.
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 1);
+        drop(guard2);
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "v3")]
+    #[test]
+    fn concurrent_v3_engine_recovery_delivers_both_waiters_and_cleans_demux() {
+        use crate::codec::pdu::StandardPduKind;
+        use crate::codec::v3::{UsmSecurityParameters, encode_scoped_pdu, encode_v3_message};
+        use crate::security::usm::{UsmModel, UsmUser};
+        use crate::time::{SystemClock, SystemRng};
+        use crate::types::oid::Oid;
+        use crate::types::value::SnmpValue;
+
+        let usm_model = UsmModel::new(
+            UsmUser::no_auth_no_priv("alice"),
+            Vec::new(),
+            None,
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        );
+        let engine_id = vec![0x80, 0x00, 0x1f, 0x88, 0x01, 0x02, 0x03, 0x04];
+        let security = Arc::new(SecurityModel::Usm(Box::new(usm_model)));
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(crate::transport::udp::UdpClient::new(
+                "127.0.0.1".into(),
+                161,
+            )),
+            Arc::clone(&security),
+            Duration::from_secs(1),
+            1,
+            Arc::new(DeterministicRng {
+                next: Mutex::new(1),
+            }),
+        )
+        .unwrap();
+
+        let make_report = |msg_id: i64, req_id: i32, engine_time: i64| {
+            let report = Pdu::standard(
+                StandardPduKind::Report,
+                req_id,
+                vec![VarBind::new(
+                    Oid::from_arcs(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0]).unwrap(),
+                    SnmpValue::Counter32(1),
+                )],
+            );
+            let scoped = encode_scoped_pdu(&engine_id, b"", &report).unwrap();
+            let params = UsmSecurityParameters {
+                engine_id: engine_id.clone(),
+                engine_boots: 2,
+                engine_time,
+                username: b"alice".to_vec(),
+                auth_params: Vec::new(),
+                priv_params: Vec::new(),
+            };
+            encode_v3_message(msg_id, 65507, 0, &params, &scoped).unwrap()
+        };
+
+        let (mut rx_a, mut guard_a) = dispatcher.register_waiter(11, Some(101));
+        let (mut rx_b, mut guard_b) = dispatcher.register_waiter(12, Some(102));
+
+        // Simulate both unwrap_message calls completing before either waiter
+        // claims its recovery report.
+        assert_eq!(
+            security.unwrap_message(&make_report(101, 11, 120)),
+            UnwrapOutcome::EngineRecoveryPending
+        );
+        assert_eq!(
+            security.unwrap_message(&make_report(102, 12, 121)),
+            UnwrapOutcome::EngineRecoveryPending
+        );
+
+        dispatcher.route_inbound(&make_report(101, 11, 120));
+        dispatcher.route_inbound(&make_report(102, 12, 121));
+
+        assert!(matches!(
+            rx_a.try_recv().unwrap(),
+            Err(Error::EngineRecovery(r)) if r.engine_time == 120
+        ));
+        assert!(matches!(
+            rx_b.try_recv().unwrap(),
+            Err(Error::EngineRecovery(r)) if r.engine_time == 121
+        ));
+
+        // Neither request_waiters nor msg_id_waiters should retain entries.
+        guard_a.disarm();
+        guard_b.disarm();
+        let demux = dispatcher.demux.lock_unpoisoned();
+        assert!(demux.request_waiters.is_empty());
+        assert!(demux.msg_id_waiters.is_empty());
     }
 }
