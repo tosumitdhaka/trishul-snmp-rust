@@ -8,11 +8,11 @@ This document describes the current architecture of `trishul-snmp-rust` — work
 |---|---|
 | **Safety** | `#![forbid(unsafe_code)]` across library, CLI, and PyO3 bindings; `Zeroizing` key material and redacted `Debug` on all credentials |
 | **Codec** | Hand-rolled zero-copy reverse `BerWriter` and slice-borrowing `BerReader` (strict BER/DER validation; `rasn` is `dev-dependencies` only for differential pin tests) |
-| **OID & VarBind Memory** | 12-arc inline `Oid` (`56 B`, zero heap allocs for typical OIDs); `SnmpValue` (`32 B`, `ObjectIdentifier(Box<Oid>)`); boxed `Option<Box<VarBindEnrichment>>` (`VarBind` = `96 B`) |
+| **OID & VarBind Memory** | 12-arc inline `Oid` (56 B, zero heap allocs for typical OIDs); `SnmpValue` (32 B, `ObjectIdentifier(Box<Oid>)`); boxed `Option<Box<VarBindEnrichment>>` (`VarBind` = 96 B) |
 | **Async Runtime** | Async-first on Tokio; concurrent request-ID/msg-ID demultiplexing with no session-wide lock |
 | **Crypto** | Pure-Rust RustCrypto (`hmac`, `md-5`, `sha1`, `sha2`, `aes`, `cfb-mode`, `des`, `subtle`, `zeroize`); DES-CBC intentionally unsupported |
 | **Feature Modularity** | `default = ["v3", "mib", "cli"]`; `default-features = false` yields a minimal v1/v2c core; optional `serde` and `tracing` |
-| **MSRV & License** | Rust Edition 2024, MSRV `1.88`, MIT License |
+| **MSRV & License** | Rust Edition 2024, MSRV 1.88, MIT License |
 
 ## 2. Workspace & Repository Layout
 
@@ -92,9 +92,9 @@ trishul-snmp-rust/
 - **Regression Pins:** `tests/rasn_pins.rs` retains `rasn` as a dev-dependency to cross-check wire semantics alongside `fixtures/wire-golden/` and 7 `cargo-fuzz` targets.
 
 ### 3.2 Compact Core Types (`src/types/`)
-- **`Oid` (`56 B`):** Stores up to 12 `u32` arcs inline on the stack (`OidStorage::Inline`); longer OIDs spill to `Box<[u32]>`. Lexicographic `Ord` matches SNMP MIB tree ordering directly. Constructed via `Oid::parse`, `Oid::from_arcs`, or the crate-root `oid!` macro.
-- **`SnmpValue` (`32 B`):** Typed enum covering RFC 2578/3416 primitives (`Integer(i32)`, `OctetString`, `Null`, `ObjectIdentifier(Box<Oid>)`, `IpAddress(Ipv4Addr)`, `Counter32`, `Gauge32`, `TimeTicks`, `Opaque`, `Counter64`, `NoSuchObject`, `NoSuchInstance`, `EndOfMibView`).
-- **`VarBind` (`96 B`):** Stores `oid`, `value`, and `Option<Box<VarBindEnrichment>>` (allocated lazily only when MIB enrichment or explicit rendering is applied).
+- **`Oid` (56 B):** Stores up to 12 `u32` arcs inline on the stack (`OidStorage::Inline`); longer OIDs spill to `Box<[u32]>`. Lexicographic `Ord` matches SNMP MIB tree ordering directly. Constructed via `Oid::parse`, `Oid::from_arcs`, or the crate-root `oid!` macro.
+- **`SnmpValue` (32 B):** Typed enum covering RFC 2578/3416 primitives (`Integer(i32)`, `OctetString`, `Null`, `ObjectIdentifier(Box<Oid>)`, `IpAddress(Ipv4Addr)`, `Counter32`, `Gauge32`, `TimeTicks`, `Opaque`, `Counter64`, `NoSuchObject`, `NoSuchInstance`, `EndOfMibView`).
+- **`VarBind` (96 B):** Stores `oid`, `value`, and `Option<Box<VarBindEnrichment>>` (allocated lazily only when MIB enrichment or explicit rendering is applied).
 
 ### 3.3 Security & USM (`src/security/`)
 - **Enum Dispatch (`SecurityModel`):** Static `Community(CommunityModel) | Usm(Box<UsmModel>)` dispatch returning typed `UnwrapOutcome` (`Ok`, `NotForUs`, `Malformed`, `AuthFailed`, `EngineRecoveryPending`).

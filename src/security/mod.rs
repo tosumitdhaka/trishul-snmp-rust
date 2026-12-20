@@ -115,7 +115,10 @@ impl SecurityModel {
     /// Claims a pending engine-recovery report for a specific SNMPv3 `msg_id`
     /// (community: never).
     #[must_use]
-    pub(crate) fn take_recovery_for_msg_id(&self, #[allow(unused_variables)] msg_id: u32) -> Option<EngineReport> {
+    pub(crate) fn take_recovery_for_msg_id(
+        &self,
+        #[cfg_attr(not(feature = "v3"), allow(unused_variables))] msg_id: u32,
+    ) -> Option<EngineReport> {
         match self {
             SecurityModel::Community(_) => None,
             #[cfg(feature = "v3")]

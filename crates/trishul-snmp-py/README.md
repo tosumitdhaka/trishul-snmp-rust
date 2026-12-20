@@ -4,7 +4,7 @@ Native Rust SNMPv1, SNMPv2c, and SNMPv3 (USM) engine for Python, powered by [`tr
 
 - **Zero `unsafe` Rust** with a single shared Tokio multi-threaded runtime.
 - **Releases the Python GIL** during network I/O and large BER codec operations.
-- **6.8×–18.2× faster than pure Python** on walks, bulkwalks, concurrent polling, and SNMPv3 `authPriv`, with **`+1.93 ms`** module import overhead (`11.26 ms` vs `9.33 ms` empty Python).
+- **6.8×–18.2× faster than pure Python** on walks, bulkwalks, concurrent polling, and SNMPv3 `authPriv`, with **+1.93 ms** module import overhead (11.26 ms vs 9.33 ms empty Python).
 
 ## Installation
 

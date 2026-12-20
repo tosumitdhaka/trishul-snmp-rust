@@ -377,7 +377,10 @@ mod tests {
             server.sendto(b"flood", dest).await.unwrap();
         }
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while shared.dropped_datagrams() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(
             shared.dropped_datagrams() > 0,
             "expected dropped_datagrams > 0 after flooding {flood_count} packets"

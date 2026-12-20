@@ -43,7 +43,7 @@ pub(crate) async fn v1_get_bulk(
                 return Ok(error_response(
                     last_request_id,
                     status,
-                    (idx + 1) as u32,
+                    u32::try_from(idx + 1).unwrap_or(u32::MAX),
                     collected,
                 ));
             }
@@ -85,7 +85,7 @@ pub(crate) async fn v1_get_bulk(
                     return Ok(error_response(
                         last_request_id,
                         status,
-                        (split + col_idx + 1) as u32,
+                        u32::try_from(split + col_idx + 1).unwrap_or(u32::MAX),
                         collected,
                     ));
                 }
@@ -289,5 +289,38 @@ mod tests {
         assert_eq!(resp.varbinds.len(), 1);
         assert_eq!(resp.varbinds[0].value, SnmpValue::EndOfMibView);
         assert_eq!(resp.varbinds[0].oid.display(), "1.3.6.1.2.1.1.1");
+    }
+
+    #[tokio::test]
+    async fn v1_get_bulk_remaps_non_repeater_error_index() {
+        let transport = ScriptTransport::new(|req| {
+            let msg = decode_message(req).unwrap();
+            let req_oid = &msg.pdu.varbinds()[0].oid;
+            let (status, idx, vb) = if req_oid.display() == "1.3.6.1.2.1.1.1" {
+                (
+                    0,
+                    0,
+                    VarBind::new(
+                        Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap(),
+                        SnmpValue::Integer(42),
+                    ),
+                )
+            } else {
+                (5, 1, VarBind::new(req_oid.clone(), SnmpValue::Null))
+            };
+            encode_message(&SnmpMessage {
+                version: SnmpVersion::V1,
+                community: b"public".to_vec(),
+                pdu: Pdu::response(msg.pdu.request_id(), status, idx, vec![vb]),
+            })
+            .unwrap()
+        });
+        let mgr = v1_manager(transport);
+        let resp = v1_get_bulk(&mgr, ["1.3.6.1.2.1.1.1", "1.3.6.1.2.1.1.2"], 2, 1)
+            .await
+            .unwrap();
+        assert_eq!(resp.error_status, ErrorStatus::GenErr);
+        assert_eq!(resp.error_index, 2);
+        assert_eq!(resp.varbinds.len(), 1);
     }
 }
