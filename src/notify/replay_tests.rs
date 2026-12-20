@@ -437,7 +437,7 @@ fn engine_cap_zero_degrades_to_first_seen_only_adoption() {
         V3ReceiveVerdict::Accept
     );
     assert_eq!(
-        guard.check(ENGINE_A, 5, 100, SALT_A),
+        guard.check(ENGINE_A, 5, 100, USER, SALT_A),
         V3ReceiveVerdict::Accept,
         "no salt-cache state survives cap 0"
     );

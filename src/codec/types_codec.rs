@@ -638,5 +638,10 @@ mod tests {
         assert!(decode_unsigned(&[0x01, 0x00], 255, "u").is_err());
         // 9-byte non-minimal leading zeros.
         assert!(decode_unsigned(&[0x00, 0x00, 0, 0, 0, 0, 0, 0, 0x01], u64::MAX, "u").is_err());
+        // Additional edge cases: empty, negative sign bit, non-minimal 2-byte, 10-byte overflow.
+        assert!(decode_unsigned(&[], u64::MAX, "u").is_err());
+        assert!(decode_unsigned(&[0x80], u64::MAX, "u").is_err());
+        assert!(decode_unsigned(&[0x00, 0x01], u64::MAX, "u").is_err());
+        assert!(decode_unsigned(&[0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x01], u64::MAX, "u").is_err());
     }
 }
