@@ -176,7 +176,7 @@ enum WaiterGuardKey {
 #[derive(Default)]
 struct DemuxState {
     request_waiters: HashMap<i32, WaiterEntry>,
-    msg_id_waiters: HashMap<u32, WaiterSlot>,
+    msg_id_waiters: HashMap<u32, (i32, WaiterSlot)>,
     raw_waiters: HashMap<u32, RawSlot>,
     next_waiter_token: u64,
     has_leader: bool,
@@ -236,7 +236,7 @@ impl Drop for WaiterGuard<'_> {
                     demux.request_waiters.remove(&self.request_id);
                 }
                 if let Some(mid) = self.msg_id
-                    && let Some(existing) = demux.msg_id_waiters.get(&mid)
+                    && let Some((_, existing)) = demux.msg_id_waiters.get(&mid)
                     && Arc::ptr_eq(existing, slot)
                 {
                     demux.msg_id_waiters.remove(&mid);
@@ -641,7 +641,9 @@ impl RequestDispatcher {
                 demux
                     .request_waiters
                     .insert(request_id, WaiterEntry::Shared(Arc::clone(&slot)));
-                demux.msg_id_waiters.insert(mid, Arc::clone(&slot));
+                demux
+                    .msg_id_waiters
+                    .insert(mid, (request_id, Arc::clone(&slot)));
             }
             WaiterGuardKey::Shared(slot)
         } else {
@@ -891,9 +893,10 @@ impl RequestDispatcher {
                     "routing SNMPv3 engine time-window recovery report"
                 );
                 if let Some(slot) = self.claim_error_waiter(inbound_msg_id) {
-                    let report = inbound_msg_id
-                        .and_then(|mid| self.security.take_recovery_for_msg_id(mid))
-                        .or_else(|| self.security.take_recovery());
+                    let report = match inbound_msg_id {
+                        Some(mid) => self.security.take_recovery_for_msg_id(mid),
+                        None => self.security.take_recovery(),
+                    };
                     if let Some(report) = report {
                         deliver_waiter_slot(&slot, Err(Error::EngineRecovery(report)));
                     }
@@ -905,10 +908,12 @@ impl RequestDispatcher {
     fn claim_error_waiter(&self, msg_id: Option<u32>) -> Option<WaiterSlot> {
         let mid = msg_id?;
         let mut demux = self.demux.lock_unpoisoned();
-        let slot = demux.msg_id_waiters.remove(&mid)?;
-        demux.request_waiters.retain(|_, entry| {
-            !matches!(entry, WaiterEntry::Shared(existing) if Arc::ptr_eq(existing, &slot))
-        });
+        let (request_id, slot) = demux.msg_id_waiters.remove(&mid)?;
+        if let Some(WaiterEntry::Shared(existing)) = demux.request_waiters.get(&request_id)
+            && Arc::ptr_eq(existing, &slot)
+        {
+            demux.request_waiters.remove(&request_id);
+        }
         Some(slot)
     }
 
