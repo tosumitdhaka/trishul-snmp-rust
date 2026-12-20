@@ -804,10 +804,15 @@ impl UsmModel {
     #[must_use]
     pub fn take_recovery(&self) -> Option<EngineReport> {
         let mut state = self.state.lock_unpoisoned();
-        state.recovery_report.take().or_else(|| {
-            let key = *state.recovery_by_msg_id.keys().next()?;
-            state.recovery_by_msg_id.remove(&key)
-        })
+        while let Some(key) = state.recovery_order.pop_front() {
+            if let Some(report) = state.recovery_by_msg_id.remove(&key) {
+                if state.recovery_by_msg_id.is_empty() {
+                    state.recovery_report = None;
+                }
+                return Some(report);
+            }
+        }
+        state.recovery_report.take()
     }
 
     /// Claims a pending engine-recovery report for a specific SNMPv3 `msg_id`.
@@ -815,6 +820,9 @@ impl UsmModel {
     pub(crate) fn take_recovery_for_msg_id(&self, msg_id: u32) -> Option<EngineReport> {
         let mut state = self.state.lock_unpoisoned();
         let report = state.recovery_by_msg_id.remove(&msg_id);
+        if report.is_some() {
+            state.recovery_order.retain(|&id| id != msg_id);
+        }
         if state.recovery_by_msg_id.is_empty() {
             state.recovery_report = None;
         }
@@ -1173,9 +1181,18 @@ impl UsmModel {
             engine_time,
         };
         if let Ok(msg_id) = u32::try_from(view.msg_id) {
-            if state.recovery_by_msg_id.len() >= 64 {
-                state.recovery_by_msg_id.clear();
+            if state.recovery_by_msg_id.contains_key(&msg_id) {
+                state.recovery_order.retain(|&id| id != msg_id);
+            } else {
+                while state.recovery_by_msg_id.len() >= 64 {
+                    if let Some(oldest) = state.recovery_order.pop_front() {
+                        state.recovery_by_msg_id.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
             }
+            state.recovery_order.push_back(msg_id);
             state.recovery_by_msg_id.insert(msg_id, report.clone());
         }
         state.recovery_report = Some(report);
