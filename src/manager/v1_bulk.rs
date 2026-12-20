@@ -282,9 +282,7 @@ mod tests {
             .unwrap()
         });
         let mgr = v1_manager(transport);
-        let resp = v1_get_bulk(&mgr, ["1.3.6.1.2.1.1.1"], 1, 0)
-            .await
-            .unwrap();
+        let resp = v1_get_bulk(&mgr, ["1.3.6.1.2.1.1.1"], 1, 0).await.unwrap();
         assert_eq!(resp.error_status, ErrorStatus::NoError);
         assert_eq!(resp.varbinds.len(), 1);
         assert_eq!(resp.varbinds[0].value, SnmpValue::EndOfMibView);
@@ -316,9 +314,7 @@ mod tests {
             .unwrap()
         });
         let mgr = v1_manager(transport);
-        let resp = v1_get_bulk(&mgr, ["1.3.6.1.2.1.1.1", "1.3.6.1.2.1.1.2"], 2, 1)
-            .await
-            .unwrap();
+        let resp = v1_get_bulk(&mgr, ["1.3.6.1.2.1.1.1", "1.3.6.1.2.1.1.2"], 2, 1).await.unwrap();
         assert_eq!(resp.error_status, ErrorStatus::GenErr);
         assert_eq!(resp.error_index, 2);
         assert_eq!(resp.varbinds.len(), 1);

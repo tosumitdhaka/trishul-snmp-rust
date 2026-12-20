@@ -641,9 +641,7 @@ impl RequestDispatcher {
                 demux
                     .request_waiters
                     .insert(request_id, WaiterEntry::Shared(Arc::clone(&slot)));
-                demux
-                    .msg_id_waiters
-                    .insert(mid, (request_id, Arc::clone(&slot)));
+                demux.msg_id_waiters.insert(mid, (request_id, Arc::clone(&slot)));
             }
             WaiterGuardKey::Shared(slot)
         } else {
