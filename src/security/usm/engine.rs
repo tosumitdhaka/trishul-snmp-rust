@@ -450,6 +450,11 @@ pub(crate) struct UsmEngineState {
     pub(crate) local_engine_anchor: Option<Duration>,
     /// The stashed recovery report awaiting `take_recovery`.
     pub(crate) recovery_report: Option<crate::error::EngineReport>,
+    /// Per-`msg_id` recovery reports so concurrent SNMPv3 requests never
+    /// overwrite each other's pending recovery state.
+    pub(crate) recovery_by_msg_id: HashMap<u32, crate::error::EngineReport>,
+    /// FIFO insertion order of keys in `recovery_by_msg_id` for bounded eviction.
+    pub(crate) recovery_order: VecDeque<u32>,
     /// Per-(protocol, password) engine-independent Ku cache (or fleet-shared).
     pub(crate) ku_cache: UsmKeyCache,
     /// Bounded LRU of localized auth keys keyed by `engine_id || password`.
@@ -509,6 +514,8 @@ impl UsmEngineState {
         self.peer_engine_time = 0;
         self.monotonic_ref = None;
         self.recovery_report = None;
+        self.recovery_by_msg_id.clear();
+        self.recovery_order.clear();
         self.localized_cache.clear();
         self.priv_key_cache.clear();
         self.active_keys = None;

@@ -431,26 +431,39 @@ pub(crate) fn decode_unsigned(content: &[u8], max: u64, field: &str) -> Result<u
             "{field} value exceeds maximum {max}"
         )));
     }
-    let mut value = 0u128;
-    for &byte in content {
-        value = (value << 8) | u128::from(byte);
-    }
-    if value > u128::from(u64::MAX) {
-        return Err(ProtocolError::new(format!(
-            "{field} value {value} exceeds maximum {max}"
-        )));
-    }
-    // Minimality check:
-    // - MSB of an unsigned BER integer must be 0 (prepended 0x00 if needed)
-    // - A leading 0x00 is only valid if content.len() == 1 (value 0) or content[1] has bit 7 set
-    if (content[0] & 0x80 != 0)
-        || (content.len() > 1 && content[0] == 0x00 && (content[1] & 0x80) == 0)
-    {
-        return Err(ProtocolError::new(format!(
-            "{field} content is not minimally encoded"
-        )));
-    }
-    let value = value as u64;
+    let value: u64 = if content.len() <= 8 {
+        // Minimality check:
+        // - MSB of an unsigned BER integer must be 0 (prepended 0x00 if needed)
+        // - A leading 0x00 is only valid if content.len() == 1 (value 0) or content[1] has bit 7 set
+        if (content[0] & 0x80 != 0)
+            || (content.len() > 1 && content[0] == 0x00 && (content[1] & 0x80) == 0)
+        {
+            return Err(ProtocolError::new(format!(
+                "{field} content is not minimally encoded"
+            )));
+        }
+        let mut acc = 0u64;
+        for &byte in content {
+            acc = (acc << 8) | u64::from(byte);
+        }
+        acc
+    } else {
+        let mut value = 0u128;
+        for &byte in content {
+            value = (value << 8) | u128::from(byte);
+        }
+        if value > u128::from(u64::MAX) {
+            return Err(ProtocolError::new(format!(
+                "{field} value {value} exceeds maximum {max}"
+            )));
+        }
+        if (content[0] & 0x80 != 0) || (content[0] == 0x00 && (content[1] & 0x80) == 0) {
+            return Err(ProtocolError::new(format!(
+                "{field} content is not minimally encoded"
+            )));
+        }
+        value as u64
+    };
     if value > max {
         return Err(ProtocolError::new(format!(
             "{field} value {value} exceeds maximum {max}"
@@ -600,5 +613,35 @@ mod tests {
                 .message,
             "Counter64 value 18446744073709551616 exceeds maximum 18446744073709551615"
         );
+    }
+
+    #[test]
+    fn decode_unsigned_fast_path_and_9_byte_edge_cases() {
+        assert_eq!(decode_unsigned(&[0x00], u64::MAX, "u").unwrap(), 0);
+        assert_eq!(decode_unsigned(&[0x7f], u64::MAX, "u").unwrap(), 127);
+        assert_eq!(decode_unsigned(&[0x00, 0x80], u64::MAX, "u").unwrap(), 128);
+        assert_eq!(
+            decode_unsigned(&[0x01, 0x02, 0x03, 0x04], u64::MAX, "u").unwrap(),
+            0x0102_0304
+        );
+        // 9-byte minimal encoding of u64::MAX.
+        assert_eq!(
+            decode_unsigned(
+                &[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                u64::MAX,
+                "u",
+            )
+            .unwrap(),
+            u64::MAX
+        );
+        // Value exceeds caller max.
+        assert!(decode_unsigned(&[0x01, 0x00], 255, "u").is_err());
+        // 9-byte non-minimal leading zeros.
+        assert!(decode_unsigned(&[0x00, 0x00, 0, 0, 0, 0, 0, 0, 0x01], u64::MAX, "u").is_err());
+        // Additional edge cases: empty, negative sign bit, non-minimal 2-byte, 10-byte overflow.
+        assert!(decode_unsigned(&[], u64::MAX, "u").is_err());
+        assert!(decode_unsigned(&[0x80], u64::MAX, "u").is_err());
+        assert!(decode_unsigned(&[0x00, 0x01], u64::MAX, "u").is_err());
+        assert!(decode_unsigned(&[0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x01], u64::MAX, "u").is_err());
     }
 }

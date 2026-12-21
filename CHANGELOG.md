@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Concurrent SNMPv3 `EngineRecoveryPending` race & leaked waiter entries (#30)**: Keyed pending SNMPv3 recovery reports by `msg_id` (`UsmEngineState::recovery_by_msg_id` with FIFO oldest-entry eviction via `recovery_order`, bounded at 64 entries) with `SecurityModel::take_recovery_for_msg_id`, keeping `recovery_report` synchronized on `take_recovery()` and avoiding fallback cross-delivery when `inbound_msg_id` is `Some(_)`. Stored `(request_id, WaiterSlot)` in `msg_id_waiters` so `RequestDispatcher::claim_error_waiter` removes the matching `request_waiters` entry in O(1) so error/recovery paths never leave stale entries.
+- **`v1_get_bulk` empty non-repeater handling & `error_index` remapping (#31)**: Preserved empty `NoError` `GetNext` responses for non-repeaters and repeaters as `SnmpValue::EndOfMibView`, and remapped forwarded `error_index` to the caller's 1-based input OID index instead of the single-OID sub-request index.
+- **`V3ReplayGuard::check_with_auth` LRU ordering (#32)**: Deferred `touch_engine` until after boots, time-window, and duplicate-salt checks succeed (and skipped redundant touches for newly adopted engines) so rejected or replayed packets cannot keep stale engine entries hot in the LRU cache.
+- **`SharedUdpTransport` full-channel drop accounting (#33)**: Added an atomic `dropped_datagrams` counter exposed via `SharedUdpTransport::dropped_datagrams()` and a power-of-two rate-limited warning log when inbound datagrams are dropped due to `TrySendError::Full`.
+
+### Changed
+
+- **`raw_waiters` `AtomicU32` fast path & `SharedPoller` `std::sync::RwLock` (#35)**: Guarded `RequestDispatcher::route_inbound`'s `raw_waiters` lookup with an `AtomicU32` active-waiter count so the common path skips locking `demux`, and switched Python `SharedPoller::sessions` from `tokio::sync::Mutex` to `std::sync::RwLock` (never holding guards across `.await`).
+- **`decode_unsigned` `u64` fast path (#37)**: Used `u64` accumulation for 1–8 byte unsigned BER integers in `decode_unsigned`, reserving `u128` for the 9-byte boundary/overflow path with identical validation and error messages.
+
 ## [0.2.3] - 2026-12-11
 
 ### Added
@@ -14,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Hot-path performance optimizations (Phase 2 Waves 1–3, 15 optimizations)**: Optimized BER/v3 codec encoding & decoding, lock-free atomic `request_id` allocation and direct waiter dispatch in `RequestDispatcher`, `SharedUdpTransport` fan-out, `WalkStream` cursor handling, `SnmpResponder` lookup/encoding, and PyO3 FFI marshaling — yielding **+9.4%** sequential v2c GET (`37,442 req/s`), **+14.1%** concurrent 32×20 v2c GET (`159,766 req/s`), **+20.7%** shared 1-socket fleet polling (`147,176 req/s`), **+6.2%** 200-OID walk (`5.3 ms`), **+15.1%** 200-OID bulkwalk (`262.5 µs`), and **+3.6%** sequential v3 `authPriv` GET (`30,967 req/s`) over `v0.2.2`.
+- **Hot-path performance optimizations (Phase 2 Waves 1–3, 15 optimizations)**: Optimized BER/v3 codec encoding & decoding, lock-free atomic `request_id` allocation and direct waiter dispatch in `RequestDispatcher`, `SharedUdpTransport` fan-out, `WalkStream` cursor handling, `SnmpResponder` lookup/encoding, and PyO3 FFI marshaling — yielding **+9.4%** sequential v2c GET (37,442 req/s), **+14.1%** concurrent 32×20 v2c GET (159,766 req/s), **+20.7%** shared 1-socket fleet polling (147,176 req/s), **+6.2%** 200-OID walk (5.3 ms), **+15.1%** 200-OID bulkwalk (262.5 µs), and **+3.6%** sequential v3 `authPriv` GET (30,967 req/s) over `v0.2.2`.
 - **License metadata alignment**: Aligned `crates/trishul-snmp-py/{Cargo.toml,pyproject.toml}` license metadata to `MIT`, matching root `Cargo.toml` and `LICENSE`.
 
 ### Fixed

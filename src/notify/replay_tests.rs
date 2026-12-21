@@ -255,6 +255,47 @@ fn access_refreshes_engine_recency() {
 }
 
 #[test]
+fn rejected_packets_do_not_refresh_engine_recency() {
+    let fake = Arc::new(FakeClock::new());
+    let guard = V3ReplayGuard::with_engine_limit(fake.clone(), 150.0, 2, 2);
+    assert_eq!(
+        guard.check(ENGINE_A, 5, 100, USER, SALT_A),
+        V3ReceiveVerdict::Accept
+    );
+    assert_eq!(
+        guard.check(ENGINE_B, 5, 100, USER, SALT_B),
+        V3ReceiveVerdict::Accept
+    );
+    // Rejected packets for A (boots replay, outside window, duplicate salt)
+    // must NOT refresh A's LRU position.
+    assert_eq!(
+        guard.check(ENGINE_A, 4, 200, USER, b""),
+        V3ReceiveVerdict::EngineBootsReplay
+    );
+    assert_eq!(
+        guard.check(ENGINE_A, 5, 1000, USER, b""),
+        V3ReceiveVerdict::OutsideTimeWindow
+    );
+    assert_eq!(
+        guard.check(ENGINE_A, 5, 100, USER, SALT_A),
+        V3ReceiveVerdict::DuplicateSalt
+    );
+    // Inserting C must therefore evict A, leaving B tracked.
+    assert_eq!(
+        guard.check(ENGINE_C, 5, 100, USER, b""),
+        V3ReceiveVerdict::Accept
+    );
+    assert_eq!(
+        guard.check(ENGINE_B, 4, 200, USER, b""),
+        V3ReceiveVerdict::EngineBootsReplay
+    );
+    assert_eq!(
+        guard.check(ENGINE_A, 1, 10, USER, b""),
+        V3ReceiveVerdict::Accept
+    );
+}
+
+#[test]
 fn engine_tracking_compacts_tombstones_within_the_cap_plus_tombstone_bound() {
     // The amortized-O(1) claim, pinned as a compaction invariant (the task
     // explicitly does NOT require a time-budget test): a large sequence of

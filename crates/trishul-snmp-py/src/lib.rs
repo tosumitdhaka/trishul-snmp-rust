@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
@@ -584,7 +584,7 @@ const MAX_CACHED_POLLER_SESSIONS: usize = 4096;
 #[pyclass]
 struct SharedPoller {
     shared: Arc<SharedUdpTransport>,
-    sessions: Arc<tokio::sync::Mutex<CachedSessionMap>>,
+    sessions: Arc<RwLock<CachedSessionMap>>,
     timeout: Duration,
     retries: u32,
     max_concurrency: usize,
@@ -615,7 +615,7 @@ impl SharedPoller {
             .map_err(|e| map_snmp_error(Error::from(e)))?;
         Ok(Self {
             shared,
-            sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
             timeout: timeout_dur,
             retries,
             max_concurrency,
@@ -653,7 +653,9 @@ impl SharedPoller {
                             })?;
                             let key = (host.clone(), port, community.clone());
                             let cached = {
-                                let guard = sessions_ref.lock().await;
+                                let guard = sessions_ref
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.get(&key).cloned()
                             };
                             let (mgr, ephemeral) = if let Some(mgr) = cached {
@@ -665,16 +667,24 @@ impl SharedPoller {
                                     .with_retries(retries);
                                 let new_mgr =
                                     Arc::new(Manager::connect_v2c_shared(cfg, &shared_ref).await?);
-                                let mut guard = sessions_ref.lock().await;
-                                if let Some(existing) = guard.get(&key).cloned() {
-                                    drop(guard);
+                                let (existing_opt, is_ephemeral) = {
+                                    let mut guard = sessions_ref
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Some(existing) = guard.get(&key).cloned() {
+                                        (Some(existing), false)
+                                    } else if guard.len() < MAX_CACHED_POLLER_SESSIONS {
+                                        guard.insert(key, Arc::clone(&new_mgr));
+                                        (None, false)
+                                    } else {
+                                        (None, true)
+                                    }
+                                };
+                                if let Some(existing) = existing_opt {
                                     new_mgr.close().await;
                                     (existing, false)
-                                } else if guard.len() < MAX_CACHED_POLLER_SESSIONS {
-                                    guard.insert(key, Arc::clone(&new_mgr));
-                                    (new_mgr, false)
                                 } else {
-                                    (new_mgr, true)
+                                    (new_mgr, is_ephemeral)
                                 }
                             };
                             let res = mgr.get_one(oid).await;
@@ -707,7 +717,9 @@ impl SharedPoller {
         py.allow_threads(move || {
             runtime().block_on(async move {
                 let drained: Vec<Arc<Manager>> = {
-                    let mut guard = sessions.lock().await;
+                    let mut guard = sessions
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.drain().map(|(_, mgr)| mgr).collect()
                 };
                 for mgr in drained {
