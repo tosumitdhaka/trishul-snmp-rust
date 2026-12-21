@@ -87,7 +87,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bench-rs"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "tokio",
  "trishul-snmp",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "trishul-snmp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "cfb-mode",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "tsnmp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "trishul-snmp",
 ]
