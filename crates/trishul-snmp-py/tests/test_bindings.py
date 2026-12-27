@@ -101,8 +101,12 @@ def _encode_v2c_response(
 class _LoopbackV2cResponder:
     """Minimal in-process SNMPv2c responder supporting GET, GETNEXT, and GETBULK."""
 
-    def __init__(self, mib: dict[str, Any], community: bytes = b"public") -> None:
+    def __init__(
+        self, mib: dict[str, Any], community: bytes = b"public", *, batch_reply: str = "ok"
+    ) -> None:
         self._community = community
+        self._batch_reply = batch_reply
+        self.get_requests: list[tuple[str, ...]] = []
         self._sorted_oids = sorted(
             ((tuple(snmp.parse_oid(k)), k, v) for k, v in mib.items()),
             key=lambda item: item[0],
@@ -146,7 +150,14 @@ class _LoopbackV2cResponder:
             req_vbs = req["varbinds"]
             resp_vbs: list[tuple[str, Any]] = []
 
+            error_status = error_index = 0
             if pdu_type == "get":
+                self.get_requests.append(tuple(oid for oid, _ in req_vbs))
+                if len(req_vbs) > 1:
+                    if self._batch_reply == "genErr":
+                        error_status, error_index = 5, 1
+                    elif self._batch_reply == "short":
+                        req_vbs = req_vbs[:-1]
                 for oid_str, _ in req_vbs:
                     resp_vbs.append((oid_str, self._exact.get(oid_str, None)))
             elif pdu_type == "get_next":
@@ -164,7 +175,9 @@ class _LoopbackV2cResponder:
             else:
                 continue
 
-            packet = _encode_v2c_response(self._community, req_id, resp_vbs)
+            packet = _encode_v2c_response(
+                self._community, req_id, resp_vbs, error_status, error_index
+            )
             self._sock.sendto(packet, addr)
 
 
@@ -265,6 +278,19 @@ def test_v2c_client_get_get_many_walk_bulkwalk(v2c_responder: _LoopbackV2cRespon
         client.bulkwalk("1.3.6.1.4.1.99999.1", max_repetitions=0)
 
 
+def test_get_many_singleton_and_exception_values() -> None:
+    a, b = "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0"
+    responder = _LoopbackV2cResponder({a: "__NO_SUCH_OBJECT__", b: None})
+    responder.start()
+    try:
+        with snmp.V2cClient("127.0.0.1", port=responder.port, retries=0) as client:
+            assert client.get_many([a]) == [(a, snmp.NoSuchObject())]
+            assert client.get_many([b, a]) == [(b, None), (a, snmp.NoSuchObject())]
+    finally:
+        responder.close()
+    assert responder.get_requests == [(a,), (b, a)]
+
+
 def test_v2c_client_timeout() -> None:
     # Bind an idle UDP socket that never replies so we deterministically hit TimeoutError.
     blackhole = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -278,6 +304,63 @@ def test_v2c_client_timeout() -> None:
             client.get("1.3.6.1.2.1.1.1.0")
     finally:
         blackhole.close()
+
+
+def _queued_gets(sock: socket.socket) -> list[tuple[str, ...]]:
+    """Drain the silent loopback socket after the client has completed; no sleeps."""
+    sock.setblocking(False)
+    requests = []
+    while True:
+        try:
+            data, _ = sock.recvfrom(65535)
+        except BlockingIOError:
+            return requests
+        req = snmp.decode_v2c(data)
+        assert req["pdu_type"] == "get"
+        requests.append(tuple(oid for oid, _ in req["varbinds"]))
+
+
+def test_get_many_timeout_sends_only_the_original_batch() -> None:
+    oids = ("1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0", "1.3.6.1.2.1.1.5.0")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+        silent.bind(("127.0.0.1", 0))
+        with snmp.V2cClient(
+            "127.0.0.1", port=silent.getsockname()[1], timeout=0.1, retries=0
+        ) as client:
+            with pytest.raises(TimeoutError):
+                client.get_many(list(oids))
+        assert _queued_gets(silent) == [oids]
+
+
+def test_get_many_invalid_input_sends_no_packets() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+        silent.bind(("127.0.0.1", 0))
+        with snmp.V2cClient(
+            "127.0.0.1", port=silent.getsockname()[1], timeout=1.0, retries=0
+        ) as client:
+            with pytest.raises(ValueError):
+                client.get_many(["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0", "not-an-oid"])
+        assert _queued_gets(silent) == []
+
+
+@pytest.mark.parametrize("batch_reply", ["ok", "genErr", "short"])
+def test_get_many_response_fallback_preserves_order_and_duplicates(batch_reply: str) -> None:
+    a, b = "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0"
+    oids = (b, a, b)
+    responder = _LoopbackV2cResponder({a: b"alpha", b: 42}, batch_reply=batch_reply)
+    responder.start()
+    try:
+        with snmp.V2cClient(
+            "127.0.0.1", port=responder.port, timeout=1.0, retries=0
+        ) as client:
+            assert client.get_many([]) == []
+            assert client.get_many(list(oids)) == [(b, 42), (a, b"alpha"), (b, 42)]
+    finally:
+        responder.close()
+    assert responder.get_requests[0] == oids
+    # Concurrent singles can arrive in any order, but never lose/reorder results.
+    singles = [(oid,) for oid in oids] if batch_reply != "ok" else []
+    assert sorted(responder.get_requests[1:]) == sorted(singles)
 
 
 def test_shared_poller_multi_target() -> None:
