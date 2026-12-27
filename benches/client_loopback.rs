@@ -1,24 +1,19 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::task::JoinSet;
-use trishul_snmp::codec::message::SnmpVersion;
 use trishul_snmp::responder::{ObjectInput, ObjectValue, ResponderConfig, SnmpResponder};
-use trishul_snmp::security::SecurityModel;
-use trishul_snmp::security::community::CommunityModel;
-use trishul_snmp::session::SnmpSession;
-use trishul_snmp::time::SystemRng;
-use trishul_snmp::transport::dispatcher::RequestDispatcher;
-use trishul_snmp::transport::shared::SharedUdpTransport;
-use trishul_snmp::transport::udp::UdpTransport;
 use trishul_snmp::{Manager, Oid, SnmpValue, Target, V2cConfig, WalkOptions};
 
 #[cfg(feature = "v3")]
 use trishul_snmp::{
     AuthKey, AuthProtocol, PrivKey, PrivProtocol, UsmLocalEngine, UsmUser, V3Config,
 };
+
+#[path = "support/fleet.rs"]
+mod fleet;
+
+use fleet::{FleetDispatch, FleetFixture};
 
 fn make_200_subtree_objects() -> Vec<ObjectInput> {
     let mut objects = Vec::with_capacity(301);
@@ -45,163 +40,6 @@ fn make_200_subtree_objects() -> Vec<ObjectInput> {
         ));
     }
     objects
-}
-
-const FLEET_OID: &str = "1.3.6.1.2.1.1.3.0";
-const SECOND_OID: &str = "1.3.6.1.4.1.99999.1.1.0";
-
-#[derive(Clone, Copy)]
-enum FleetDispatch {
-    Generic,
-    Production,
-}
-
-async fn connect_fleet_target(
-    dispatch: FleetDispatch,
-    shared: &Arc<SharedUdpTransport>,
-    peer: SocketAddr,
-) -> Manager {
-    let timeout = Duration::from_secs(2);
-    match dispatch {
-        FleetDispatch::Generic => {
-            let transport: Arc<dyn UdpTransport> = Arc::new(shared.target(peer));
-            transport.open().await.unwrap();
-            let security = Arc::new(SecurityModel::Community(
-                CommunityModel::new(b"public".to_vec(), SnmpVersion::V2c).unwrap(),
-            ));
-            let dispatcher = RequestDispatcher::new(
-                Arc::clone(&transport),
-                Arc::clone(&security),
-                timeout,
-                0,
-                Arc::new(SystemRng),
-            )
-            .unwrap();
-            #[cfg(feature = "mib")]
-            let session = SnmpSession::from_parts(security, transport, dispatcher, None);
-            #[cfg(not(feature = "mib"))]
-            let session = SnmpSession::from_parts(security, transport, dispatcher);
-            Manager::from_session(session, SnmpVersion::V2c)
-        }
-        FleetDispatch::Production => Manager::connect_v2c_shared(
-            V2cConfig::new("127.0.0.1", "public")
-                .with_port(peer.port())
-                .with_timeout(timeout)
-                .with_retries(0),
-            shared,
-        )
-        .await
-        .unwrap(),
-    }
-}
-
-struct FleetTarget {
-    manager: Arc<Manager>,
-    request_oid: &'static str,
-    expected_oid: Oid,
-    expected_ticks: u32,
-}
-
-struct FleetFixture {
-    shared: Arc<SharedUdpTransport>,
-    targets: Vec<FleetTarget>,
-    responders: Vec<Arc<SnmpResponder>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-impl FleetFixture {
-    async fn new(dispatch: FleetDispatch, same_peer: bool) -> Self {
-        let shared = SharedUdpTransport::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-            .await
-            .unwrap();
-        let mut fixture = Self {
-            shared,
-            targets: Vec::new(),
-            responders: Vec::new(),
-            tasks: Vec::new(),
-        };
-        let responder_count = if same_peer { 1 } else { 16 };
-        for idx in 0..responder_count {
-            let mut requests = vec![(FLEET_OID, 100 + idx)];
-            if same_peer {
-                requests.push((SECOND_OID, 101));
-            }
-            let objects = requests
-                .iter()
-                .map(|(oid, ticks)| {
-                    (
-                        Target::Numeric(Oid::parse(oid).unwrap()),
-                        ObjectValue::Static(SnmpValue::TimeTicks(*ticks)),
-                    )
-                })
-                .collect();
-            let responder = Arc::new(
-                SnmpResponder::bind(ResponderConfig::in_memory("127.0.0.1", 0, objects))
-                    .await
-                    .unwrap(),
-            );
-            let peer = responder.local_addr();
-            let resp_clone = Arc::clone(&responder);
-            fixture.tasks.push(tokio::spawn(async move {
-                let _ = resp_clone.serve_forever().await;
-            }));
-            fixture.responders.push(responder);
-            for (request_oid, expected_ticks) in requests {
-                let manager = Arc::new(connect_fleet_target(dispatch, &fixture.shared, peer).await);
-                fixture.targets.push(FleetTarget {
-                    manager,
-                    request_oid,
-                    expected_oid: Oid::parse(request_oid).unwrap(),
-                    expected_ticks,
-                });
-            }
-        }
-        assert_eq!(fixture.shared.active_target_count(), fixture.targets.len());
-        fixture
-    }
-
-    /// Validate the entire batch, including on every measured iteration.
-    /// Both dispatch paths perform the identical request and validation work.
-    async fn round(&self) {
-        let mut set = JoinSet::new();
-        for (idx, target) in self.targets.iter().enumerate() {
-            let manager = Arc::clone(&target.manager);
-            let oid = target.request_oid;
-            set.spawn(async move { (idx, manager.get([oid]).await.unwrap()) });
-        }
-        let mut seen = 0u32;
-        while let Some(result) = set.join_next().await {
-            let (idx, response) = result.unwrap();
-            let bit = 1 << idx;
-            assert_eq!(seen & bit, 0, "duplicate fleet result");
-            seen |= bit;
-            let target = &self.targets[idx];
-            assert_eq!(response.error_status.as_raw(), 0);
-            assert_eq!(response.error_index, 0);
-            assert_eq!(response.varbinds.len(), 1);
-            let vb = &response.varbinds[0];
-            assert_eq!(vb.oid, target.expected_oid);
-            assert_eq!(vb.value, SnmpValue::TimeTicks(target.expected_ticks));
-            black_box(response);
-        }
-        assert_eq!(seen, (1u32 << self.targets.len()) - 1);
-    }
-
-    async fn close(self) {
-        assert_eq!(self.shared.dropped_datagrams(), 0);
-        for target in &self.targets {
-            target.manager.close().await;
-        }
-        assert_eq!(self.shared.active_target_count(), 0);
-        self.shared.close().await;
-        for responder in self.responders {
-            responder.close();
-        }
-        for task in self.tasks {
-            task.abort();
-            let _ = task.await;
-        }
-    }
 }
 
 fn bench_client_loopback(c: &mut Criterion) {
@@ -294,29 +132,31 @@ fn bench_client_loopback(c: &mut Criterion) {
     // 2. SharedUdpTransport: distinguish the generic control from production.
     // Both variants use a fresh shared socket; registering both on the same
     // socket would double the receive fan-out and invalidate the comparison.
-    let mut group = c.benchmark_group("client_loopback/v2c_fleet_16_shared_udp");
-    group.throughput(Throughput::Elements(16));
-    for (name, dispatch) in [
-        ("generic", FleetDispatch::Generic),
-        ("production", FleetDispatch::Production),
+    for (name, peers, same_peer, concurrency) in [
+        ("v2c_fleet_16_shared_udp", 16, false, 16),
+        ("shared_1_peer_c1", 1, false, 1),
+        ("shared_1_peer_c16", 1, false, 16),
+        ("shared_1_peer_c32", 1, false, 32),
+        ("shared_16_peers_c32", 16, false, 32),
+        ("shared_2_sessions_same_peer_c16", 1, true, 16),
+        ("shared_2_sessions_same_peer_c32", 1, true, 32),
     ] {
-        // Confirm two sessions on the same peer correctly correlate distinct
-        // OIDs, independently of the distinct-peer throughput measurement.
-        rt.block_on(async {
-            let same_peer = FleetFixture::new(dispatch, true).await;
-            same_peer.round().await;
-            same_peer.close().await;
-        });
-
-        let fixture = rt.block_on(FleetFixture::new(dispatch, false));
-        // One complete verified concurrent round before Criterion starts.
-        rt.block_on(fixture.round());
-        group.bench_function(name, |b| {
-            b.to_async(&rt).iter(|| fixture.round());
-        });
-        rt.block_on(fixture.close());
+        let mut group = c.benchmark_group(format!("client_loopback/{name}"));
+        group.throughput(Throughput::Elements(concurrency as u64));
+        for (arm, dispatch) in [
+            ("generic", FleetDispatch::Generic),
+            ("production", FleetDispatch::Production),
+        ] {
+            let fixture = rt.block_on(FleetFixture::new(dispatch, peers, same_peer));
+            rt.block_on(fixture.round::<false>(concurrency, &mut Vec::new()));
+            group.bench_function(arm, |b| {
+                b.to_async(&rt)
+                    .iter(|| async { fixture.round::<false>(concurrency, &mut Vec::new()).await });
+            });
+            rt.block_on(fixture.close());
+        }
+        group.finish();
     }
-    group.finish();
 
     // 3. v3 authPriv (SHA-256 + AES-128) warm GET & 200-OID bulkwalk
     #[cfg(feature = "v3")]

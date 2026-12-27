@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   matched-benchmarks:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/shared-dispatch-mib-prefix-24-25'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/shared-dispatch-mib-prefix-24-25' && github.event.pull_request.head.sha == 'bfc4ba9954b47e29e343e6420d43b03a77aac61f'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

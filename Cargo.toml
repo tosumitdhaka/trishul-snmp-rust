@@ -97,6 +97,10 @@ name = "client_loopback"
 harness = false
 
 [[bench]]
+name = "fleet_latency_measurement"
+harness = false
+
+[[bench]]
 name = "mib"
 harness = false
 required-features = ["mib"]
