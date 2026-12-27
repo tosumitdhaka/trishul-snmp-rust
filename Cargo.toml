@@ -105,6 +105,14 @@ required-features = ["mib"]
 name = "responder"
 harness = false
 
+[[bench]]
+name = "c34_latency"
+harness = false
+
+[[bench]]
+name = "c34_alloc"
+harness = false
+
 [dependencies]
 tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros"] }
 thiserror = "2"
