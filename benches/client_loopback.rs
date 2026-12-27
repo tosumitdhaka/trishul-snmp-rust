@@ -1,24 +1,19 @@
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::task::JoinSet;
-use trishul_snmp::codec::message::SnmpVersion;
 use trishul_snmp::responder::{ObjectInput, ObjectValue, ResponderConfig, SnmpResponder};
-use trishul_snmp::security::SecurityModel;
-use trishul_snmp::security::community::CommunityModel;
-use trishul_snmp::session::SnmpSession;
-use trishul_snmp::time::SystemRng;
-use trishul_snmp::transport::dispatcher::RequestDispatcher;
-use trishul_snmp::transport::shared::SharedUdpTransport;
-use trishul_snmp::transport::udp::UdpTransport;
 use trishul_snmp::{Manager, Oid, SnmpValue, Target, V2cConfig, WalkOptions};
 
 #[cfg(feature = "v3")]
 use trishul_snmp::{
     AuthKey, AuthProtocol, PrivKey, PrivProtocol, UsmLocalEngine, UsmUser, V3Config,
 };
+
+#[path = "support/fleet.rs"]
+mod fleet;
+
+use fleet::{FleetDispatch, FleetFixture};
 
 fn make_200_subtree_objects() -> Vec<ObjectInput> {
     let mut objects = Vec::with_capacity(301);
@@ -134,79 +129,33 @@ fn bench_client_loopback(c: &mut Criterion) {
     responder.close();
     task.abort();
 
-    // 2. SharedUdpTransport 16-target concurrent fleet polling over 1 socket
-    let (shared, fleet_managers, fleet_responders, fleet_tasks) = rt.block_on(async {
-        let shared = SharedUdpTransport::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-            .await
-            .unwrap();
-        let mut managers = Vec::with_capacity(16);
-        let mut responders = Vec::with_capacity(16);
-        let mut tasks = Vec::with_capacity(16);
-        let oid = Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap();
-
-        for idx in 0u32..16 {
-            let resp = Arc::new(
-                SnmpResponder::bind(ResponderConfig::in_memory(
-                    "127.0.0.1",
-                    0,
-                    vec![(
-                        Target::Numeric(oid.clone()),
-                        ObjectValue::Static(SnmpValue::TimeTicks(100 + idx)),
-                    )],
-                ))
-                .await
-                .unwrap(),
-            );
-            let peer = resp.local_addr();
-            let resp_clone = Arc::clone(&resp);
-            let t = tokio::spawn(async move {
-                let _ = resp_clone.serve_forever().await;
+    // 2. SharedUdpTransport: distinguish the generic control from production.
+    // Both variants use a fresh shared socket; registering both on the same
+    // socket would double the receive fan-out and invalidate the comparison.
+    for (name, peers, same_peer, concurrency) in [
+        ("v2c_fleet_16_shared_udp", 16, false, 16),
+        ("shared_1_peer_c1", 1, false, 1),
+        ("shared_1_peer_c16", 1, false, 16),
+        ("shared_1_peer_c32", 1, false, 32),
+        ("shared_16_peers_c32", 16, false, 32),
+        ("shared_2_sessions_same_peer_c16", 1, true, 16),
+        ("shared_2_sessions_same_peer_c32", 1, true, 32),
+    ] {
+        let mut group = c.benchmark_group(format!("client_loopback/{name}"));
+        group.throughput(Throughput::Elements(concurrency as u64));
+        for (arm, dispatch) in [
+            ("generic", FleetDispatch::Generic),
+            ("production", FleetDispatch::Production),
+        ] {
+            let fixture = rt.block_on(FleetFixture::new(dispatch, peers, same_peer));
+            rt.block_on(fixture.round::<false>(concurrency, &mut Vec::new()));
+            group.bench_function(arm, |b| {
+                b.to_async(&rt)
+                    .iter(|| async { fixture.round::<false>(concurrency, &mut Vec::new()).await });
             });
-            let target_transport: Arc<dyn UdpTransport> = Arc::new(shared.target(peer));
-            target_transport.open().await.unwrap();
-            let security = Arc::new(SecurityModel::Community(
-                CommunityModel::new(b"public".to_vec(), SnmpVersion::V2c).unwrap(),
-            ));
-            let dispatcher = RequestDispatcher::new(
-                Arc::clone(&target_transport),
-                Arc::clone(&security),
-                Duration::from_secs(2),
-                0,
-                Arc::new(SystemRng),
-            )
-            .unwrap();
-            #[cfg(feature = "mib")]
-            let session = SnmpSession::from_parts(security, target_transport, dispatcher, None);
-            #[cfg(not(feature = "mib"))]
-            let session = SnmpSession::from_parts(security, target_transport, dispatcher);
-            let mgr = Arc::new(Manager::from_session(session, SnmpVersion::V2c));
-            let _ = mgr.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap();
-            managers.push(mgr);
-            responders.push(resp);
-            tasks.push(t);
+            rt.block_on(fixture.close());
         }
-        (shared, managers, responders, tasks)
-    });
-
-    c.bench_function("client_loopback/v2c_fleet_16_shared_udp", |b| {
-        b.to_async(&rt).iter(|| async {
-            let mut set = JoinSet::new();
-            for mgr in &fleet_managers {
-                let mgr = Arc::clone(mgr);
-                set.spawn(async move { mgr.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap() });
-            }
-            while let Some(res) = set.join_next().await {
-                black_box(res.unwrap());
-            }
-        });
-    });
-
-    rt.block_on(shared.close());
-    for resp in fleet_responders {
-        resp.close();
-    }
-    for t in fleet_tasks {
-        t.abort();
+        group.finish();
     }
 
     // 3. v3 authPriv (SHA-256 + AES-128) warm GET & 200-OID bulkwalk
