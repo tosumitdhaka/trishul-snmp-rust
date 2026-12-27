@@ -189,10 +189,8 @@ async fn manager_get_many(manager: Arc<Manager>, oids: Vec<String>) -> Result<Ve
     // splitting inside `Manager::get`), falling back to bounded concurrent
     // single-OID requests only if the agent returns a non-zero error_status or
     // mismatched varbind count.
-    if let Ok(resp) = manager.get(oids.iter().map(String::as_str)).await
-        && resp.error_status == ErrorStatus::NoError
-        && resp.varbinds.len() == oids.len()
-    {
+    let resp = manager.get(oids.iter().map(String::as_str)).await?;
+    if resp.error_status == ErrorStatus::NoError && resp.varbinds.len() == oids.len() {
         return Ok(resp.varbinds);
     }
     let total = oids.len();

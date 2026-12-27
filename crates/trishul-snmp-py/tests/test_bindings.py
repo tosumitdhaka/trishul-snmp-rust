@@ -278,6 +278,19 @@ def test_v2c_client_get_get_many_walk_bulkwalk(v2c_responder: _LoopbackV2cRespon
         client.bulkwalk("1.3.6.1.4.1.99999.1", max_repetitions=0)
 
 
+def test_get_many_singleton_and_exception_values() -> None:
+    a, b = "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0"
+    responder = _LoopbackV2cResponder({a: "__NO_SUCH_OBJECT__", b: None})
+    responder.start()
+    try:
+        with snmp.V2cClient("127.0.0.1", port=responder.port, retries=0) as client:
+            assert client.get_many([a]) == [(a, snmp.NoSuchObject())]
+            assert client.get_many([b, a]) == [(b, None), (a, snmp.NoSuchObject())]
+    finally:
+        responder.close()
+    assert responder.get_requests == [(a,), (b, a)]
+
+
 def test_v2c_client_timeout() -> None:
     # Bind an idle UDP socket that never replies so we deterministically hit TimeoutError.
     blackhole = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
