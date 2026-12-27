@@ -328,4 +328,104 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "sampleScalar");
     }
+
+    fn registry_with_long_oids() -> RegistryInner {
+        let mut payload = test_base_module("LONG-MIB", &json!({}));
+        let ancestor = [1, 3, 6, 1, 4, 1, 99999, 1];
+        let descendant = [1, 3, 6, 1, 4, 1, 99999, 1, 7, 8, 9, 10];
+        let node = |arcs: &[u32]| {
+            json!({
+                "oid": Oid::from_arcs(arcs).unwrap().display(),
+                "class": "objecttype",
+                "object_type": "OBJECT-TYPE",
+                "nodetype": "column",
+                "syntax": "Integer32"
+            })
+        };
+        payload["objects"] = json!({
+            "ancestor": node(&ancestor),
+            "descendantA": node(&descendant),
+            "descendantB": node(&descendant)
+        });
+        for len in [13, 32, 128] {
+            let mut exact = vec![1, 3, 6, 1, 4, 1, 99999, 2, len as u32];
+            exact.resize(len, 7);
+            payload["objects"][format!("exact{len}")] = node(&exact);
+        }
+        let record = normalize_module_payload(&payload, Path::new("LONG-MIB.json")).unwrap();
+        let mut modules = BTreeMap::new();
+        modules.insert("LONG-MIB".to_string(), record);
+        RegistryInner::new(modules, BTreeMap::new())
+    }
+
+    #[test]
+    fn registry_long_oid_lookup_and_sidecar_precedence() {
+        let mut reg = registry_with_long_oids();
+        let ancestor = Oid::from_arcs(&[1, 3, 6, 1, 4, 1, 99999, 1]).unwrap();
+        let descendant = Oid::from_arcs(&[1, 3, 6, 1, 4, 1, 99999, 1, 7, 8, 9, 10]).unwrap();
+        let node_symbol = reg.lookup_oid(&descendant).unwrap().symbol;
+        let sidecar_symbol = if node_symbol == "descendantA" {
+            "descendantB"
+        } else {
+            "descendantA"
+        };
+        reg.oid_index.insert(
+            descendant.clone(),
+            OidIndexEntry {
+                module: "LONG-MIB".into(),
+                symbol: sidecar_symbol.into(),
+            },
+        );
+        let sidecar_exact = reg.lookup_oid(&descendant).unwrap();
+        assert_eq!(sidecar_exact.symbol, sidecar_symbol);
+        assert_eq!(sidecar_exact.matched_oid, descendant);
+        assert!(sidecar_exact.suffix.is_empty());
+
+        for len in [13, 14, 32, 128] {
+            let mut arcs = descendant.arcs().to_vec();
+            arcs.resize(len, 42);
+            let query = Oid::from_arcs(&arcs).unwrap();
+            let matched = reg.lookup_oid(&query).unwrap();
+            assert_eq!(matched.oid, query);
+            assert_eq!(matched.matched_oid, descendant);
+            assert_eq!(matched.module, "LONG-MIB");
+            assert_eq!(matched.symbol, sidecar_symbol);
+            assert_eq!(matched.suffix, arcs[descendant.arcs().len()..]);
+            assert_eq!(matched.class_name.as_deref(), Some("objecttype"));
+            assert_eq!(matched.object_type.as_deref(), Some("OBJECT-TYPE"));
+            assert_eq!(matched.nodetype.as_deref(), Some("column"));
+
+            arcs[6] = 99998;
+            let miss = Oid::from_arcs(&arcs).unwrap();
+            assert!(matches!(
+                reg.lookup_oid(&miss),
+                Err(TranslationError::UnknownOid(_))
+            ));
+        }
+
+        for len in [13, 32, 128] {
+            let mut arcs = vec![1, 3, 6, 1, 4, 1, 99999, 2, len as u32];
+            arcs.resize(len, 7);
+            let exact = Oid::from_arcs(&arcs).unwrap();
+            let matched = reg.lookup_oid(&exact).unwrap();
+            assert_eq!(matched.oid, exact);
+            assert_eq!(matched.matched_oid, exact);
+            assert_eq!(matched.symbol, format!("exact{len}"));
+            assert!(matched.suffix.is_empty());
+        }
+
+        // A dangling sidecar entry takes precedence over the same-key node
+        // index, so the lookup must fall back to the shorter ancestor.
+        reg.oid_index.get_mut(&descendant).unwrap().symbol = "missing".into();
+        let matched = reg.lookup_oid(&descendant).unwrap();
+        assert_eq!(matched.matched_oid, ancestor);
+        assert_eq!(matched.symbol, "ancestor");
+        assert_eq!(matched.suffix, descendant.arcs()[ancestor.arcs().len()..]);
+        let mut long = descendant.arcs().to_vec();
+        long.resize(128, 42);
+        let matched = reg.lookup_oid(&Oid::from_arcs(&long).unwrap()).unwrap();
+        assert_eq!(matched.matched_oid, ancestor);
+        assert_eq!(matched.symbol, "ancestor");
+        assert_eq!(matched.suffix, long[ancestor.arcs().len()..]);
+    }
 }

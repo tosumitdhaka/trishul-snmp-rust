@@ -3,6 +3,11 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use trishul_snmp::{Oid, SnmpValue, Target, VarBind, load_bundle};
 
+#[path = "support/mib_fixture.rs"]
+mod mib_fixture;
+
+use mib_fixture::{assert_case, build_synthetic_5k_bundle, lookup_cases};
+
 fn make_25_varbinds() -> Vec<VarBind> {
     let mut vbs = Vec::with_capacity(25);
     for i in 1u32..=25 {
@@ -27,49 +32,6 @@ fn make_25_varbinds() -> Vec<VarBind> {
     vbs
 }
 
-fn build_synthetic_5k_bundle() -> (trishul_snmp::MibBundle, PathBuf) {
-    let mut objects = serde_json::Map::with_capacity(5_000);
-    for i in 0u32..5_000 {
-        let name = format!("benchObj{i}");
-        let oid = format!("1.3.6.1.4.1.99999.{}.{}", i / 100 + 1, i % 100 + 1);
-        objects.insert(
-            name.clone(),
-            serde_json::json!({
-                "module": "BENCH-MIB",
-                "name": name,
-                "oid": oid,
-                "class": "objecttype",
-                "object_type": "OBJECT-TYPE",
-                "nodetype": "column",
-                "syntax": "Integer32",
-                "max_access": "read-only",
-                "status": "current",
-                "index": [],
-                "description": "",
-                "members": [],
-                "constraints": {}
-            }),
-        );
-    }
-    let payload = serde_json::json!({
-        "module": "BENCH-MIB",
-        "language": "SMIv2",
-        "generated_by": "trishul-smi",
-        "generated_at": "",
-        "schema_version": "1.1",
-        "producer_version": "0.6.2",
-        "imports": {},
-        "objects": objects,
-        "notifications": {},
-        "types": {},
-        "module_metadata": {}
-    });
-    let path = std::env::temp_dir().join(format!("trishul_bench_5k_{}.json", std::process::id()));
-    std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
-    let bundle = load_bundle(&path).unwrap();
-    (bundle, path)
-}
-
 fn bench_mib(c: &mut Criterion) {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/bundles");
     if fixture_dir.exists() {
@@ -87,16 +49,14 @@ fn bench_mib(c: &mut Criterion) {
     }
 
     let (bundle_5k, tmp_path) = build_synthetic_5k_bundle();
-    let exact_oid = Oid::from_arcs(&[1, 3, 6, 1, 4, 1, 99999, 25, 50]).unwrap();
-    let inst_oid = Oid::from_arcs(&[1, 3, 6, 1, 4, 1, 99999, 25, 50, 7, 11]).unwrap();
-
-    c.bench_function("mib/lookup_exact_5k", |b| {
-        b.iter(|| bundle_5k.lookup(black_box(&exact_oid)).unwrap())
-    });
-
-    c.bench_function("mib/lookup_prefix_5k", |b| {
-        b.iter(|| bundle_5k.lookup(black_box(&inst_oid)).unwrap())
-    });
+    for case in lookup_cases() {
+        // Ensure the new cases resolve to the same known symbol, or fail with
+        // the same UnknownOid result, before entering the timed loop.
+        assert_case(&bundle_5k, &case);
+        c.bench_function(&format!("mib/{}", case.name), |b| {
+            b.iter(|| black_box(bundle_5k.lookup(black_box(&case.oid))))
+        });
+    }
 
     let _ = std::fs::remove_file(&tmp_path);
 }

@@ -102,6 +102,11 @@ harness = false
 required-features = ["mib"]
 
 [[bench]]
+name = "mib_alloc_measurement"
+harness = false
+required-features = ["mib"]
+
+[[bench]]
 name = "responder"
 harness = false
 
