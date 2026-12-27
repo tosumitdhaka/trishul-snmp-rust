@@ -1,0 +1,139 @@
+name: Temporary matched C34 loopback measurements
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage-c34.yml'
+      - 'src/transport/shared.rs'
+      - 'src/transport/dispatcher.rs'
+      - 'src/session.rs'
+      - 'benches/c34_*.rs'
+      - 'benches/support/c34_*.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/measured-shared-polling-34-35-37'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      BASE: 35bd0edbfe62a49f4f6e17b118c218952e1127a3
+      CAND: ${{ github.event.pull_request.head.sha }}
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Verify identical harnesses, prebuild both revisions, record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CAND"
+          git merge-base --is-ancestor "$BASE" "$CAND"
+          git diff --exit-code "$BASE" "$CAND" -- Cargo.toml Cargo.lock benches fixtures
+          test "$(git diff --name-only "$BASE" "$CAND" -- src)" = "$(printf '%s\n' src/session.rs src/transport/dispatcher.rs src/transport/shared.rs)"
+          out="$RUNNER_TEMP/c34-evidence"
+          mkdir -p "$out"
+          git worktree add --detach "$RUNNER_TEMP/c34-base" "$BASE"
+          {
+            echo "baseline=$BASE candidate=$CAND"
+            rustc -Vv
+            cargo -V
+            uname -srmo
+            lscpu
+            for f in cpu.max memory.max; do if [[ -f /sys/fs/cgroup/$f ]]; then cat "/sys/fs/cgroup/$f"; fi; done
+            sha256sum Cargo.lock Cargo.toml benches/c34_*.rs benches/support/c34_*.rs benches/support/fleet.rs benches/client_loopback.rs
+          } | tee "$out/provenance.txt"
+          for rev in base candidate; do
+            if [[ $rev == base ]]; then cd "$RUNNER_TEMP/c34-base"; else cd "$GITHUB_WORKSPACE"; fi
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/c34-target-$rev"
+            sha256sum src/session.rs src/transport/{shared,dispatcher}.rs | tee "$out/$rev-source.txt"
+            cargo test --locked --release --all-features --lib transport::shared::tests -- --nocapture | tee "$out/$rev-shared-tests.txt"
+            cargo bench --locked --all-features --no-run --bench c34_latency --bench c34_alloc --bench client_loopback --message-format=json > "$RUNNER_TEMP/build-$rev.jsonl"
+            python3 - "$RUNNER_TEMP/build-$rev.jsonl" "$RUNNER_TEMP" "$rev" <<'PY'
+          import json,pathlib,sys
+          want={"client_loopback","c34_latency","c34_alloc"}
+          seen={}
+          for l in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              d=json.loads(l); t=d.get("target",{})
+              if d.get("reason")=="compiler-artifact" and t.get("name") in want and "bench" in t.get("kind",[]) and d.get("executable"):
+                  seen[t["name"]]=d["executable"]
+          assert set(seen)==want,seen
+          for k,v in seen.items(): (pathlib.Path(sys.argv[2]) / (sys.argv[3]+"-"+k+".path")).write_text(v)
+          PY
+            "$(cat "$RUNNER_TEMP/$rev-client_loopback.path")" --test 'client_loopback/(shared_|v2c_fleet_)' 2>&1 | tee "$out/$rev-B-smoke.txt"
+            test "$(grep -c '^Success$' "$out/$rev-B-smoke.txt")" -eq 14
+          done
+      - name: Six balanced paired repetitions per topology, separate timing and allocator passes
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/c34-evidence"
+          cpus="$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')"
+          export TOKIO_WORKER_THREADS="$(python3 -c 'import os; print(min(2,len(os.sched_getaffinity(0))))')"
+          echo "affinity=$cpus TOKIO_WORKER_THREADS=$TOKIO_WORKER_THREADS" | tee -a "$out/provenance.txt"
+          cases=("production 1 1 1 0" "production 16 1 16 0" "production 16 1 32 0" "generic 16 1 16 0" "generic 1 2 16 0" "production 1 2 16 0" "production 1 4 32 0" "production 1 1 16 1200" "production 1 2 16 1200" "production 1 4 32 1200" "production 1 4 16 64" "saturation 1 4 1 64" "saturation 1 4 1 4096")
+          for pair in {1..6}; do
+            revs=(base candidate); if ((pair % 2 == 0)); then revs=(candidate base); fi
+            for i in "${!cases[@]}"; do
+              read -r arm peers sessions concurrency payload <<< "${cases[(i+pair-1)%${#cases[@]}]}"
+              for rev in "${revs[@]}"; do
+                dir="$out/$arm-$peers-$sessions-$concurrency-$payload/$pair/$rev"
+                mkdir -p "$dir"
+                for prog in c34_latency c34_alloc; do
+                  /usr/bin/time -f '%M' -o "$dir/$prog-rss-kib" taskset -c "$cpus" "$(cat "$RUNNER_TEMP/$rev-$prog.path")" "$arm" "$peers" "$sessions" "$concurrency" "$payload" "$dir/$prog-ns.txt" > "$dir/$prog.csv"
+                done
+              done
+            done
+          done
+          python3 - "$out" <<'PY'
+          import math,pathlib,statistics,sys,csv
+          out=pathlib.Path(sys.argv[1]); rows=[]
+          for f in sorted(out.glob('*/*/*/c34_latency.csv')):
+              loc=f.parent
+              case,pair,rev=loc.relative_to(out).parts
+              row=next(csv.reader(f.open())); a=next(csv.reader((loc/'c34_alloc.csv').open()))
+              assert row[:6]==a[:6] and row[7]==a[7],(row,a)
+              assert list(map(int,row[8:]))==[0]*4 and int(a[8])>0
+              req,total,drops=map(int,row[5:8])
+              assert req==(2048 if row[0]=='saturation' else 8192)
+              assert drops==(req*3 if row[0]=='saturation' else 0)
+              ns=sorted(map(int,(loc/'c34_latency-ns.txt').read_text().splitlines()))
+              assert len(ns)==req and min(ns)>0
+              p=[ns[math.ceil(len(ns)*q)-1]/1000 for q in (.5,.95,.99)]
+              rss=int((loc/'c34_latency-rss-kib').read_text())
+              assert rss>0 and total>0
+              rows.append([case,int(pair),rev,req,drops,1e9*req/total,*p,rss,*[int(v)/req for v in a[8:]]])
+          assert len(rows)==13*6*2,len(rows)
+          cols=['case','pair','revision','validated','drops','ops_s','p50_us','p95_us','p99_us','peak_rss_kib','allocation_calls_op','allocation_bytes_op','realloc_calls_op','realloc_requested_bytes_op']
+          with (out/'per-process.csv').open('w',newline='') as f:
+              wr=csv.writer(f); wr.writerow(cols); wr.writerows(rows)
+          med=statistics.median; lines=['case | revision | valid_ops | drops | ops/s | p50_us | p95_us | p99_us | peak_rss_kib | allocs/op | alloc_bytes/op | reallocs/op | realloc_bytes/op']
+          for case in sorted({r[0] for r in rows}):
+              groups={}
+              for rev in ['base','candidate']:
+                  g=sorted([r for r in rows if r[0]==case and r[2]==rev],key=lambda r:r[1]);assert len(g)==6
+                  groups[rev]=g
+                  vals=[sum(r[i] for r in g) for i in (3,4)]+[med(r[i] for r in g) for i in range(5,14)]
+                  lines.append(' | '.join([case,rev]+[f'{v:.4f}' for v in vals]))
+              for ix in (5,8,9,10,11):
+                  ratios=[b[ix]/a[ix] for a,b in zip(groups['base'],groups['candidate'],strict=True) if a[ix]]
+                  if ratios: lines.append(f'  paired candidate/base {cols[ix]}: '+','.join(f'{v:.4f}' for v in ratios)+f' median={med(ratios):.4f}')
+          report='\n'.join(lines)+'\n';print(report);(out/'summary.txt').write_text(report)
+          PY
+      - name: Store complete raw sample evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: c34-matched-loopback
+          path: ${{ runner.temp }}/c34-evidence
+          retention-days: 30
+          if-no-files-found: error
