@@ -21,13 +21,9 @@ Or run a single suite:
 | `benches/responder.rs` | `cargo bench --all-features --bench responder` | 1,500-OID bulk load, `lookup_exact`, `lookup_next_many(25)`, loopback GET/GETBULK |
 | `benches/client_loopback.rs` | `cargo bench --all-features --bench client_loopback` | Sequential/concurrent v2c GET, 16-target generic and production shared-socket fleet polling, 200-OID `walk`/`bulkwalk`, v3 `authPriv` GET/`bulkwalk` |
 
-The shared-socket fleet group uses identical 16-peer loopback fixtures, zero
-retries and a two-second timeout for both paths. The historical
-`client_loopback/v2c_fleet_16_shared_udp` case was the generic dispatcher
-control; the new `generic` and `production` variants also validate every
-reply and report 16 GETs per batch, so older timings are not directly
-comparable. A separate two-session same-peer check validates response
-correlation before measuring either path. No external agent is contacted.
+The historical `client_loopback/v2c_fleet_16_shared_udp` case used the generic dispatcher. The new suite separately names the `generic` control and the `production` shared-manager arm. Both use local responders, identical concurrency, zero retries and a two-second timeout. It covers 1 or 16 peers, including two independent sessions polling the same peer. Every response is checked for the expected OID and value before and during timing; throughput counts successful GETs, not batches. Old figures are not directly comparable.
+
+See [measured GET/s, request latency, peak RSS and MIB allocations](../docs/benchmarks.md#shared-udp-polling-and-mib-prefix-lookup) for the matched fixtures, commands, limitations and results.
 
 ## 2. Cross-Language Harness (`benchmarks/`)
 
