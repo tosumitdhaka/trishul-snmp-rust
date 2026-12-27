@@ -1,4 +1,5 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 use trishul_snmp::codec::message::{SnmpMessage, SnmpVersion, decode_message, encode_message};
 use trishul_snmp::codec::pdu::{Pdu, StandardPduKind};
 use trishul_snmp::types::oid::Oid;
