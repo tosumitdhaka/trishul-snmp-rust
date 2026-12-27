@@ -82,6 +82,14 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked -j 1
       - run: cargo test --workspace --doc --all-features --locked
 
+      # Exercise the feature gate used by docs.rs, not just stable rustdoc.
+      - name: Install docs.rs regression toolchain
+        run: rustup toolchain install nightly-2026-12-21 --profile minimal
+      - name: Check docs.rs configuration
+        env:
+          RUSTDOCFLAGS: "--cfg docsrs -D warnings"
+        run: cargo +nightly-2026-12-21 doc --lib --no-deps --all-features --locked -j 1
+
   conformance:
     name: net-snmp Conformance
     runs-on: ubuntu-latest
