@@ -1,4 +1,4 @@
-//! SecurityModel enum and UnwrapOutcome
+//! SNMP security models ([`SecurityModel`]: community v1/v2c and v3 USM) and [`UnwrapOutcome`].
 
 pub mod community;
 #[cfg(feature = "v3")]
@@ -59,6 +59,18 @@ impl SecurityModel {
         }
     }
 
+    /// Wraps a PDU into a ready-to-send datagram, also returning the SNMPv3
+    /// `msgID` directly when using USM (avoiding a redundant BER re-decode).
+    pub(crate) fn wrap_pdu_with_msg_id(&self, pdu: &Pdu) -> Result<(Vec<u8>, Option<u32>), Error> {
+        match self {
+            SecurityModel::Community(model) => model.wrap_pdu(pdu).map(|b| (b, None)),
+            #[cfg(feature = "v3")]
+            SecurityModel::Usm(model) => model
+                .wrap_pdu_with_msg_id(pdu)
+                .map(|(b, mid)| (b, Some(mid))),
+        }
+    }
+
     /// Validates an inbound datagram and extracts the PDU, if any.
     pub fn unwrap_message(&self, data: &[u8]) -> UnwrapOutcome {
         match self {
@@ -97,6 +109,20 @@ impl SecurityModel {
             SecurityModel::Community(_) => None,
             #[cfg(feature = "v3")]
             SecurityModel::Usm(model) => model.take_recovery(),
+        }
+    }
+
+    /// Claims a pending engine-recovery report for a specific SNMPv3 `msg_id`
+    /// (community: never).
+    #[must_use]
+    pub(crate) fn take_recovery_for_msg_id(
+        &self,
+        #[cfg_attr(not(feature = "v3"), allow(unused_variables))] msg_id: u32,
+    ) -> Option<EngineReport> {
+        match self {
+            SecurityModel::Community(_) => None,
+            #[cfg(feature = "v3")]
+            SecurityModel::Usm(model) => model.take_recovery_for_msg_id(msg_id),
         }
     }
 

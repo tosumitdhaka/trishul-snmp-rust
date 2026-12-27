@@ -1,6 +1,6 @@
 //! Shared CLI argument plumbing: security parsing, secret-via-env resolution,
 //! notification varbind / value parsing, and version-specific flag validation
-//!. Every error message is the reference's exact string —
+//! Every error message is the reference's exact string —
 //! the CLI tests pin them.
 //!
 //! `--auth-key-env`/`--priv-key-env` name an environment variable at runtime;
@@ -77,8 +77,7 @@ pub enum CliSecurity {
     },
 }
 
-/// A validated listener security configuration
-///.
+/// A validated listener security configuration.
 #[derive(Clone)]
 pub enum ListenerCliSecurity {
     /// v1/v2c community listener; `None` allows every community.
@@ -140,8 +139,7 @@ impl std::fmt::Debug for ListenerCliSecurity {
     }
 }
 
-/// Builds the validated v1/v2c/v3 security configuration from CLI arguments
-///.
+/// Builds the validated v1/v2c/v3 security configuration from CLI arguments.
 #[cfg(test)]
 pub fn parse_cli_security(
     security: &SecurityArgs,
@@ -212,8 +210,7 @@ pub fn parse_cli_security_with_context_engine_id(
     }
 }
 
-/// Builds the validated listener security configuration
-///.
+/// Builds the validated listener security configuration.
 pub fn parse_listener_cli_security(
     snmp_version: &str,
     communities: &[String],
@@ -251,8 +248,7 @@ pub fn parse_listener_cli_security(
     }
 }
 
-/// Builds the optional v3 user for offline decode commands
-///.
+/// Builds the optional v3 user for offline decode commands.
 pub fn parse_decode_notification_user(
     snmp_version: &str,
     usm: &UsmArgs,
@@ -264,8 +260,7 @@ pub fn parse_decode_notification_user(
     Ok(None)
 }
 
-/// Validates SNMP-version-specific flag mixing for the trap command
-///.
+/// Validates SNMP-version-specific flag mixing for the trap command.
 pub fn validate_trap_version_flags(
     snmp_version: &str,
     notification: &Option<String>,
@@ -305,8 +300,7 @@ pub fn validate_trap_version_flags(
     Ok(())
 }
 
-/// Fails fast when an inform is requested over SNMPv1
-///.
+/// Fails fast when an inform is requested over SNMPv1.
 pub fn validate_inform_version(snmp_version: &str) -> Result<(), String> {
     if snmp_version == "1" {
         return Err("SNMPv1 has no inform operations — use trap".to_string());
@@ -314,8 +308,8 @@ pub fn validate_inform_version(snmp_version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parses repeated CLI notification varbind specifications
-///. Varbind OIDs are resolved eagerly
+/// Parses repeated CLI notification varbind specifications.
+/// Varbind OIDs are resolved eagerly
 /// to numeric targets so symbolic-resolution failures surface before the
 /// network connect, like the reference.
 pub fn parse_notification_varbinds(
@@ -328,8 +322,7 @@ pub fn parse_notification_varbinds(
         .collect()
 }
 
-/// Parses a single `OID=TYPE:VALUE` notification varbind specification
-///.
+/// Parses a single `OID=TYPE:VALUE` notification varbind specification.
 pub fn parse_notification_varbind(
     value: &str,
     bundle: Option<&MibBundle>,
@@ -399,8 +392,7 @@ pub fn parse_snmp_value(value: &str, bundle: Option<&MibBundle>) -> Result<SnmpV
     }
 }
 
-/// Resolves a numeric or symbolic OID target for CLI inputs
-///.
+/// Resolves a numeric or symbolic OID target for CLI inputs.
 pub fn resolve_oid_target(target: &str, bundle: Option<&MibBundle>) -> Result<Oid, String> {
     if target.contains("::") {
         let bundle = bundle.ok_or_else(|| format!("Symbolic OID requires --bundle: {target}"))?;
@@ -411,14 +403,16 @@ pub fn resolve_oid_target(target: &str, bundle: Option<&MibBundle>) -> Result<Oi
     }
 }
 
-/// Parses raw hex bytes while tolerating common separators
-///.
+/// Parses raw hex bytes while tolerating common separators.
 pub fn parse_hex_bytes(value: &str) -> Result<Vec<u8>, String> {
     let mut normalized = value.trim().to_string();
-    if let Some(rest) = normalized.strip_prefix("0x") {
+    if let Some(rest) = normalized
+        .strip_prefix("0x")
+        .or_else(|| normalized.strip_prefix("0X"))
+    {
         normalized = rest.to_string();
     }
-    for separator in [' ', '\n', '\t', ':', '-'] {
+    for separator in [' ', '\n', '\r', '\t', ':', '-'] {
         normalized = normalized.replace(separator, "");
     }
     if !normalized.is_ascii() {
@@ -488,8 +482,7 @@ fn parse_v3_user(usm: &UsmArgs) -> Result<UsmUser, String> {
     .map_err(|e| e.to_string())
 }
 
-/// The v1/v2c security parse with every v3-flag rejection
-///.
+/// The v1/v2c security parse with every v3-flag rejection.
 fn parse_community_cli_security(
     security: &SecurityArgs,
     context_name: &str,
@@ -545,8 +538,8 @@ fn reject_community_usm_flags(usm: &UsmArgs, version: &str) -> Result<(), String
     Ok(())
 }
 
-/// Resolves a secret from the inline flag or the named environment variable
-///. The user names the variable: `--auth-key-env
+/// Resolves a secret from the inline flag or the named environment variable.
+/// The user names the variable: `--auth-key-env
 /// TSNMP_AUTH` reads the passphrase from `$TSNMP_AUTH`.
 fn resolve_secret(
     inline: &Option<String>,

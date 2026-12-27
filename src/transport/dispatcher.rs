@@ -4,6 +4,7 @@ use crate::util::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use crate::codec::pdu::{Pdu, PduKind};
 use crate::error::{Error, ProtocolError, TransportError};
 use crate::security::{RawExchange, SecurityModel, UnwrapOutcome};
 use crate::time::Rng;
+use crate::transport::shared::SharedTargetTransport;
 use crate::transport::udp::{UdpClient, UdpTransport};
 
 /// Backoff policy applied between retry attempts in [`RequestDispatcher`].
@@ -156,11 +158,27 @@ type WaiterResult = Result<Pdu, Error>;
 type WaiterSlot = Arc<Mutex<Option<oneshot::Sender<WaiterResult>>>>;
 type RawSlot = Arc<Mutex<Option<oneshot::Sender<Result<Vec<u8>, Error>>>>>;
 
+enum WaiterEntry {
+    /// Zero-allocation fast path for v1/v2c requests (only keyed by `request_id`).
+    Direct {
+        token: u64,
+        tx: oneshot::Sender<WaiterResult>,
+    },
+    /// Shared dual-key slot for SNMPv3 requests (keyed by both `request_id` and `msg_id`).
+    Shared(WaiterSlot),
+}
+
+enum WaiterGuardKey {
+    Direct(u64),
+    Shared(WaiterSlot),
+}
+
 #[derive(Default)]
 struct DemuxState {
-    request_waiters: HashMap<i32, WaiterSlot>,
-    msg_id_waiters: HashMap<u32, WaiterSlot>,
+    request_waiters: HashMap<i32, WaiterEntry>,
+    msg_id_waiters: HashMap<u32, (i32, WaiterSlot)>,
     raw_waiters: HashMap<u32, RawSlot>,
+    next_waiter_token: u64,
     has_leader: bool,
 }
 
@@ -182,14 +200,48 @@ struct WaiterGuard<'a> {
     dispatcher: &'a RequestDispatcher,
     request_id: i32,
     msg_id: Option<u32>,
+    key: WaiterGuardKey,
+    disarmed: bool,
+}
+
+impl WaiterGuard<'_> {
+    #[inline]
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
         let mut demux = self.dispatcher.demux.lock_unpoisoned();
-        demux.request_waiters.remove(&self.request_id);
-        if let Some(mid) = self.msg_id {
-            demux.msg_id_waiters.remove(&mid);
+        match &self.key {
+            WaiterGuardKey::Direct(token) => {
+                if let Some(WaiterEntry::Direct {
+                    token: existing_token,
+                    ..
+                }) = demux.request_waiters.get(&self.request_id)
+                    && existing_token == token
+                {
+                    demux.request_waiters.remove(&self.request_id);
+                }
+            }
+            WaiterGuardKey::Shared(slot) => {
+                if let Some(WaiterEntry::Shared(existing)) =
+                    demux.request_waiters.get(&self.request_id)
+                    && Arc::ptr_eq(existing, slot)
+                {
+                    demux.request_waiters.remove(&self.request_id);
+                }
+                if let Some(mid) = self.msg_id
+                    && let Some((_, existing)) = demux.msg_id_waiters.get(&mid)
+                    && Arc::ptr_eq(existing, slot)
+                {
+                    demux.msg_id_waiters.remove(&mid);
+                }
+            }
         }
     }
 }
@@ -197,20 +249,34 @@ impl Drop for WaiterGuard<'_> {
 struct RawWaiterGuard<'a> {
     dispatcher: &'a RequestDispatcher,
     msg_id: u32,
+    slot: RawSlot,
 }
 
 impl Drop for RawWaiterGuard<'_> {
     fn drop(&mut self) {
         let mut demux = self.dispatcher.demux.lock_unpoisoned();
-        demux.raw_waiters.remove(&self.msg_id);
+        if let Some(existing) = demux.raw_waiters.get(&self.msg_id)
+            && Arc::ptr_eq(existing, &self.slot)
+        {
+            demux.raw_waiters.remove(&self.msg_id);
+            self.dispatcher
+                .raw_waiters_count
+                .fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
+fn deadline_from_now(timeout: Duration) -> Instant {
+    const MAX_FALLBACK_SECS: u64 = 10 * 365 * 24 * 3600;
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(MAX_FALLBACK_SECS))
+}
+
 #[cfg(feature = "v3")]
+#[inline]
 fn extract_v3_msg_id(data: &[u8]) -> Option<u32> {
-    crate::codec::v3::decode_v3_message(data)
-        .ok()
-        .and_then(|view| u32::try_from(view.msg_id).ok())
+    crate::codec::v3::peek_v3_msg_id(data)
 }
 
 #[cfg(not(feature = "v3"))]
@@ -230,10 +296,20 @@ fn is_v3_security(security: &SecurityModel) -> bool {
     }
 }
 
-fn deliver_waiter(slot: &WaiterSlot, result: WaiterResult) {
+fn deliver_waiter_slot(slot: &WaiterSlot, result: WaiterResult) {
     let tx = slot.lock_unpoisoned().take();
     if let Some(tx) = tx {
         let _ = tx.send(result);
+    }
+}
+
+#[inline]
+fn deliver_waiter_entry(entry: WaiterEntry, result: WaiterResult) {
+    match entry {
+        WaiterEntry::Direct { tx, .. } => {
+            let _ = tx.send(result);
+        }
+        WaiterEntry::Shared(slot) => deliver_waiter_slot(&slot, result),
     }
 }
 
@@ -260,6 +336,7 @@ fn check_response_pdu(result: WaiterResult) -> Result<Pdu, Error> {
 /// demultiplexing, and the retry/timeout loop.
 enum Transport {
     Udp(Arc<UdpClient>),
+    Shared(Arc<SharedTargetTransport>),
     Custom(Arc<dyn UdpTransport>),
 }
 
@@ -267,6 +344,7 @@ impl Transport {
     async fn send(&self, data: &[u8]) -> Result<(), TransportError> {
         match self {
             Self::Udp(client) => client.send_slice(data).await,
+            Self::Shared(client) => client.send_slice(data).await,
             Self::Custom(client) => client.send(data).await,
         }
     }
@@ -274,9 +352,42 @@ impl Transport {
     async fn receive(&self, timeout: Duration) -> Result<Vec<u8>, TransportError> {
         match self {
             Self::Udp(client) => client.receive_datagram(timeout).await,
+            Self::Shared(client) => client.receive_datagram(timeout).await,
             Self::Custom(client) => client.receive(timeout).await,
         }
     }
+
+    async fn receive_and_route(
+        &self,
+        timeout: Duration,
+        dispatcher: &RequestDispatcher,
+    ) -> Result<(), TransportError> {
+        match self {
+            Self::Udp(client) => {
+                client
+                    .receive_datagram_with(timeout, |slice| dispatcher.route_inbound(slice))
+                    .await
+            }
+            Self::Shared(client) => {
+                let data = client.receive_datagram(timeout).await?;
+                dispatcher.route_inbound(&data);
+                Ok(())
+            }
+            Self::Custom(client) => {
+                let data = client.receive(timeout).await?;
+                dispatcher.route_inbound(&data);
+                Ok(())
+            }
+        }
+    }
+}
+
+enum RequestIdPool {
+    /// Lock-free randomly seeded 31-bit monotonic counter used on production
+    /// UDP / SharedUDP transports (zero OS syscall and zero mutex per request).
+    Atomic(AtomicU32),
+    /// Rng-backed collision-checked set used on custom transports / test seams.
+    RngSet(Mutex<HashSet<i32>>),
 }
 
 pub struct RequestDispatcher {
@@ -285,8 +396,9 @@ pub struct RequestDispatcher {
     timeout: Duration,
     retries: u32,
     retry_policy: RetryPolicy,
-    issued: Mutex<HashSet<i32>>,
+    id_pool: RequestIdPool,
     demux: Mutex<DemuxState>,
+    raw_waiters_count: AtomicU32,
     leader_notify: Notify,
     rng: Arc<dyn Rng>,
 }
@@ -309,11 +421,18 @@ impl RequestDispatcher {
         retries: u32,
         rng: Arc<dyn Rng>,
     ) -> Result<Self, Error> {
-        Self::from_transport(Transport::Custom(client), security, timeout, retries, rng)
+        Self::from_transport(
+            Transport::Custom(client),
+            security,
+            timeout,
+            retries,
+            rng,
+            false,
+        )
     }
 
     /// Creates a dispatcher backed directly by a [`UdpClient`], avoiding
-    /// per-packet `Box::pin` and send buffer cloning.
+    /// per-packet `Box::pin`, send buffer cloning, and per-request RNG syscalls.
     pub(crate) fn new_udp(
         client: Arc<UdpClient>,
         security: Arc<SecurityModel>,
@@ -321,7 +440,33 @@ impl RequestDispatcher {
         retries: u32,
         rng: Arc<dyn Rng>,
     ) -> Result<Self, Error> {
-        Self::from_transport(Transport::Udp(client), security, timeout, retries, rng)
+        Self::from_transport(
+            Transport::Udp(client),
+            security,
+            timeout,
+            retries,
+            rng,
+            true,
+        )
+    }
+
+    /// Creates a dispatcher backed directly by a [`SharedTargetTransport`],
+    /// avoiding per-packet `Box::pin` and send buffer cloning.
+    pub(crate) fn new_shared(
+        client: Arc<SharedTargetTransport>,
+        security: Arc<SecurityModel>,
+        timeout: Duration,
+        retries: u32,
+        rng: Arc<dyn Rng>,
+    ) -> Result<Self, Error> {
+        Self::from_transport(
+            Transport::Shared(client),
+            security,
+            timeout,
+            retries,
+            rng,
+            true,
+        )
     }
 
     fn from_transport(
@@ -330,20 +475,30 @@ impl RequestDispatcher {
         timeout: Duration,
         retries: u32,
         rng: Arc<dyn Rng>,
+        use_atomic_ids: bool,
     ) -> Result<Self, Error> {
         if timeout.is_zero() {
             return Err(Error::InvalidInput(
                 "RequestDispatcher timeout must be greater than 0".to_string(),
             ));
         }
+        let id_pool = if use_atomic_ids {
+            let mut seed = [0u8; 4];
+            rng.fill_bytes(&mut seed);
+            let initial = (u32::from_be_bytes(seed) & REQUEST_ID_MASK).max(1);
+            RequestIdPool::Atomic(AtomicU32::new(initial))
+        } else {
+            RequestIdPool::RngSet(Mutex::new(HashSet::new()))
+        };
         Ok(Self {
             client,
             security,
             timeout,
             retries,
             retry_policy: RetryPolicy::default(),
-            issued: Mutex::new(HashSet::new()),
+            id_pool,
             demux: Mutex::new(DemuxState::default()),
+            raw_waiters_count: AtomicU32::new(0),
             leader_notify: Notify::new(),
             rng,
         })
@@ -365,32 +520,52 @@ impl RequestDispatcher {
     /// Currently reserved request ids (test/diagnostic surface).
     #[must_use]
     pub fn issued_request_ids(&self) -> Vec<i32> {
-        let mut ids: Vec<i32> = self.issued.lock_unpoisoned().iter().copied().collect();
+        let mut ids: Vec<i32> = match &self.id_pool {
+            RequestIdPool::Atomic(_) => self
+                .demux
+                .lock_unpoisoned()
+                .request_waiters
+                .keys()
+                .copied()
+                .collect(),
+            RequestIdPool::RngSet(issued) => issued.lock_unpoisoned().iter().copied().collect(),
+        };
         ids.sort_unstable();
         ids
     }
 
-    /// Generates a fresh request id: 31-bit positive `i32` (never zero),
-    /// Rng-backed, and collision-checked against the reserved set.
+    /// Generates a fresh request id: 31-bit positive `i32` (never zero).
     fn new_request_id(&self) -> Result<i32, Error> {
-        let mut issued = self.issued.lock_unpoisoned();
-        for _ in 0..MAX_REQUEST_ID_ATTEMPTS {
-            let mut buf = [0u8; 4];
-            self.rng.fill_bytes(&mut buf);
-            let id = (u32::from_be_bytes(buf) & REQUEST_ID_MASK) as i32;
-            if id > 0 && !issued.contains(&id) {
-                issued.insert(id);
-                return Ok(id);
+        match &self.id_pool {
+            RequestIdPool::Atomic(counter) => loop {
+                let id = (counter.fetch_add(1, Ordering::Relaxed) & REQUEST_ID_MASK) as i32;
+                if id > 0 {
+                    return Ok(id);
+                }
+            },
+            RequestIdPool::RngSet(issued) => {
+                let mut issued = issued.lock_unpoisoned();
+                for _ in 0..MAX_REQUEST_ID_ATTEMPTS {
+                    let mut buf = [0u8; 4];
+                    self.rng.fill_bytes(&mut buf);
+                    let id = (u32::from_be_bytes(buf) & REQUEST_ID_MASK) as i32;
+                    if id > 0 && !issued.contains(&id) {
+                        issued.insert(id);
+                        return Ok(id);
+                    }
+                }
+                Err(Error::Transport(TransportError::io(std::io::Error::other(
+                    "Unable to allocate unique SNMP request_id after 1024 attempts",
+                ))))
             }
         }
-        Err(Error::Transport(TransportError::io(std::io::Error::other(
-            "Unable to allocate unique SNMP request_id after 1024 attempts",
-        ))))
     }
 
     /// Releases a request id back to the pool (idempotent).
     pub fn release_request(&self, request_id: i32) {
-        self.issued.lock_unpoisoned().remove(&request_id);
+        if let RequestIdPool::RngSet(issued) = &self.id_pool {
+            issued.lock_unpoisoned().remove(&request_id);
+        }
     }
 
     /// Reserves an id, builds the PDU, and wraps it through the security model.
@@ -410,20 +585,13 @@ impl RequestDispatcher {
                 return Err(Error::Protocol(error));
             }
         };
-        match self.security.wrap_pdu(&pdu) {
-            Ok(encoded_message) => {
-                let msg_id = if is_v3_security(&self.security) {
-                    extract_v3_msg_id(&encoded_message)
-                } else {
-                    None
-                };
-                Ok(PreparedRequest {
-                    request_id,
-                    encoded_message,
-                    msg_id,
-                    pdu: Some(pdu),
-                })
-            }
+        match self.security.wrap_pdu_with_msg_id(&pdu) {
+            Ok((encoded_message, msg_id)) => Ok(PreparedRequest {
+                request_id,
+                encoded_message,
+                msg_id,
+                pdu: Some(pdu),
+            }),
             Err(error) => {
                 self.release_request(request_id);
                 Err(error)
@@ -446,24 +614,56 @@ impl RequestDispatcher {
         self.send_prepared_request_inner(&request).await
     }
 
+    /// Sends a prepared request, returning the original `Pdu` alongside any
+    /// error so `SnmpSession::exchange_with_recovery` can retry on
+    /// `EngineRecovery` without cloning `varbinds` on the happy path.
+    pub(crate) async fn send_prepared_request_recoverable(
+        &self,
+        request: PreparedRequest,
+    ) -> Result<Pdu, Box<(Error, Option<Pdu>)>> {
+        let _guard = IdGuard::new(self, request.request_id);
+        match self.send_prepared_request_inner(&request).await {
+            Ok(pdu) => Ok(pdu),
+            Err(err) => Err(Box::new((err, request.pdu))),
+        }
+    }
+
     fn register_waiter(
         &self,
         request_id: i32,
         msg_id: Option<u32>,
     ) -> (oneshot::Receiver<WaiterResult>, WaiterGuard<'_>) {
         let (tx, rx) = oneshot::channel();
-        let slot: WaiterSlot = Arc::new(Mutex::new(Some(tx)));
-        {
-            let mut demux = self.demux.lock_unpoisoned();
-            demux.request_waiters.insert(request_id, Arc::clone(&slot));
-            if let Some(mid) = msg_id {
-                demux.msg_id_waiters.insert(mid, Arc::clone(&slot));
+        let key = if let Some(mid) = msg_id {
+            let slot: WaiterSlot = Arc::new(Mutex::new(Some(tx)));
+            {
+                let mut demux = self.demux.lock_unpoisoned();
+                demux
+                    .request_waiters
+                    .insert(request_id, WaiterEntry::Shared(Arc::clone(&slot)));
+                demux
+                    .msg_id_waiters
+                    .insert(mid, (request_id, Arc::clone(&slot)));
             }
-        }
+            WaiterGuardKey::Shared(slot)
+        } else {
+            let token = {
+                let mut demux = self.demux.lock_unpoisoned();
+                demux.next_waiter_token = demux.next_waiter_token.wrapping_add(1);
+                let token = demux.next_waiter_token;
+                demux
+                    .request_waiters
+                    .insert(request_id, WaiterEntry::Direct { token, tx });
+                token
+            };
+            WaiterGuardKey::Direct(token)
+        };
         let guard = WaiterGuard {
             dispatcher: self,
             request_id,
             msg_id,
+            key,
+            disarmed: false,
         };
         (rx, guard)
     }
@@ -479,11 +679,14 @@ impl RequestDispatcher {
         let slot: RawSlot = Arc::new(Mutex::new(Some(tx)));
         {
             let mut demux = self.demux.lock_unpoisoned();
-            demux.raw_waiters.insert(mid, Arc::clone(&slot));
+            if demux.raw_waiters.insert(mid, Arc::clone(&slot)).is_none() {
+                self.raw_waiters_count.fetch_add(1, Ordering::Release);
+            }
         }
         let guard = RawWaiterGuard {
             dispatcher: self,
             msg_id: mid,
+            slot,
         };
         (rx, guard)
     }
@@ -508,8 +711,7 @@ impl RequestDispatcher {
                 && is_v3_security(&self.security)
                 && let Some(pdu) = &request.pdu
             {
-                let rewrapped = self.security.wrap_pdu(pdu)?;
-                let mid = extract_v3_msg_id(&rewrapped);
+                let (rewrapped, mid) = self.security.wrap_pdu_with_msg_id(pdu)?;
                 (Some(rewrapped), mid)
             } else {
                 (None, request.msg_id)
@@ -517,10 +719,13 @@ impl RequestDispatcher {
             let payload = encoded_owned.as_deref().unwrap_or(&request.encoded_message);
             // Register the waiter BEFORE sending so an already-active leader
             // task receiving an immediate reply can never drop our response.
-            let (mut rx, _waiter_guard) = self.register_waiter(request.request_id, msg_id);
+            let (mut rx, mut waiter_guard) = self.register_waiter(request.request_id, msg_id);
             self.client.send(payload).await.map_err(Error::Transport)?;
             match self.wait_on_registered_waiter(&mut rx).await {
-                Ok(pdu) => return Ok(pdu),
+                Ok(pdu) => {
+                    waiter_guard.disarm();
+                    return Ok(pdu);
+                }
                 Err(Error::Timeout { .. }) => {
                     crate::log::debug!(
                         request_id = request.request_id,
@@ -538,15 +743,19 @@ impl RequestDispatcher {
     /// Waits for a response matching `request_id`, releasing the id on exit.
     pub async fn receive_response(&self, request_id: i32) -> Result<Pdu, Error> {
         let _guard = IdGuard::new(self, request_id);
-        let (mut rx, _waiter_guard) = self.register_waiter(request_id, None);
-        self.wait_on_registered_waiter(&mut rx).await
+        let (mut rx, mut waiter_guard) = self.register_waiter(request_id, None);
+        let res = self.wait_on_registered_waiter(&mut rx).await;
+        if res.is_ok() {
+            waiter_guard.disarm();
+        }
+        res
     }
 
     async fn wait_on_registered_waiter(
         &self,
         rx: &mut oneshot::Receiver<WaiterResult>,
     ) -> Result<Pdu, Error> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = deadline_from_now(self.timeout);
 
         loop {
             if let Ok(result) = rx.try_recv() {
@@ -578,14 +787,12 @@ impl RequestDispatcher {
                         return Err(Error::Timeout { attempts: 1 });
                     }
                     let remaining = deadline - now;
-                    match self.client.receive(remaining).await {
+                    match self.client.receive_and_route(remaining, self).await {
                         Err(TransportError::Timeout) => {
                             return Err(Error::Timeout { attempts: 1 });
                         }
                         Err(other) => return Err(Error::Transport(other)),
-                        Ok(data) => {
-                            self.route_inbound(&data);
-                        }
+                        Ok(()) => {}
                     }
                 }
             } else {
@@ -613,11 +820,22 @@ impl RequestDispatcher {
     }
 
     fn route_inbound(&self, data: &[u8]) {
-        let inbound_msg_id = extract_v3_msg_id(data);
-        if let Some(mid) = inbound_msg_id {
+        let inbound_msg_id = if is_v3_security(&self.security) {
+            extract_v3_msg_id(data)
+        } else {
+            None
+        };
+        if let Some(mid) = inbound_msg_id
+            && self.raw_waiters_count.load(Ordering::Acquire) > 0
+        {
             let raw_slot = {
                 let mut demux = self.demux.lock_unpoisoned();
-                demux.raw_waiters.remove(&mid)
+                if let Some(slot) = demux.raw_waiters.remove(&mid) {
+                    self.raw_waiters_count.fetch_sub(1, Ordering::Release);
+                    Some(slot)
+                } else {
+                    None
+                }
             };
             if let Some(slot) = raw_slot {
                 deliver_raw(&slot, Ok(data.to_vec()));
@@ -628,12 +846,16 @@ impl RequestDispatcher {
         match self.security.unwrap_message(data) {
             UnwrapOutcome::Ok(pdu) => {
                 let request_id = pdu.request_id();
-                let slot = {
+                let entry = {
                     let mut demux = self.demux.lock_unpoisoned();
-                    demux.request_waiters.remove(&request_id)
+                    let entry = demux.request_waiters.remove(&request_id);
+                    if let Some(mid) = inbound_msg_id {
+                        demux.msg_id_waiters.remove(&mid);
+                    }
+                    entry
                 };
-                if let Some(slot) = slot {
-                    deliver_waiter(&slot, Ok(pdu));
+                if let Some(entry) = entry {
+                    deliver_waiter_entry(entry, Ok(pdu));
                 } else {
                     crate::log::debug!(
                         request_id,
@@ -662,7 +884,7 @@ impl RequestDispatcher {
                     "SNMPv3 inbound authentication failed"
                 );
                 if let Some(slot) = self.claim_error_waiter(inbound_msg_id) {
-                    deliver_waiter(&slot, Err(Error::Authentication));
+                    deliver_waiter_slot(&slot, Err(Error::Authentication));
                 }
             }
             UnwrapOutcome::EngineRecoveryPending => {
@@ -670,10 +892,14 @@ impl RequestDispatcher {
                     msg_id = ?inbound_msg_id,
                     "routing SNMPv3 engine time-window recovery report"
                 );
-                if let Some(report) = self.security.take_recovery()
-                    && let Some(slot) = self.claim_error_waiter(inbound_msg_id)
-                {
-                    deliver_waiter(&slot, Err(Error::EngineRecovery(report)));
+                if let Some(slot) = self.claim_error_waiter(inbound_msg_id) {
+                    let report = match inbound_msg_id {
+                        Some(mid) => self.security.take_recovery_for_msg_id(mid),
+                        None => self.security.take_recovery(),
+                    };
+                    if let Some(report) = report {
+                        deliver_waiter_slot(&slot, Err(Error::EngineRecovery(report)));
+                    }
                 }
             }
         }
@@ -682,7 +908,13 @@ impl RequestDispatcher {
     fn claim_error_waiter(&self, msg_id: Option<u32>) -> Option<WaiterSlot> {
         let mid = msg_id?;
         let mut demux = self.demux.lock_unpoisoned();
-        demux.msg_id_waiters.remove(&mid)
+        let (request_id, slot) = demux.msg_id_waiters.remove(&mid)?;
+        if let Some(WaiterEntry::Shared(existing)) = demux.request_waiters.get(&request_id)
+            && Arc::ptr_eq(existing, &slot)
+        {
+            demux.request_waiters.remove(&request_id);
+        }
+        Some(slot)
     }
 
     /// Sends a raw datagram and returns the first decoded response (or the
@@ -731,7 +963,7 @@ impl RequestDispatcher {
         mid: u32,
         rx: &mut oneshot::Receiver<Result<Vec<u8>, Error>>,
     ) -> Result<Vec<u8>, Error> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = deadline_from_now(self.timeout);
 
         loop {
             if let Ok(result) = rx.try_recv() {
@@ -1061,5 +1293,220 @@ mod tests {
         dispatcher.release_request(request.request_id);
         dispatcher.release_request(request.request_id);
         assert!(dispatcher.issued_request_ids().is_empty());
+    }
+
+    #[test]
+    fn deadline_from_now_saturates_for_duration_max() {
+        let now = Instant::now();
+        let deadline = deadline_from_now(Duration::MAX);
+        assert!(deadline > now);
+    }
+
+    #[test]
+    fn waiter_guard_drop_does_not_evict_replacement_waiter() {
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(crate::transport::udp::UdpClient::new(
+                "127.0.0.1".into(),
+                161,
+            )),
+            test_security(),
+            Duration::from_secs(1),
+            1,
+            Arc::new(DeterministicRng {
+                next: Mutex::new(1),
+            }),
+        )
+        .unwrap();
+
+        let (_rx1, guard1) = dispatcher.register_waiter(42, Some(99));
+        let (mut rx2, _guard2) = dispatcher.register_waiter(42, Some(99));
+        // Dropping the older guard must not remove the replacement waiter.
+        drop(guard1);
+
+        let slot = dispatcher
+            .demux
+            .lock_unpoisoned()
+            .request_waiters
+            .remove(&42)
+            .expect("replacement waiter must still be registered");
+        deliver_waiter_entry(slot, Ok(Pdu::response(42, 0, 0, Vec::new())));
+        assert_eq!(rx2.try_recv().unwrap().unwrap().request_id(), 42);
+    }
+
+    #[cfg(feature = "v3")]
+    #[test]
+    fn route_inbound_preserves_pending_recovery_when_no_waiter_matches() {
+        use crate::codec::pdu::StandardPduKind;
+        use crate::codec::v3::{UsmSecurityParameters, encode_scoped_pdu, encode_v3_message};
+        use crate::security::usm::{UsmModel, UsmUser};
+        use crate::time::{SystemClock, SystemRng};
+        use crate::types::oid::Oid;
+        use crate::types::value::SnmpValue;
+
+        let usm_model = UsmModel::new(
+            UsmUser::no_auth_no_priv("alice"),
+            Vec::new(),
+            None,
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        );
+        let engine_id = vec![0x80, 0x00, 0x1f, 0x88, 0x01, 0x02, 0x03, 0x04];
+        let security = Arc::new(SecurityModel::Usm(Box::new(usm_model)));
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(crate::transport::udp::UdpClient::new(
+                "127.0.0.1".into(),
+                161,
+            )),
+            Arc::clone(&security),
+            Duration::from_secs(1),
+            1,
+            Arc::new(DeterministicRng {
+                next: Mutex::new(1),
+            }),
+        )
+        .unwrap();
+
+        let report = Pdu::standard(
+            StandardPduKind::Report,
+            7,
+            vec![VarBind::new(
+                Oid::from_arcs(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0]).unwrap(),
+                SnmpValue::Counter32(1),
+            )],
+        );
+        let scoped = encode_scoped_pdu(&engine_id, b"", &report).unwrap();
+        let params = UsmSecurityParameters {
+            engine_id,
+            engine_boots: 2,
+            engine_time: 120,
+            username: b"alice".to_vec(),
+            auth_params: Vec::new(),
+            priv_params: Vec::new(),
+        };
+        let wire = encode_v3_message(777, 65507, 0, &params, &scoped).unwrap();
+
+        // No waiter registered: route_inbound must NOT consume pending_recovery.
+        dispatcher.route_inbound(&wire);
+        assert!(
+            security.take_recovery().is_some(),
+            "pending recovery report must not be silently consumed when no waiter matches"
+        );
+    }
+
+    #[test]
+    fn raw_waiters_count_tracks_register_drop_and_overwrite() {
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(crate::transport::udp::UdpClient::new(
+                "127.0.0.1".into(),
+                161,
+            )),
+            test_security(),
+            Duration::from_secs(1),
+            1,
+            Arc::new(DeterministicRng {
+                next: Mutex::new(1),
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 0);
+        let (_rx1, guard1) = dispatcher.register_raw_waiter(100);
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 1);
+        let (_rx2, guard2) = dispatcher.register_raw_waiter(100);
+        // Overwriting the same msg_id must not double-count.
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 1);
+        drop(guard1);
+        // Dropping the superseded guard must not decrement the active entry.
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 1);
+        drop(guard2);
+        assert_eq!(dispatcher.raw_waiters_count.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "v3")]
+    #[test]
+    fn concurrent_v3_engine_recovery_delivers_both_waiters_and_cleans_demux() {
+        use crate::codec::pdu::StandardPduKind;
+        use crate::codec::v3::{UsmSecurityParameters, encode_scoped_pdu, encode_v3_message};
+        use crate::security::usm::{UsmModel, UsmUser};
+        use crate::time::{SystemClock, SystemRng};
+        use crate::types::oid::Oid;
+        use crate::types::value::SnmpValue;
+
+        let usm_model = UsmModel::new(
+            UsmUser::no_auth_no_priv("alice"),
+            Vec::new(),
+            None,
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        );
+        let engine_id = vec![0x80, 0x00, 0x1f, 0x88, 0x01, 0x02, 0x03, 0x04];
+        let security = Arc::new(SecurityModel::Usm(Box::new(usm_model)));
+        let dispatcher = RequestDispatcher::new(
+            Arc::new(crate::transport::udp::UdpClient::new(
+                "127.0.0.1".into(),
+                161,
+            )),
+            Arc::clone(&security),
+            Duration::from_secs(1),
+            1,
+            Arc::new(DeterministicRng {
+                next: Mutex::new(1),
+            }),
+        )
+        .unwrap();
+
+        let make_report = |msg_id: i64, req_id: i32, engine_time: i64| {
+            let report = Pdu::standard(
+                StandardPduKind::Report,
+                req_id,
+                vec![VarBind::new(
+                    Oid::from_arcs(&[1, 3, 6, 1, 6, 3, 15, 1, 1, 2, 0]).unwrap(),
+                    SnmpValue::Counter32(1),
+                )],
+            );
+            let scoped = encode_scoped_pdu(&engine_id, b"", &report).unwrap();
+            let params = UsmSecurityParameters {
+                engine_id: engine_id.clone(),
+                engine_boots: 2,
+                engine_time,
+                username: b"alice".to_vec(),
+                auth_params: Vec::new(),
+                priv_params: Vec::new(),
+            };
+            encode_v3_message(msg_id, 65507, 0, &params, &scoped).unwrap()
+        };
+
+        let (mut rx_a, mut guard_a) = dispatcher.register_waiter(11, Some(101));
+        let (mut rx_b, mut guard_b) = dispatcher.register_waiter(12, Some(102));
+
+        // Simulate both unwrap_message calls completing before either waiter
+        // claims its recovery report.
+        assert_eq!(
+            security.unwrap_message(&make_report(101, 11, 120)),
+            UnwrapOutcome::EngineRecoveryPending
+        );
+        assert_eq!(
+            security.unwrap_message(&make_report(102, 12, 121)),
+            UnwrapOutcome::EngineRecoveryPending
+        );
+
+        dispatcher.route_inbound(&make_report(101, 11, 120));
+        dispatcher.route_inbound(&make_report(102, 12, 121));
+
+        assert!(matches!(
+            rx_a.try_recv().unwrap(),
+            Err(Error::EngineRecovery(r)) if r.engine_time == 120
+        ));
+        assert!(matches!(
+            rx_b.try_recv().unwrap(),
+            Err(Error::EngineRecovery(r)) if r.engine_time == 121
+        ));
+
+        // Neither request_waiters nor msg_id_waiters should retain entries.
+        guard_a.disarm();
+        guard_b.disarm();
+        let demux = dispatcher.demux.lock_unpoisoned();
+        assert!(demux.request_waiters.is_empty());
+        assert!(demux.msg_id_waiters.is_empty());
     }
 }

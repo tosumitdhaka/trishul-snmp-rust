@@ -81,6 +81,62 @@ impl BerWriter {
         Ok(())
     }
 
+    /// Writes a nested TLV in place, pre-reserving 1, 2, or 3 length bytes
+    /// based on `expected_body_len` so multi-varbind / bulk / v3 packets avoid
+    /// `copy_within` payload shifts.
+    #[inline]
+    pub(crate) fn write_tlv_with_hint<F>(
+        &mut self,
+        tag: u8,
+        expected_body_len: usize,
+        f: F,
+    ) -> Result<(), ProtocolError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), ProtocolError>,
+    {
+        if expected_body_len < 0x80 {
+            return self.write_tlv_with(tag, f);
+        }
+        let reserved = if expected_body_len < 0x100 { 2 } else { 3 };
+        self.buf.push(tag);
+        let len_start = self.buf.len();
+        self.buf.resize(len_start + reserved, 0);
+        let content_start = self.buf.len();
+        f(self)?;
+        let len = self.buf.len() - content_start;
+        let (len_buf, len_bytes) = encode_length_stack(len)?;
+        match len_bytes.cmp(&reserved) {
+            std::cmp::Ordering::Equal => {
+                self.buf[len_start..len_start + len_bytes].copy_from_slice(&len_buf[..len_bytes]);
+            }
+            std::cmp::Ordering::Less => {
+                let diff = reserved - len_bytes;
+                self.buf
+                    .copy_within(content_start..content_start + len, content_start - diff);
+                self.buf.truncate(content_start + len - diff);
+                self.buf[len_start..len_start + len_bytes].copy_from_slice(&len_buf[..len_bytes]);
+                if let Some(off) = self.tracked_offset.as_mut()
+                    && *off >= content_start
+                {
+                    *off -= diff;
+                }
+            }
+            std::cmp::Ordering::Greater => {
+                let extra = len_bytes - reserved;
+                self.buf.resize(self.buf.len() + extra, 0);
+                self.buf
+                    .copy_within(content_start..content_start + len, content_start + extra);
+                self.buf[len_start..len_start + len_bytes].copy_from_slice(&len_buf[..len_bytes]);
+                if let Some(off) = self.tracked_offset.as_mut()
+                    && *off >= content_start
+                {
+                    *off += extra;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(any(feature = "v3", test))]
     #[inline]
     pub(crate) fn mark_tracked_offset(&mut self) {

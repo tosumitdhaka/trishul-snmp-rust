@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use subtle::ConstantTimeEq;
 
-use crate::codec::message::{SnmpVersion, decode_message, encode_message_parts};
+use crate::codec::message::{SnmpVersion, decode_message_ref, encode_message_parts};
 use crate::codec::pdu::Pdu;
 use crate::error::Error;
 use crate::security::UnwrapOutcome;
@@ -190,17 +190,17 @@ impl CommunityModel {
 
     /// Validates an inbound datagram against this community and version.
     pub fn unwrap_message(&self, data: &[u8]) -> UnwrapOutcome {
-        let message = match decode_message(data) {
-            Ok(message) => message,
+        let (version, community, pdu) = match decode_message_ref(data) {
+            Ok(parts) => parts,
             Err(error) => return UnwrapOutcome::Malformed(error),
         };
-        if message.version != self.version {
+        if version != self.version {
             return UnwrapOutcome::NotForUs;
         }
-        if message.community.ct_eq(&self.community).unwrap_u8() != 1 {
+        if community.ct_eq(&self.community).unwrap_u8() != 1 {
             return UnwrapOutcome::NotForUs;
         }
-        UnwrapOutcome::Ok(message.pdu)
+        UnwrapOutcome::Ok(pdu)
     }
 }
 

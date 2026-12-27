@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::{Pdu, PduKind, response_error_status};
 use crate::error::{Error, ProtocolError, TransportError};
 #[cfg(feature = "mib")]
@@ -231,8 +232,11 @@ impl SnmpSession {
         )?
         .with_retry_policy(config.retry_policy);
         client.open().await.map_err(Error::Transport)?;
-        if !config.skip_prepare {
-            config.security.prepare(&dispatcher).await?;
+        if !config.skip_prepare
+            && let Err(err) = config.security.prepare(&dispatcher).await
+        {
+            let _ = client.close().await;
+            return Err(err);
         }
         Ok(Self {
             #[cfg(feature = "mib")]
@@ -250,9 +254,10 @@ impl SnmpSession {
         shared: &Arc<SharedUdpTransport>,
     ) -> Result<Self, Error> {
         let peer = resolve_matching_peer(&config.host, config.port, shared.local_addr()).await?;
-        let client: Arc<dyn UdpTransport> = Arc::new(shared.target(peer));
-        let dispatcher = RequestDispatcher::new(
-            Arc::clone(&client),
+        let shared_target = Arc::new(shared.target(peer));
+        let client: Arc<dyn UdpTransport> = shared_target.clone();
+        let dispatcher = RequestDispatcher::new_shared(
+            shared_target,
             Arc::clone(&config.security),
             config.timeout,
             config.retries,
@@ -260,8 +265,11 @@ impl SnmpSession {
         )?
         .with_retry_policy(config.retry_policy);
         client.open().await.map_err(Error::Transport)?;
-        if !config.skip_prepare {
-            config.security.prepare(&dispatcher).await?;
+        if !config.skip_prepare
+            && let Err(err) = config.security.prepare(&dispatcher).await
+        {
+            let _ = client.close().await;
+            return Err(err);
         }
         Ok(Self {
             #[cfg(feature = "mib")]
@@ -318,8 +326,10 @@ impl SnmpSession {
         self.security.rediscover_engine(&self.dispatcher).await
     }
 
-    /// Closes the session.
-    pub async fn close(&self) {}
+    /// Closes the session and releases its underlying transport resources.
+    pub async fn close(&self) {
+        let _ = self.client.close().await;
+    }
 
     /// Resolves a single target against the session's MIB bundle (if loaded).
     pub(crate) fn resolve_target(&self, target: &Target) -> Result<Oid, Error> {
@@ -386,19 +396,29 @@ impl SnmpSession {
         error_status: i32,
         error_index: i32,
     ) -> Result<Pdu, Error> {
+        if self.security.version() != SnmpVersion::V3 {
+            return self
+                .dispatcher
+                .send_pdu(kind, varbinds, error_status, error_index)
+                .await;
+        }
+        let prepared =
+            self.dispatcher
+                .prepare_request(kind, varbinds, error_status, error_index)?;
         match self
             .dispatcher
-            .send_pdu(kind, varbinds.clone(), error_status, error_index)
+            .send_prepared_request_recoverable(prepared)
             .await
+            .map_err(|boxed| *boxed)
         {
             Ok(pdu) => Ok(pdu),
-            Err(Error::EngineRecovery(_)) => {
+            Err((Error::EngineRecovery(_), Some(orig_pdu))) => {
                 crate::log::debug!(
                     "retrying SNMPv3 request once after engine time-window recovery"
                 );
                 match self
                     .dispatcher
-                    .send_pdu(kind, varbinds, error_status, error_index)
+                    .send_pdu(kind, orig_pdu.into_varbinds(), error_status, error_index)
                     .await
                 {
                     Ok(pdu) => Ok(pdu),
@@ -409,7 +429,7 @@ impl SnmpSession {
                     Err(other) => Err(other),
                 }
             }
-            Err(timeout @ Error::Timeout { .. }) => {
+            Err((timeout @ Error::Timeout { .. }, Some(orig_pdu))) => {
                 if self.security.take_recovery().is_none() {
                     return Err(timeout);
                 }
@@ -417,10 +437,10 @@ impl SnmpSession {
                     "retrying SNMPv3 request once after deferred engine time-window recovery"
                 );
                 self.dispatcher
-                    .send_pdu(kind, varbinds, error_status, error_index)
+                    .send_pdu(kind, orig_pdu.into_varbinds(), error_status, error_index)
                     .await
             }
-            Err(other) => Err(other),
+            Err((other, _)) => Err(other),
         }
     }
 }

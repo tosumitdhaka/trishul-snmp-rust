@@ -399,7 +399,8 @@ pub(crate) fn write_pdu(writer: &mut BerWriter, pdu: &Pdu) -> Result<(), Protoco
             varbinds,
         } => {
             let tag = PduKind::from(*kind).to_raw_tag();
-            writer.write_tlv_with(tag, |w| {
+            let expected_body = 16 + varbinds.len() * 26;
+            writer.write_tlv_with_hint(tag, expected_body, |w| {
                 write_signed_tlv(w, TAG_INTEGER, i64::from(*request_id))?;
                 write_signed_tlv(w, TAG_INTEGER, i64::from(*error_status))?;
                 write_signed_tlv(w, TAG_INTEGER, i64::from(*error_index))?;
@@ -411,7 +412,8 @@ pub(crate) fn write_pdu(writer: &mut BerWriter, pdu: &Pdu) -> Result<(), Protoco
 
 #[inline]
 fn write_varbinds(writer: &mut BerWriter, varbinds: &[VarBind]) -> Result<(), ProtocolError> {
-    writer.write_tlv_with(TAG_SEQUENCE, |w| {
+    let expected_body = varbinds.len() * 24;
+    writer.write_tlv_with_hint(TAG_SEQUENCE, expected_body, |w| {
         for vb in varbinds {
             w.write_tlv_with(TAG_SEQUENCE, |w| {
                 write_oid_tlv(w, &vb.oid)?;

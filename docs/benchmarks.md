@@ -6,6 +6,7 @@ This document records reproducible performance benchmarks for `trishul-snmp-rust
 2. **`v0.2.0` vs `v0.1.1`** (previous Rust release) — struct memory footprint, microbenchmark latency & heap allocations, and UDP loopback throughput.
 3. **`trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`** — microbenchmarks, walk/bulkwalk/responder/fleet/5k-MIB workloads, end-to-end UDP loopback throughput, and cold startup latency.
 4. **PyO3 Python Bindings (`trishul-snmp-rust`)** — calling `trishul-snmp-rust v0.2.0` directly from Python across real FFI (with GIL release during Tokio I/O and full Python object marshaling).
+5. **`v0.2.3` Hot-Path Optimization Delta** — measured loopback throughput and latency gains from Phase 2 Waves 1–3 optimizations over the `v0.2.2` baseline.
 
 ## Running the Criterion Suite
 
@@ -45,6 +46,21 @@ All five implementations were measured on the same Linux `x86_64` 2-vCPU host (`
 | **Cold startup / import** | 104.06 ms (**1.00×**) | 18.31 ms lazy (**5.68×**) / 84.78 ms `V2cManager` (**1.23×**) | 1.08 ms `version` (**96.35×**) / 1.16 ms `--help` (**89.71×**) | **0.99 ms** `version` (**105.11×**) / **1.01 ms** `--help` (**103.03×**) | 11.26 ms `import trishul_snmp_rust` (**9.24×**) |
 
 *\*Cross-process against the same external `SnmpResponder`. Against an in-process responder (see Section 4), PyO3 reaches **37,722 req/s** (p50 `25.5 µs`, **17.05×**) sequential and **98,134 req/s** (p50 `298.5 µs`, **43.19×**) concurrent.*
+
+---
+
+## 1a. `v0.2.3` Hot-Path Optimization Gains (vs `v0.2.2` Baseline)
+
+`v0.2.3` introduces 15 zero-regression optimizations across the BER/USM codec, `RequestDispatcher` (atomic request-ID allocation, direct waiter routing), `SharedUdpTransport` fan-out, `WalkStream`, `SnmpResponder`, and PyO3 marshaling. Same-host UDP loopback measurements (`v0.2.3` vs `v0.2.2`):
+
+| Workload | `v0.2.3` Measured | Gain vs `v0.2.2` |
+|---|---:|---:|
+| **Sequential v2c `GET`** | **37,442 req/s** | **+9.4%** |
+| **32 × 20 concurrent v2c `GET`** | **159,766 req/s** | **+14.1%** |
+| **Shared 1-socket multi-target fleet** | **147,176 req/s** | **+20.7%** |
+| **200-OID v2c `walk`** (`GetNext`) | **5.3 ms** | **+6.2%** |
+| **200-OID v2c `bulkwalk`** (`-Cr25`) | **262.5 µs** | **+15.1%** |
+| **Sequential v3 `authPriv` `GET`** | **30,967 req/s** | **+3.6%** |
 
 ---
 
@@ -129,24 +145,9 @@ Additional Rust Criterion baselines (`v0.2.0`):
 | `v3_authpriv_bulkwalk_200` | 443.2 µs |
 | `responder/lookup_next_many_25` | 654.8 ns |
 
-### End-to-End UDP Loopback Throughput (`127.0.0.1`)
+### End-to-End Loopback & Cold Startup
 
-| Workload | `pysnmp 7.1.32` | `trishul-snmp` Python `v0.7.2` | `trishul-snmp-rust v0.2.0` | Rust vs Py `trishul-snmp` | Rust vs `pysnmp` |
-|---|---:|---:|---:|---:|---:|
-| 500 sequential v2c GET | 2,212 req/s (226.0 ms, p50 449.6 µs) | 12,817 req/s (39.0 ms, p50 74.0 µs) | **42,447 req/s** (11.78 ms, p50 23.0 µs) | **3.31×** | **19.19×** |
-| 32 × 20 concurrent v2c GET (640 total, shared client) | 2,272 req/s (281.6 ms, p50 14,049.4 µs) | 14,398 req/s (44.5 ms, p50 2,202.7 µs) | **157,559 req/s** (4.06 ms, p50 185.8 µs) | **10.94×** | **69.35×** |
-
-### Cold Startup / CLI Overhead (Median Subprocess Wall Time)
-
-| Invocation | Median (ms) | vs Rust `tsnmp --help` |
-|---|---:|---:|
-| Rust `tsnmp version` (`v0.2.0` release binary) | **0.99 ms** | 1.0× |
-| Rust `tsnmp --help` (`v0.2.0` release binary) | **1.01 ms** | 1.0× |
-| Empty Python (`python3 -c "pass"`) | 9.33 ms | 9.3× slower |
-| Python `import trishul_snmp_rust` (PyO3 `v0.2.0`) | 11.26 ms | 11.1× slower |
-| Python `import trishul_snmp` (`v0.7.2` lazy) | 18.31 ms | 18.2× slower |
-| Python `from trishul_snmp import V2cManager` | 84.78 ms | 84.1× slower |
-| Python `import pysnmp.hlapi.v3arch.asyncio` (`7.1.32`) | 104.06 ms | 103.2× slower |
+See [Section 1](#1-5-way-apples-to-apples-pysnmp-7132--100-baseline) for the full 5-way end-to-end throughput (`42,447 req/s` seq / `157,559 req/s` concurrent — **3.31×** / **10.94×** vs pure Python `trishul-snmp` and **19.19×** / **69.35×** vs `pysnmp`) and cold startup comparison (`0.99 ms` `tsnmp version`, `9.33 ms` empty Python, `11.26 ms` `import trishul_snmp_rust` = `+1.93 ms` overhead, `18.31 ms` lazy `trishul_snmp`, `84.78 ms` `V2cManager`, `104.06 ms` `pysnmp`).
 
 ---
 

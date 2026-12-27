@@ -18,7 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let community = args.next().unwrap_or_else(|| "public".to_string());
     let bundle_path = args
         .next()
-        .unwrap_or_else(|| "fixtures/mib/minimal_bundle.json".to_string());
+        .unwrap_or_else(|| "fixtures/bundles/SNMPv2-MIB.json".to_string());
     let root: Target = args
         .next()
         .unwrap_or_else(|| "1.3.6.1.2.1.1".to_string())
