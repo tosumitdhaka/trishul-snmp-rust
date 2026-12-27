@@ -124,14 +124,13 @@ impl RegistryInner {
     /// exact match first (sidecar accelerator, then the node index), then
     /// longest-prefix match, then `UnknownOidError`.
     pub(crate) fn lookup_oid(&self, oid: &Oid) -> Result<OidMatch, TranslationError> {
-        if let Some(node) = self.lookup_exact(oid) {
+        let arcs = oid.arcs();
+        if let Some(node) = self.lookup_exact(arcs) {
             return Ok(Self::match_for_node(oid, node, Vec::new()));
         }
 
-        let arcs = oid.arcs();
         for prefix_len in (1..arcs.len()).rev() {
-            let prefix = Oid::from_arcs_unchecked(&arcs[..prefix_len]);
-            if let Some(node) = self.lookup_exact(&prefix) {
+            if let Some(node) = self.lookup_exact(&arcs[..prefix_len]) {
                 let suffix = arcs[prefix_len..].to_vec();
                 return Ok(Self::match_for_node(oid, node, suffix));
             }
@@ -250,12 +249,12 @@ impl RegistryInner {
     }
 
     /// Exact lookup through the sidecar accelerator first, then the node index.
-    fn lookup_exact(&self, oid: &Oid) -> Option<&MibNode> {
-        if let Some(entry) = self.oid_index.get(oid) {
+    fn lookup_exact(&self, arcs: &[u32]) -> Option<&MibNode> {
+        if let Some(entry) = self.oid_index.get(arcs) {
             return self.resolve_node(&entry.module, &entry.symbol);
         }
         self.node_oids
-            .get(oid)
+            .get(arcs)
             .and_then(|(module, symbol)| self.resolve_node(module, symbol))
     }
 
