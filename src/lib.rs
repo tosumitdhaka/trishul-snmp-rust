@@ -97,7 +97,7 @@
 //! assert_eq!(oid!(1, 3, 6, 1).to_string(), "1.3.6.1");
 //! ```
 
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
 /// Crate version, mirrored from Cargo.toml.
