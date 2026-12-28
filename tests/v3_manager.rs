@@ -545,3 +545,82 @@ async fn manager_connect_v3_shared_multiplexes_two_v3_agents() {
     agent_a.stop();
     agent_b.stop();
 }
+
+#[tokio::test]
+async fn shared_peer_v3_discovery_and_authenticated_gets_keep_payloads_independent() {
+    use trishul_snmp::SharedUdpTransport;
+    use trishul_snmp::transport::udp::UdpTransport;
+
+    let u = user("fanoutv3", AuthProtocol::Sha256);
+    let (agent, port) = v3_agent(&u).await;
+    let shared = SharedUdpTransport::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let peer = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let observer = shared.target(peer);
+    observer.open().await.unwrap();
+
+    // No engine cache: both specialized registrations must perform discovery.
+    let a = Manager::connect_v3_shared(v3_config(port, u.clone()), &shared)
+        .await
+        .unwrap();
+    let b = Manager::connect_v3_shared(v3_config(port, u), &shared)
+        .await
+        .unwrap();
+    assert_eq!(shared.active_target_count(), 3);
+    let captured = agent.received();
+    assert_eq!(captured.len(), 2);
+    for raw in captured {
+        assert!(
+            decode_v3_message(&raw)
+                .unwrap()
+                .usm_params
+                .engine_id
+                .is_empty()
+        );
+    }
+
+    let (first, second) = tokio::join!(
+        a.get(["1.3.6.1.2.1.1.1.0"]),
+        b.get(["1.3.6.1.2.1.1.3.0"])
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    for response in [&first, &second] {
+        assert_eq!(response.error_status, ErrorStatus::NoError);
+        assert_eq!(response.error_index, 0);
+        assert_eq!(response.varbinds.len(), 1);
+    }
+    assert_eq!(
+        first.varbinds[0].oid,
+        common::oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0])
+    );
+    assert_eq!(
+        first.varbinds[0].value,
+        SnmpValue::OctetString(b"v3 agent".to_vec())
+    );
+    assert_eq!(
+        second.varbinds[0].oid,
+        common::oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0])
+    );
+    assert_eq!(second.varbinds[0].value, SnmpValue::TimeTicks(12345));
+
+    // The public raw-Vec subscriber received its own copies of both discovery
+    // reports and both responses, even though both managers shared its peer.
+    assert_eq!(agent.received().len(), 4);
+    for _ in 0..4 {
+        let mut raw = observer.receive(Duration::from_millis(300)).await.unwrap();
+        assert_eq!(
+            decode_v3_message(&raw).unwrap().usm_params.engine_id,
+            ENGINE_ID
+        );
+        raw.fill(0);
+    }
+    assert_eq!(shared.dropped_datagrams(), 0);
+    a.close().await;
+    b.close().await;
+    observer.close().await.unwrap();
+    assert_eq!(shared.active_target_count(), 0);
+    shared.close().await;
+    agent.stop();
+}
