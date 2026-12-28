@@ -116,7 +116,17 @@ fn duration_from_secs(secs: f64) -> PyResult<Duration> {
     Duration::try_from_secs_f64(secs).map_err(|_| PyValueError::new_err("timeout is out of range"))
 }
 
-fn snmp_value_to_py(py: Python<'_>, val: &SnmpValue) -> PyResult<PyObject> {
+fn text_to_py(py: Python<'_>, buf: &mut String, value: impl std::fmt::Display) -> PyObject {
+    buf.clear();
+    write!(buf, "{value}").expect("writing to a String cannot fail");
+    PyString::new(py, buf).into_any().unbind()
+}
+
+fn snmp_value_to_py(
+    py: Python<'_>,
+    val: &SnmpValue,
+    scratch: Option<&mut String>,
+) -> PyResult<PyObject> {
     Ok(match val {
         SnmpValue::Integer(v) => v.into_pyobject(py)?.into_any().unbind(),
         SnmpValue::OctetString(b) | SnmpValue::Opaque(b) => PyBytes::new(py, b).into_any().unbind(),
@@ -124,8 +134,14 @@ fn snmp_value_to_py(py: Python<'_>, val: &SnmpValue) -> PyResult<PyObject> {
         SnmpValue::NoSuchObject => Py::new(py, NoSuchObject)?.into_any(),
         SnmpValue::NoSuchInstance => Py::new(py, NoSuchInstance)?.into_any(),
         SnmpValue::EndOfMibView => Py::new(py, EndOfMibView)?.into_any(),
-        SnmpValue::ObjectIdentifier(oid) => oid.display().into_pyobject(py)?.into_any().unbind(),
-        SnmpValue::IpAddress(ip) => ip.to_string().into_pyobject(py)?.into_any().unbind(),
+        SnmpValue::ObjectIdentifier(oid) => match scratch {
+            Some(buf) => text_to_py(py, buf, oid),
+            None => oid.display().into_pyobject(py)?.into_any().unbind(),
+        },
+        SnmpValue::IpAddress(ip) => match scratch {
+            Some(buf) => text_to_py(py, buf, ip),
+            None => ip.to_string().into_pyobject(py)?.into_any().unbind(),
+        },
         SnmpValue::Counter32(v) | SnmpValue::Gauge32(v) | SnmpValue::TimeTicks(v) => {
             v.into_pyobject(py)?.into_any().unbind()
         }
@@ -134,7 +150,7 @@ fn snmp_value_to_py(py: Python<'_>, val: &SnmpValue) -> PyResult<PyObject> {
 }
 
 fn varbind_to_py(py: Python<'_>, vb: &VarBind) -> PyResult<(String, PyObject)> {
-    Ok((vb.oid.display(), snmp_value_to_py(py, &vb.value)?))
+    Ok((vb.oid.display(), snmp_value_to_py(py, &vb.value, None)?))
 }
 
 fn varbinds_to_py(py: Python<'_>, vbs: &[VarBind]) -> PyResult<Py<PyList>> {
@@ -144,7 +160,8 @@ fn varbinds_to_py(py: Python<'_>, vbs: &[VarBind]) -> PyResult<Py<PyList>> {
         oid_buf.clear();
         let _ = write!(&mut oid_buf, "{}", vb.oid);
         let py_oid = PyString::new(py, &oid_buf).into_any();
-        let py_val = snmp_value_to_py(py, &vb.value)?.into_bound(py);
+        // PyString now owns the name, so the same scratch can format the value.
+        let py_val = snmp_value_to_py(py, &vb.value, Some(&mut oid_buf))?.into_bound(py);
         items.push(PyTuple::new(py, [py_oid, py_val])?);
     }
     Ok(PyList::new(py, items)?.unbind())
