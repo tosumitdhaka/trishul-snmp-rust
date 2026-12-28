@@ -369,9 +369,9 @@ impl Transport {
                     .await
             }
             Self::Shared(client) => {
-                let data = client.receive_datagram(timeout).await?;
-                dispatcher.route_inbound(&data);
-                Ok(())
+                client
+                    .receive_datagram_with(timeout, |slice| dispatcher.route_inbound(slice))
+                    .await
             }
             Self::Custom(client) => {
                 let data = client.receive(timeout).await?;

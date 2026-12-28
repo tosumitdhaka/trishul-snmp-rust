@@ -24,11 +24,24 @@ use crate::transport::udp::{
 
 const DEFAULT_TARGET_CHANNEL_CAPACITY: usize = 256;
 
-/// Single unconnected UDP socket multiplexing traffic to/from many targets by
-/// peer [`SocketAddr`].
-type TargetSenders = Vec<(u64, mpsc::Sender<Vec<u8>>)>;
+// Owned delivery keeps the public Vec-returning transport and the common
+// single-subscriber case to one payload copy. Only specialized dispatchers
+// registered on the same peer can borrow the shared allocation.
+enum Inbound {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+struct TargetSender {
+    id: u64,
+    can_borrow: bool,
+    tx: mpsc::Sender<Inbound>,
+}
+
+type TargetSenders = Vec<TargetSender>;
 type TargetMap = HashMap<SocketAddr, TargetSenders>;
 
+/// Single socket multiplexing traffic to and from targets by peer address.
 pub struct SharedUdpTransport {
     socket: Arc<UdpSocket>,
     targets: Arc<RwLock<TargetMap>>,
@@ -77,11 +90,21 @@ impl SharedUdpTransport {
                                 .read()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if let Some(senders) = map.get(&peer) {
-                                for (id, tx) in senders {
-                                    match tx.try_send(buf[..n].to_vec()) {
-                                        Ok(()) => {}
+                                let mut payload: Option<Arc<[u8]>> = None;
+                                for target in senders {
+                                    match target.tx.try_reserve() {
+                                        Ok(slot) => {
+                                            let data = if target.can_borrow && senders.len() > 1 {
+                                                let shared = payload
+                                                    .get_or_insert_with(|| Arc::from(&buf[..n]));
+                                                Inbound::Shared(Arc::clone(shared))
+                                            } else {
+                                                Inbound::Owned(buf[..n].to_vec())
+                                            };
+                                            slot.send(data);
+                                        }
                                         Err(mpsc::error::TrySendError::Closed(_)) => {
-                                            closed_ids.push(*id);
+                                            closed_ids.push(target.id);
                                         }
                                         Err(mpsc::error::TrySendError::Full(_)) => {
                                             let total =
@@ -101,7 +124,7 @@ impl SharedUdpTransport {
                                 .write()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if let Some(entry) = map.get_mut(&peer) {
-                                entry.retain(|(id, _)| !closed_ids.contains(id));
+                                entry.retain(|target| !closed_ids.contains(&target.id));
                                 if entry.is_empty() {
                                     map.remove(&peer);
                                 }
@@ -154,7 +177,17 @@ impl SharedUdpTransport {
     /// `SnmpSession::from_parts`.
     #[must_use]
     pub fn target(self: &Arc<Self>, peer: SocketAddr) -> SharedTargetTransport {
+        self.make_target(peer, false)
+    }
+
+    /// The specialized dispatcher consumes borrowed bytes on normal delivery.
+    pub(crate) fn dispatch_target(self: &Arc<Self>, peer: SocketAddr) -> SharedTargetTransport {
+        self.make_target(peer, true)
+    }
+
+    fn make_target(self: &Arc<Self>, peer: SocketAddr, can_borrow: bool) -> SharedTargetTransport {
         SharedTargetTransport {
+            can_borrow,
             shared: Arc::clone(self),
             peer,
             registration_id: AtomicU64::new(0),
@@ -186,7 +219,8 @@ pub struct SharedTargetTransport {
     shared: Arc<SharedUdpTransport>,
     peer: SocketAddr,
     registration_id: AtomicU64,
-    rx: tokio::sync::Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    can_borrow: bool,
+    rx: tokio::sync::Mutex<Option<mpsc::Receiver<Inbound>>>,
 }
 
 impl SharedTargetTransport {
@@ -206,11 +240,32 @@ impl SharedTargetTransport {
         Ok(())
     }
 
-    /// Receives a datagram directly from this target's channel without boxing.
+    /// Raw discovery and public consumers retain owned, independently mutable data.
     pub(crate) async fn receive_datagram(
         &self,
         timeout: Duration,
     ) -> Result<Vec<u8>, TransportError> {
+        Ok(match self.receive_inbound(timeout).await? {
+            Inbound::Owned(data) => data,
+            Inbound::Shared(data) => data.to_vec(),
+        })
+    }
+
+    pub(crate) async fn receive_datagram_with<F, R>(
+        &self,
+        timeout: Duration,
+        f: F,
+    ) -> Result<R, TransportError>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        Ok(match self.receive_inbound(timeout).await? {
+            Inbound::Owned(data) => f(&data),
+            Inbound::Shared(data) => f(&data),
+        })
+    }
+
+    async fn receive_inbound(&self, timeout: Duration) -> Result<Inbound, TransportError> {
         let mut rx_guard = self.rx.lock().await;
         let rx = rx_guard.as_mut().ok_or_else(|| {
             TransportError::io(std::io::Error::new(
@@ -239,7 +294,7 @@ impl SharedTargetTransport {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&self.peer) {
-            entry.retain(|(entry_id, _)| *entry_id != id);
+            entry.retain(|target| target.id != id);
             if entry.is_empty() {
                 map.remove(&self.peer);
             }
@@ -268,7 +323,11 @@ impl UdpTransport for SharedTargetTransport {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(self.peer)
                 .or_default()
-                .push((id, tx));
+                .push(TargetSender {
+                    id,
+                    can_borrow: self.can_borrow,
+                    tx,
+                });
             self.registration_id.store(id, Ordering::Release);
             *rx_guard = Some(rx);
             Ok(())
@@ -359,6 +418,59 @@ mod tests {
         shared.close().await;
         server_a.close().await;
         server_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn specialized_fanout_shares_immutable_storage_only_between_dispatchers() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let shared = SharedUdpTransport::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let peer = socket.local_addr().unwrap();
+        let public = shared.target(peer);
+        public.open().await.unwrap();
+        let mut targets = Vec::new();
+        for _ in 0..4 {
+            let target = shared.dispatch_target(peer);
+            target.open().await.unwrap();
+            targets.push(target);
+        }
+        let timeout = Duration::from_secs(2);
+        // Cancelling a receive must not consume the next datagram.
+        assert!(matches!(
+            targets[0].receive_inbound(Duration::ZERO).await,
+            Err(TransportError::Timeout)
+        ));
+        socket.send_to(b"first", shared.local_addr()).await.unwrap();
+        let mut blocks = Vec::new();
+        for target in &targets {
+            let Inbound::Shared(block) = target.receive_inbound(timeout).await.unwrap() else {
+                panic!("expected a shared allocation");
+            };
+            assert_eq!(&*block, b"first");
+            blocks.push(block);
+        }
+        assert!(blocks.iter().all(|b| Arc::ptr_eq(b, &blocks[0])));
+        let mut own = public.receive(timeout).await.unwrap();
+        own[0] = b'X';
+        assert_eq!(&*blocks[0], b"first");
+        public.close().await.unwrap();
+        for target in &targets[1..] {
+            target.close().await.unwrap();
+        }
+        assert_eq!(shared.active_target_count(), 1);
+        socket
+            .send_to(b"second", shared.local_addr())
+            .await
+            .unwrap();
+        let Inbound::Owned(only) = targets[0].receive_inbound(timeout).await.unwrap() else {
+            panic!("single target must not allocate an Arc");
+        };
+        assert_eq!(only, b"second");
+        assert_eq!(&*blocks[0], b"first");
+        targets[0].close().await.unwrap();
+        assert_eq!(shared.active_target_count(), 0);
+        shared.close().await;
     }
 
     #[tokio::test]

@@ -440,3 +440,37 @@ def test_v023_hardening_sentinels_timeout_context_and_same_target() -> None:
             ]
     finally:
         responder.close()
+
+def test_shared_poller_cache_identity_order_and_recovery() -> None:
+    """Exercise the public binding on cold inserts, warm hits, and an isolated miss."""
+    oid_a = "1.3.6.1.2.1.1.5.0"
+    oid_b = "1.3.6.1.2.1.1.6.0"
+    one = _LoopbackV2cResponder({oid_a: b"one-a", oid_b: b"one-b"}, b"fixture")
+    two = _LoopbackV2cResponder({oid_a: b"two-a", oid_b: b"two-b"}, b"fixture")
+    one.start()
+    two.start()
+    try:
+        a = ("127.0.0.1", one.port, "fixture", oid_a)
+        b = ("127.0.0.1", one.port, "fixture", oid_b)
+        c = ("127.0.0.1", two.port, "fixture", oid_a)
+        cold = [a, b] * 8 + [c]
+        expected = [(oid_a, b"one-a"), (oid_b, b"one-b")] * 8 + [(oid_a, b"two-a")]
+        with snmp.SharedPoller(
+            bind_addr="127.0.0.1:0", timeout=1.0, retries=0, max_concurrency=8
+        ) as poller:
+            assert poller.poll_v2c(cold) == expected
+            assert poller.poll_v2c(cold[::-1]) == expected[::-1]
+            assert len(one.get_requests) == 32
+            assert len(two.get_requests) == 2
+            # A wrong community on that *same port* must never reuse the good session.
+            with pytest.raises(TimeoutError):
+                poller.poll_v2c([("127.0.0.1", one.port, "wrong-fixture", oid_a)])
+            with pytest.raises(ValueError):
+                poller.poll_v2c([("127.0.0.1", one.port, "fixture", "not-an-oid")])
+            assert poller.poll_v2c([c, b, a]) == [
+                (oid_a, b"two-a"), (oid_b, b"one-b"), (oid_a, b"one-a")
+            ]
+        poller.close()  # Context exit has already drained the cache.
+    finally:
+        one.close()
+        two.close()

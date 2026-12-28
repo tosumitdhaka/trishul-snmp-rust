@@ -254,7 +254,7 @@ impl SnmpSession {
         shared: &Arc<SharedUdpTransport>,
     ) -> Result<Self, Error> {
         let peer = resolve_matching_peer(&config.host, config.port, shared.local_addr()).await?;
-        let shared_target = Arc::new(shared.target(peer));
+        let shared_target = Arc::new(shared.dispatch_target(peer));
         let client: Arc<dyn UdpTransport> = shared_target.clone();
         let dispatcher = RequestDispatcher::new_shared(
             shared_target,
