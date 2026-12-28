@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 D0=78f99d54217e376fb7842084e73c8ec52754b2bb
-B=$(git rev-parse HEAD^)
-C=$(git rev-parse HEAD)
+C=eeee5b428b24ab9cc4600549ca6fc2f62a11c751
+B=$(git rev-parse "$C^")
 T="$RUNNER_TEMP/d1"
 mkdir -p "$T/evidence" "$T/bin"
-test "$C" = "$GITHUB_SHA"
+test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+git merge-base --is-ancestor "$C" HEAD
+test -z "$(git diff --name-only "$C" HEAD -- src benches Cargo.toml Cargo.lock .github/bench/stage-d .github/bench/d1/extend_probe.py .github/bench/d1/pairs.py)"
 test "$(git rev-parse "$B^")" = "$D0"
 test "$(git diff --name-only "$B" "$C")" = src/security/usm/mod.rs
 test -z "$(git diff "$D0" "$B" -- src/security/usm/mod.rs Cargo.lock .github/bench/stage-d)"

@@ -2,12 +2,11 @@ name: D1 cold discovery paired evidence (temporary)
 on:
   push:
     branches: [perf/measured-usm-allocation-36]
-    paths: ['src/security/usm/mod.rs']
+    paths: ['.github/workflows/d1-discovery-evidence.yml']
 permissions:
   contents: read
 jobs:
   pairs:
-    if: startsWith(github.event.head_commit.message, 'perf(usm): borrow cold discovery')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
