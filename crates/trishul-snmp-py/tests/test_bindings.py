@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib.metadata import version
 import socket
 import threading
 from typing import Any
@@ -200,7 +201,7 @@ def v2c_responder():
 
 
 def test_version_and_oid_helpers() -> None:
-    assert snmp.__version__ == "0.2.4"
+    assert snmp.__version__ == version("trishul-snmp-rust")
     arcs = snmp.parse_oid("1.3.6.1.2.1.1.1.0")
     assert arcs == [1, 3, 6, 1, 2, 1, 1, 1, 0]
     assert snmp.format_oid(arcs) == "1.3.6.1.2.1.1.1.0"

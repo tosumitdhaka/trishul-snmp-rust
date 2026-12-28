@@ -33,7 +33,7 @@ A high-performance, pure-Rust SNMPv1, SNMPv2c, and SNMPv3 (USM) toolkit — asyn
 
 - **Zero `unsafe` in production**: `#![forbid(unsafe_code)]` across library, CLI, and PyO3 bindings, with strict bounded BER decoding and `Zeroizing` key material.
 - **Full SNMPv1 / v2c / v3 (USM)**: MD5, SHA-1, and SHA-2 (SHA-224/256/384/512) auth; AES-128/192/256-CFB and 3DES-EDE privacy; RFC 3413 proxy polling (`-E` / `context_engine_id`); automatic engine discovery, `Manager::rediscover_engine()`, and bounded shared `UsmKeyCache` + `EngineCache`.
-- **Zero-copy BER & inline OIDs**: Single-buffer reverse `BerWriter`, slice-borrowing `BerReader`, 12-arc stack-inline `Oid` (56 B) + `oid!` macro, and lazily boxed MIB enrichment (`VarBind` = 96 B).
+- **Zero-copy BER & inline OIDs**: Forward-writing `BerWriter` with nested-length backfill, slice-borrowing `BerReader`, 12-arc stack-inline `Oid` (56 B) + `oid!` macro, and lazily boxed MIB enrichment (`VarBind` = 96 B).
 - **Async Tokio multiplexing & resilience**: Concurrent lock-free `RequestDispatcher`, single-socket multi-target `SharedUdpTransport` (`Manager::connect_*_shared`), prebound `UdpClient::from_socket`, configurable `RetryPolicy`, automatic `tooBig` batch splitting, and cycle-protected `WalkOptions::allow_non_increasing`.
 - **MIB enrichment, CLI & Python**: Compiled-JSON MIB resolution (`trishul-smi` / `tsmi`) with enums, `BITS`, `UNITS`, and RFC 2579 `DISPLAY-HINT` rendering; ~1 ms standalone `tsnmp` CLI; prebuilt `abi3-py310` Python wheels.
 
@@ -78,7 +78,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the full module dependenc
 
 ## Benchmarks
 
-Every table below compares **same-ecosystem alternatives** apples-to-apples on the same idle Linux `x86_64` host (2-vCPU Intel Xeon 6985P-C, `rustc 1.100.1` `--release` with `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `CPython 3.11.2`, Net-SNMP `5.9.3`) over `127.0.0.1` UDP loopback against the same external 301-OID `SnmpResponder`. Rust library and CLI tables compare the pre-sprint `v0.1.1` release (`2026-10-06`) against current `v0.2.3` and the ecosystem flagbearer. These figures measure local protocol processing and loopback UDP, not WAN/device latency.
+Every table below compares **same-ecosystem alternatives** apples-to-apples on the same idle Linux `x86_64` host (2-vCPU Intel Xeon 6985P-C, `rustc 1.100.1` `--release` with `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `CPython 3.11.2`, Net-SNMP `5.9.3`) over `127.0.0.1` UDP loopback against the same external 301-OID `SnmpResponder`. Rust library and CLI tables compare the pre-sprint `v0.1.1` release (`2026-10-06`) against the measured `v0.2.3` release and the ecosystem flagbearer. These figures measure local protocol processing and loopback UDP, not WAN/device latency.
 
 ### 1. Native Rust Library: `trishul-snmp` vs. `snmp2` (Rust Ecosystem Flagbearer)
 
@@ -120,6 +120,8 @@ Apples-to-apples within the Python ecosystem (`CPython 3.11.2`, medians across 5
 
 *\*PyO3 concurrent throughput measured via batched `V2cClient.get_many` (32 OIDs × 20 batches = 640 GETs) releasing the GIL during Tokio fan-out; sequential p50 latencies: 467.1 µs (`pysnmp`), 85.9 µs (`trishul-snmp`), 33.3 µs (PyO3).*
 
+The [Stage D experiment report](docs/benchmarks/stage-d-disposition.md) explains why the v0.2.5 candidate retains the existing USM runtime. The tables on this page refer to the versions shown.
+
 ### 4. Native Rust `v0.2.3` In-Process & Criterion Microbenchmarks
 
 | Benchmark | `v0.2.3` Measured | Notes |
@@ -143,7 +145,7 @@ Add `trishul-snmp` to `Cargo.toml` (Rust `1.88+`; disable default features if yo
 
 ```toml
 [dependencies]
-trishul-snmp = { version = "0.2.3", default-features = false, features = ["v3", "mib"] }
+trishul-snmp = { version = "0.2.4", default-features = false, features = ["v3", "mib"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -243,7 +245,7 @@ v3 = V3Client(
 oid, uptime = v3.get("1.3.6.1.2.1.1.3.0")
 ```
 
-> **PyPI vs. source note:** PyPI currently serves `v0.2.1` (the snippet above works on both `v0.2.1` and `v0.2.3`). Building from source (`crates/trishul-snmp-py/`) also includes `v0.2.3` context managers (`with V2cClient(...)`), typed SNMPv2 exception sentinels (`NoSuchObject`, `NoSuchInstance`, `EndOfMibView`), and `SharedPoller(max_concurrency=...)` — see [`crates/trishul-snmp-py/README.md`](crates/trishul-snmp-py/README.md). Looking for the pure-Python library instead? See [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp).
+> The [published v0.2.4 Python package](https://pypi.org/project/trishul-snmp-rust/0.2.4/) includes context managers, typed exception sentinels and `SharedPoller`. See the [binding guide](crates/trishul-snmp-py/README.md) for examples. For the pure-Python implementation, see [`trishul-snmp`](https://github.com/tosumitdhaka/trishul-snmp).
 
 ### Local Loopback Demo (No Hardware Required)
 
@@ -288,7 +290,7 @@ tsnmp get --host 127.0.0.1 --port 1161 1.3.6.1.2.1.1.1.0
 |---|---|
 | [`docs/guide.md`](docs/guide.md) | Practical Rust cookbook: `oid!`, fleet polling (`SharedUdpTransport`, `EngineCache`, `UsmKeyCache`), `UdpClient::from_socket`, `RetryPolicy`, `tooBig`, cycle-protected walks, proxy polling, `DISPLAY-HINT`, `tracing` |
 | [`docs/cli.md`](docs/cli.md) | Complete `tsnmp` CLI reference (11 subcommands, flags including `-E` & `--allow-non-increasing`, exit codes, output modes) |
-| [`docs/architecture.md`](docs/architecture.md) | `v0.2.3` workspace layout, zero-copy BER/OID/USM internals, concurrent demuxer, error taxonomy, and test seams |
+| [`docs/architecture.md`](docs/architecture.md) | `v0.2.x` workspace layout, BER/OID/USM internals, concurrent demuxer, error taxonomy, and test seams |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Detailed Criterion suites, allocation analysis, PyO3 FFI overhead breakdown, and methodology |
 | [`docs/roadmap.md`](docs/roadmap.md) | Planned `v0.3.0` roadmap (`SET`, production responder, table index codec, TCP, optional FIPS) |
 | [`docs/releasing.md`](docs/releasing.md) | Synchronized crates.io + PyPI + GitHub Release runbook |

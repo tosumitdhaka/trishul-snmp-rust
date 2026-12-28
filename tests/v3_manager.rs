@@ -621,3 +621,87 @@ async fn shared_peer_v3_discovery_and_authenticated_gets_keep_payloads_independe
     shared.close().await;
     agent.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires a clean, separately installed Python wheel"]
+async fn python_wheel_v3_get_many_packet_count() {
+    use common::agent::{FakeAgentConfig, FaultProfile, multi_object_logic};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use trishul_snmp::codec::v3::{MSG_FLAG_AUTH, MSG_FLAG_PRIV};
+    use trishul_snmp::security::UnwrapOutcome;
+
+    let python = PathBuf::from(
+        std::env::var_os("TRISHUL_TEST_WHEEL_PYTHON").expect("installed wheel interpreter"),
+    );
+    assert!(python.is_absolute());
+    let a = common::oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]);
+    let b = common::oid(&[1, 3, 6, 1, 2, 1, 1, 3, 0]);
+    let c = common::oid(&[1, 3, 6, 1, 2, 1, 1, 5, 0]);
+    let objects = vec![
+        (a.clone(), SnmpValue::OctetString(b"v3 agent".to_vec())),
+        (b.clone(), SnmpValue::TimeTicks(12345)),
+        (c.clone(), SnmpValue::OctetString(b"lab".to_vec())),
+    ];
+    let model = Arc::new(usm_agent_model(
+        user("simulator", AuthProtocol::Sha256),
+        ENGINE_ID.to_vec(),
+        1,
+        1000,
+    ));
+    let (agent, port) = FakeAgent::spawn_configured(
+        multi_object_logic(objects, false),
+        FakeAgentConfig {
+            usm: Some(AgentUsm {
+                model: Arc::clone(&model),
+                engine_id: ENGINE_ID.to_vec(),
+                engine_boots: 1,
+                engine_time: 1000,
+            }),
+            faults: FaultProfile {
+                drop_every_n: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("bind local v3 fixture");
+
+    // Keep the executor free to answer discovery and both positive controls.
+    let child = tokio::task::spawn_blocking(move || {
+        Command::new(&python)
+            .current_dir(python.parent().expect("interpreter directory"))
+            .args(["-I", "-c", include_str!("common/wheel_v3_client.py")])
+            .arg(port.to_string())
+            .arg(env!("CARGO_PKG_VERSION"))
+            .status()
+    })
+    .await
+    .expect("wheel fixture task");
+    agent.stop();
+    assert!(child.expect("run installed interpreter").success());
+
+    // The recorder runs before the deliberate drop. Verify the actual batch,
+    // not just the post-decode count that would omit the dropped datagram.
+    let packets = agent.received();
+    assert_eq!(packets.len(), 4);
+    let discovery = decode_v3_message(&packets[0]).expect("discovery");
+    assert!(discovery.usm_params.engine_id.is_empty());
+    let expected = [vec![&a], vec![&a, &b, &c], vec![&b]];
+    for (packet, expected_oids) in packets[1..].iter().zip(expected) {
+        let envelope = decode_v3_message(packet).expect("application envelope");
+        assert_eq!(
+            envelope.msg_flags & (MSG_FLAG_AUTH | MSG_FLAG_PRIV),
+            MSG_FLAG_AUTH
+        );
+        assert_eq!(envelope.usm_params.engine_id, ENGINE_ID);
+        let UnwrapOutcome::Ok(pdu) = model.unwrap_message(packet) else {
+            panic!("fixture did not verify the authenticated request");
+        };
+        assert_eq!(pdu.kind(), PduKind::GetRequest);
+        let actual: Vec<_> = pdu.varbinds().iter().map(|vb| &vb.oid).collect();
+        assert_eq!(actual, expected_oids);
+    }
+    println!("installed wheel: authenticated V3 batch verified; four datagrams, no fallback");
+}

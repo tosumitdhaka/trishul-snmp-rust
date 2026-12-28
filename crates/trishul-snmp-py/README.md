@@ -24,7 +24,7 @@ from trishul_snmp_rust import (
     V3Client,
 )
 
-# SNMPv2c GET, parallel GET fan-out, walk, and bulkwalk (supports context manager)
+# SNMPv2c GET, multi-OID GET, walk, and bulkwalk (supports context manager)
 with V2cClient("10.0.0.10", port=161, community="public", timeout=2.0, retries=2) as client:
     oid, sys_descr = client.get("1.3.6.1.2.1.1.1.0")
     batch = client.get_many(["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0"])
@@ -65,6 +65,8 @@ All client classes support `close()` and Python context managers (`with ... as c
 | `V2cClient` | `V2cClient(host, port=161, community="public", timeout=2.0, retries=2)` — methods: `get(oid)`, `get_many(oids)`, `walk(root_oid)`, `bulkwalk(root_oid, max_repetitions=25)`, `close()` |
 | `V3Client` | `V3Client(host, port=161, username="", auth_protocol="none", auth_key=None, priv_protocol="none", priv_key=None, timeout=2.0, retries=2)` — same methods as `V2cClient`. Auth: `none`, `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`. Priv: `none`, `aes128`, `aes192`, `aes256`, `3des` |
 | `SharedPoller` | `SharedPoller(timeout=2.0, retries=2, bind_addr="0.0.0.0:0", max_concurrency=256)` — `poll_v2c([(host, port, community, oid), ...])` caches up to 4,096 shared-socket sessions and polls concurrently with bounded semaphore fan-out; `close()` |
+
+`get_many` tries one multi-OID GET. A decoded agent error or unexpected result count can trigger ordered single-OID fallback. A batch exception is raised without starting that fallback.
 
 ### Codec & OID Helpers
 
