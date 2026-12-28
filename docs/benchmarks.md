@@ -519,3 +519,61 @@ All four binary arms saw identical packet bytes and typed varbind sequences per 
 Historical [workflow](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/a135a688616a518fc483212eef79de0d7de5be94/.github/workflows/stage-c37-format.yml), [driver/build commands and probes](https://github.com/tosumitdhaka/trishul-snmp-rust/tree/a135a688616a518fc483212eef79de0d7de5be94/.github/bench/c37-format), [paired job output](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52237745366/job/161539893097), and [raw artifact](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52237745366/artifacts/18027480524) (30-day retention). The artifact includes per-call samples, raw allocation windows and source/binary hashes. Raw JSONL SHA-256: `012cdca011cf9cd4f8a6def0127bb7f43b7469b3311a95e810d4498315c82a37`; uploaded archive SHA-256: `f892cfad46774aa1f2404e36e5b1c70ce22711ca63bbe255557b80398ddbf690`. The gated measurement workflow and Rust allocator overlay are not shipped or part of normal CI.
 
 </details>
+
+## OID inline layout: retain 12 arcs
+
+**Decision for [#37](https://github.com/tosumitdhaka/trishul-snmp-rust/issues/37): keep 12 inline arcs and the existing size guards.** Raising inline capacity to 14 failed the stock release build on x86-64 (`E0080`, `size_of::<Oid>() <= 56`). The 14-arc layout avoids the spill when cloning 13- and 14-arc names, but also enlarges *every* varbind. The figures below describe an excluded diagnostic build, not a shipping speedup. The Python formatting result above is independent of this decision.
+
+| x86-64 release layout | Shipping 12 | Diagnostic 14 |
+| --- | ---: | ---: |
+| `Oid` | 56 B | 64 B |
+| `SnmpValue` | 32 B | 32 B |
+| `VarBind` | 96 B | 104 B |
+| Requested heap bytes per clone (12 / 13 / 14 / 32 arcs) | 0 / 52 / 56 / 128 | 0 / 0 / 0 / 128 |
+
+Only the OID bound failed: at 104 B the larger varbind still meets its own limit. The comparison build inverted **only the already-failed assertion** in a detached copy to observe the costs. Neither the stock assertions nor the OID representation or BER implementation in the shipping tree changed.
+
+### Which workloads benefit, and which pay?
+
+Each 13/14-arc clone saved one allocation in the diagnostic build. At 2, 9 and 12 arcs neither layout allocated; at 32 and 128 both spilled. In the synthetic mixed-length fixture the mean fell from 0.56 to 0.06 allocation calls per clone. A separate fixture weighted by 122 distinct OID literals in the [NUT APC driver](https://github.com/networkupstools/nut/blob/ef4de71aeb48f2f63ae06498ad6a6f2679ec6a3f/drivers/apc-mib.c) (4 at length 13, 61 at 14, 9 at 16, 48 at 18) went from 1 to 0.4672. Those are schema lengths, **not** observed polling frequencies. No live device was polled.
+
+In each dense test a fresh process retained 250,000 integer-valued varbinds. Pre-reserved vector storage rose from 24,000,000 to 26,000,000 bytes in **every** cohort (+8.33%). Resident memory also includes separate OID allocations, which explains why it did not always rise.
+
+| OID fixture | Retained process RSS, 12 → 14 (KiB; median by arm) | Paired RSS change, median [min, max] |
+| --- | ---: | ---: |
+| Short (9 arcs) | 26,480 → 28,376 | +7.32% [+6.77%, +7.45%] |
+| Synthetic mix | 37,454 → 31,616 | -15.59% [-15.84%, -15.46%] |
+| APC schema lengths | 43,956 → 37,592 | -14.49% [-14.67%, -14.17%] |
+| Only 13/14 arcs | 42,062 → 28,474 | -32.34% [-32.50%, -32.26%] |
+
+The 200-row loopback fixture returned the same ordered rows. Counts below are per **untimed** preflight (same number of requests and responses); latencies cover a **complete traversal**, not individual requests. Each process timed 32 traversals. Percentages are median within-pair changes, not ratios of rounded columns.
+
+| OID fixture and traversal | Request/response pairs | p50 ms, 12 → 14 (paired Δ) | p95 ms, 12 → 14 (paired Δ) |
+| --- | ---: | ---: | ---: |
+| short; GETBULK | 9 | 0.296 → 0.295 (-0.41%) | 0.311 → 0.312 (-0.49%) |
+| short; GETNEXT | 201 | 5.648 → 5.679 (+0.66%) | 7.587 → 7.682 (+1.45%) |
+| heavy; GETBULK | 9 | 0.309 → 0.298 (-3.80%) | 0.324 → 0.312 (-4.24%) |
+| heavy; GETNEXT | 201 | 5.704 → 5.667 (-0.56%) | 5.805 → 5.742 (-0.63%) |
+
+One short GETNEXT pair had a **17.79% higher p95**; the 13/14-heavy GETBULK improvement does not imply a general latency win. These tests used an in-process loopback responder, not a fleet.
+
+<details>
+<summary>Microbenchmarks, controls and reproduction</summary>
+
+Median paired change in time per operation (negative means faster in the diagnostic 14 arm):
+
+| Operation | 12 arcs | 13 arcs | 14 arcs | Synthetic mix | APC lengths |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `from_arcs` | -4.84% | +7.20% | -8.55% | -2.03% | -1.02% |
+| `clone` | -50.73% | -71.21% | -71.44% | -47.74% | -41.36% |
+| `hash` | +1.42% | +2.83% | +2.29% | -8.34% | +2.94% |
+| `parse` | +8.69% | -8.36% | -11.77% | -1.54% | -11.85% |
+| `decode_v2c` | +1.40% | -1.46% | -3.68% | -1.75% | -6.60% |
+
+The 5,000-node MIB fixture also exercised exact lookup, prefix hits and misses. Median paired times changed +0.98% for exact lookup, +1.12% for the standard prefix case and -10.41% for the 128-arc miss. Allocation savings on a clone are not a proxy for construction, parsing, lookup or end-to-end time.
+
+The [corrected job](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52273550765/job/161656161848) ran six alternating AB/BA pairs on one x86-64 Linux host with Rust 1.101.0 and separate release timing/counting executables. Stock checks and diagnostic builds used isolated target directories. Each executable proved its own 12/13/14/32 boundary behavior and structure sizes before sampling; the counting binaries also proved the expected clone spill behavior. Sources, build manifests, compiled core hashes, binary hashes, host/affinity and raw samples are recorded in the [30-day artifact](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52273550765/artifacts/18041537953). [Exact driver and probes](https://github.com/tosumitdhaka/trishul-snmp-rust/tree/027beca489647f6b169ddb8cf2370407f20c7a7f/.github/bench/c37-layout); [workflow](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/027beca489647f6b169ddb8cf2370407f20c7a7f/.github/workflows/stage-c37-layout.yml). The temporary probes and workflow are not part of normal CI. Raw JSONL (1,634 records) SHA-256: `cfafdcfef9fbc6603c087dcdb7c4a3becdee76d350fc7d0098ac1476e0d68fd8`; summary SHA-256: `bc43e86c0cd65833d554357c5c485f48e80e03d37e1cbb2745a5b21f33c22088`; uploaded archive SHA-256: `586d10e1f1530f8fa08ebe8fae616330f61ac0d177dac6f534b4450242862a7e`.
+
+Two earlier runs are **excluded**, not pooled: the [first job](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52254670704/job/161593839009) ([artifact](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52254670704/artifacts/18033866368)) used shared build output and did not run distinct treatments; the [second job](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52263978521/job/161624447765) ([artifact](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52263978521/artifacts/18035189458)) stopped in the log verifier before completing the 14-arc comparison.
+
+</details>
