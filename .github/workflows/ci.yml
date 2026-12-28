@@ -101,7 +101,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends snmpd snmp
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: TSNMP_SNMPD=1 cargo test --locked --all-features --test conformance_snmpd -- --ignored
+      - run: TSNMP_SNMPD=1 cargo test --locked --all-features --test conformance_snmpd -- --ignored --show-output
 
   python-bindings:
     name: Python Bindings (PyO3)
