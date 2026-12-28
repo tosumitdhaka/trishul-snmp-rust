@@ -102,6 +102,43 @@ fn discovered_with(auth: AuthProtocol) -> UsmModel {
 }
 
 #[test]
+fn outbound_peer_snapshot_preserves_owned_ids_and_clone_isolation() {
+    // Discovery limits the length, but the public direct-adopt path does not.
+    for len in [1, 5, 32, 33, 255] {
+        let model = fresh_with(AuthProtocol::Sha256).with_context_engine_id(b"proxy".to_vec());
+        let id = vec![0x81; len];
+        model.adopt_engine_state(id.clone(), 3, 100);
+        let clone = model.clone();
+        let mut diagnostic_id = model.peer_engine_id();
+        diagnostic_id.fill(0);
+        assert_eq!(model.peer_engine_id(), id);
+
+        let pdu = get_pdu();
+        let first = model.wrap_pdu(&pdu).unwrap();
+        model.adopt_engine_state(id.clone(), 4, 1);
+        let rebooted = model.wrap_pdu(&pdu).unwrap();
+        model.adopt_engine_state(vec![0x82; 8], 1, 0);
+        model.state.lock_unpoisoned().clear_peer_state();
+        assert!(model.wrap_pdu(&pdu).is_err());
+        assert_eq!(clone.peer_engine_id(), id);
+
+        let view = decode_v3_message(&first).unwrap();
+        let later = decode_v3_message(&rebooted).unwrap();
+        assert_eq!(view.usm_params.engine_id, id);
+        assert_eq!(later.usm_params.engine_id, id);
+        assert_eq!(
+            (view.usm_params.engine_boots, later.usm_params.engine_boots),
+            (3, 4)
+        );
+        assert_ne!(view.msg_id, later.msg_id);
+        let (proxy, _, decoded) = decode_scoped_pdu_ref(&view.msg_data_bytes).unwrap();
+        assert_eq!(proxy, b"proxy");
+        assert_eq!(decoded, pdu);
+        assert_eq!(clone.unwrap_message(&first), UnwrapOutcome::Ok(pdu));
+    }
+}
+
+#[test]
 fn wrap_unwrap_roundtrip_auth() {
     let model = discovered();
     let raw = model.wrap_pdu(&get_pdu()).unwrap();
