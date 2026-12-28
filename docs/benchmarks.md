@@ -333,3 +333,103 @@ The [first MSRV test run](https://github.com/tosumitdhaka/trishul-snmp-rust/acti
 The [matched Rust 1.88 diagnostic](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52193283868/job/161397798353) recorded every process, alternating revisions on the same runner. On **each** revision: 20/20 runs of the unchanged failing test, 6/6 runs of its original 17-test parallel suite, 10/10 runs of the added same-peer regression and 2/2 runs of the expanded 18-test suite passed. Both revisions received the same test-only overlay for the last two groups. All **76 process outcomes** passed, as did the [ordinary workspace MSRV job](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52193283838/job/161397798547). The new regression verifies two independent discovery exchanges, distinct authenticated GET results, owned mutable raw-observer frames and orderly deregistration on one shared peer. The original timeout was **not reproduced**; its cause remains unexplained. No timeout, retry, authentication or shipping code was changed to make it pass.
 
 [Diagnostic commands and exact tested revisions](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/d73d6b191903a8836a9d4b5ad81464b343154575/.github/workflows/stage-c34.yml) · [Per-process outputs and provenance; 30-day retention](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52193283868/artifacts/18009621359), SHA-256 `9d41b2160caeddd19d7a37fd57052c9b01bb2f8cf3fb00443ca02e83be86b208`.
+
+## Python SharedPoller: two fewer Rust allocations on a warm cache hit
+
+A Python `SharedPoller.poll_v2c` target supplies owned host and community strings. The old binding cloned both to look up its session cache. The candidate moves them into the same `(host, port, community)` key and borrows the strings when building a configuration on a miss. The cache type, cap, locking, duplicate-manager cleanup, result ordering, retries and public API are unchanged.
+
+**Result:** all ten warm configurations used two fewer Rust allocation calls per completed target in all six matched pairs. At 64 warm targets in a batch, allocations fell from **13.109 to 11.109 calls/target**; requested bytes fell from **2,719 to 2,699/target**. The fixture host and community strings total 20 bytes. The byte result is approximate across configurations, not a guarantee for other inputs. Unique cold misses showed no consistent allocation reduction. Nothing here establishes a general throughput improvement or lower RSS.
+
+### Initial matrix: what was measured
+
+The [initial job](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52208121063/job/161445317463) compared the [baseline](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/b389ea567fb62de2e6ac049a2456ae233a3b76e8) and [candidate](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/fe66ee631ba502150b0ff9d50998de20338ccc9d) release builds of the real PyO3 extension: Ubuntu 24.04, Rust 1.101.0, CPython 3.12.11, locked dependencies, two Tokio workers. Client and synthetic UDP responder ran on distinct CPU sets on one runner. Each of 16 configurations used six alternating baseline/candidate process pairs, once for timing and separately with a calibrated extension allocator: **384 fresh client processes**. Python target inputs were prebuilt in both arms. Each call validated returned OIDs, values, lengths and order; fixture request/response counts had to match the number of completed targets. Timeout was 2 seconds, retries zero, and max concurrency 32.
+
+- **Warm single**: one GET call at a time, rotating through the stated number of cached peers. **Warm/cold batch**: one call polls all stated peers, using a warmed cache or a fresh poller respectively. **Duplicate warm/cold**: all entries use the same session key, with alternating OIDs. Cold poller construction/close happen outside call timing.
+- **Allocation counts** cover extension-side Rust allocation requests during the public call, including its async work. They are not a Python heap profile, responder allocations, live memory, or allocator counts tagged to individual keys. Reallocation events were tracked separately in the raw data. **Peak RSS** is Linux high-water memory for the entire client process, including Python and setup, not a measurement of cache size.
+- Each arrow joins the two arm medians. Each Δ is the median of the six paired differences, with its full minimum–maximum range. The difference of arm medians need not equal the median paired difference. The raw CSV also records per-cell p50/p99, throughput/RSS deltas and reallocations.
+
+| Topology and targets | Rust alloc calls/target | Paired Δ calls [range] | Requested bytes/target | Paired Δ bytes [range] |
+| --- | ---: | ---: | ---: | ---: |
+| warm-single 1 | 20.016 → 18.016 | -2.000 [-2.000, -2.000] | 3298.500 → 3278.500 | -20.000 [-20.000, -20.000] |
+| warm-single 16 | 20.000 → 18.000 | -2.000 [-2.000, -2.000] | 3286.000 → 3266.000 | -20.000 [-20.062, -19.938] |
+| warm-single 64 | 20.000 → 18.000 | -2.000 [-2.000, -2.000] | 3286.000 → 3266.000 | -20.000 [-20.016, -19.984] |
+| warm-single 256 | 20.000 → 18.000 | -2.000 [-2.000, -2.000] | 3286.000 → 3265.996 | -20.002 [-20.012, -19.992] |
+| warm-batch 1 | 20.000 → 18.000 | -2.000 [-2.000, -2.000] | 3286.000 → 3266.000 | -20.000 [-20.000, -20.000] |
+| warm-batch 16 | 13.438 → 11.438 | -2.000 [-2.000, -2.000] | 2746.000 → 2726.000 | -20.000 [-20.000, -20.000] |
+| warm-batch 64 | 13.109 → 11.109 | -2.000 [-2.000, -2.000] | 2719.000 → 2699.000 | -20.000 [-20.016, -20.000] |
+| warm-batch 256 | 13.027 → 11.027 | -2.000 [-2.000, -2.000] | 2712.250 → 2692.246 | -20.002 [-20.004, -19.992] |
+| cold-batch 1 | 34.250 → 34.333 | +0.083 [-0.250, +0.250] | 22712.750 → 28174.000 | +5461.250 [-16383.750, +16383.750] |
+| cold-batch 16 | 25.990 → 25.995 | 0.000 [-0.005, +0.016] | 9147.779 → 9489.107 | +0.003 [-341.339, +1023.984] |
+| cold-batch 64 | 25.310 → 25.312 | 0.000 [0.000, +0.003] | 6578.695 → 6749.354 | 0.000 [-0.003, +170.661] |
+| cold-batch 256 | 25.094 → 25.094 | 0.000 [0.000, +0.001] | 5978.333 → 5978.337 | +0.001 [-0.001, +85.332] |
+| dup-warm 16 | 13.443 → 11.443 | -2.000 [-2.000, -2.000] | 2750.167 → 2730.167 | -20.000 [-20.000, -20.000] |
+| dup-warm 32 | 13.221 → 11.221 | -2.000 [-2.000, -2.000] | 2730.083 → 2710.083 | -20.000 [-20.000, -20.000] |
+| dup-cold 16 | 14.797 → 12.961 | -1.875 [-2.109, -1.570] | 5909.438 → 5654.105 | -17.145 [-1004.531, +940.289] |
+| dup-cold 32 | 13.846 → 11.912 | -1.936 [-1.984, -1.879] | 4597.314 → 4338.646 | -15.701 [-532.488, +502.129] |
+
+| Topology and targets | Targets/s | p95 per public call (µs) | Paired Δ p95 (µs) [range] | Client peak RSS (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| warm-single 1 | 14775 → 14765 | 80.697 → 79.149 | -1.873 [-270.017, +0.248] | 16878 → 16884 |
+| warm-single 16 | 14683 → 14818 | 81.428 → 79.570 | -1.497 [-4.396, +0.531] | 16958 → 16958 |
+| warm-single 64 | 14693 → 14643 | 80.266 → 79.575 | -0.656 [-2.945, +1.603] | 17074 → 17080 |
+| warm-single 256 | 14431 → 14543 | 81.358 → 80.461 | -0.541 [-1.883, +1.420] | 17920 → 17912 |
+| warm-batch 1 | 14589 → 14676 | 81.519 → 80.465 | -0.155 [-4.997, +3.584] | 16940 → 16886 |
+| warm-batch 16 | 68854 → 69021 | 251.945 → 251.465 | -0.085 [-9.234, +1.802] | 16898 → 16914 |
+| warm-batch 64 | 82304 → 82898 | 870.464 → 817.850 | -48.689 [-313.462, +47.131] | 17110 → 17170 |
+| warm-batch 256 | 87641 → 87806 | 3143.394 → 3108.052 | +13.221 [-234.574, +245.490] | 18174 → 18098 |
+| cold-batch 1 | 11999 → 12071 | 103.210 → 106.886 | +3.105 [-1.752, +6.598] | 17068 → 17068 |
+| cold-batch 16 | 62993 → 62841 | 276.352 → 286.928 | +14.758 [-18.628, +26.350] | 17044 → 17122 |
+| cold-batch 64 | 77695 → 76079 | 924.375 → 991.516 | +85.909 [+40.031, +197.057] | 17188 → 17242 |
+| cold-batch 256 | 85261 → 84964 | 3112.712 → 3131.508 | +82.409 [-2674.988, +156.647] | 18372 → 18306 |
+| dup-warm 16 | 63587 → 63290 | 270.248 → 273.738 | +3.555 [-5.699, +10.916] | 16894 → 16838 |
+| dup-warm 32 | 70313 → 70204 | 474.392 → 476.584 | +1.503 [-0.571, +138.728] | 16828 → 16894 |
+| dup-cold 16 | 61161 → 60675 | 288.661 → 287.950 | +3.926 [-85.799, +61.413] | 16948 → 16950 |
+| dup-cold 32 | 69031 → 68666 | 494.226 → 501.301 | +2.198 [-10.436, +29.824] | 16890 → 17068 |
+
+**Why we repeated cold-64:** the first run's p95 was its **largest** of only 12 public batch calls per process. It rose from 924.375 to 991.516 µs; all six paired differences were worse, with median +85.909 µs (range +40.031 to +197.057). That signal is retained above rather than discarded. Batch quantiles describe complete calls, not the individual GETs within each batch.
+
+### Higher-resolution cold-64 check
+
+The [supplemental job](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52215250219/job/161468255886) rebuilt the **same two uninstrumented revisions**. It predeclared cold-64 batch p95 as the primary comparison and +5% as its material-change threshold; duplicate-cold-32 and warm-64 were controls. Each topology ran 12 alternating fresh-process pairs with **512 public calls per process**; topology order rotated. Every cold call used a fresh poller. All 12 pairs are retained, without pooling the calls across processes or discarding outliers.
+
+| Topology | Metric | Baseline median | Candidate median | Paired candidate/baseline median [min, max] |
+| --- | --- | ---: | ---: | ---: |
+| cold-batch64 | Batch p50 (µs) | 771.94 | 773.72 | 1.0000 [0.9836, 1.0397] |
+| cold-batch64 | Batch p95 (µs) | 849.77 | 850.91 | 0.9982 [0.9753, 1.0062] |
+| cold-batch64 | Batch p99 (µs) | 881.70 | 879.93 | 0.9994 [0.9073, 1.0233] |
+| cold-batch64 | Targets/s | 83789.32 | 82728.45 | 1.0030 [0.9764, 1.0195] |
+| cold-batch64 | Client peak RSS (KiB) | 17926 | 17910 | 0.9992 [0.9326, 1.0054] |
+| dup-cold32 | Batch p50 (µs) | 387.16 | 386.30 | 0.9954 [0.9872, 1.0103] |
+| dup-cold32 | Batch p95 (µs) | 417.96 | 418.12 | 0.9984 [0.9791, 1.0111] |
+| dup-cold32 | Batch p99 (µs) | 431.91 | 432.82 | 0.9978 [0.9290, 1.0453] |
+| dup-cold32 | Targets/s | 82301.13 | 82472.38 | 1.0035 [0.9764, 1.0234] |
+| dup-cold32 | Client peak RSS (KiB) | 17588 | 17610 | 1.0025 [0.9760, 1.0112] |
+| warm-batch64 | Batch p50 (µs) | 667.24 | 664.38 | 0.9943 [0.9891, 1.0047] |
+| warm-batch64 | Batch p95 (µs) | 700.61 | 698.51 | 0.9946 [0.9857, 1.1213] |
+| warm-batch64 | Batch p99 (µs) | 715.33 | 717.40 | 0.9987 [0.9674, 2.2738] |
+| warm-batch64 | Targets/s | 95638.85 | 96211.71 | 1.0054 [0.9576, 1.0096] |
+| warm-batch64 | Client peak RSS (KiB) | 17662 | 17708 | 1.0003 [0.9905, 1.0123] |
+
+Each revision completed **18,432 batch calls** and validated **983,040 targets**. The fixture counted 983,040 requests and 983,040 responses per revision, with zero invalid packets, errors or timeouts. These uninstrumented binaries did **not** expose internal queue-drop counters; matched wire counts are not that telemetry.
+
+The original cold-64 p95 slowdown did not reproduce in the higher-resolution run: the largest paired ratio was **1.0062**, below the prespecified 1.05 threshold. This is evidence for retaining the allocation change on this fixture, **not** a statistical equivalence or deployment-wide non-regression claim. In warm-64 pair 9, candidate p95 was **1.1213×** and p99 **2.2738×** baseline. The cause is unknown; the median warm-64 p99 ratio was 0.9987. RSS and throughput varied in both directions. The allocation saving does not imply a latency speedup.
+
+### Behavior controls and reproduction
+
+Both uninstrumented arms passed the permanent binding regression: two real loopback ports, duplicate keys and reversed results, community isolation (expected timeout), invalid OID recovery, and closing twice. Both instrumented arms retained a single winning session on a concurrent same-key batch. The 4,096-key boundary used **4,094 synthetic aliases and two real cached managers**, not 4,096 live endpoints. Over-cap ephemeral requests drained after success and error, cached entries remained usable, and after close the observed cache entries, registrations and drops were all zero.
+
+Reproduce the historical harness from two **separate clean Linux checkouts** with the pinned toolchain above, Bash, taskset and at least two available CPUs. For each command use a **new empty** `RUNNER_TEMP`, with `GITHUB_WORKSPACE` set to that checkout's absolute path; the scripts create worktrees, environments and output there. The measured revisions are constant:
+
+```sh
+export BASE=b389ea567fb62de2e6ac049a2456ae233a3b76e8
+export CAND=fe66ee631ba502150b0ff9d50998de20338ccc9d
+# In a checkout detached at $CAND, with its parent available:
+bash .github/bench/c35/run.sh
+# In a separate checkout detached at 39fb32a11dd8ed797002b33c2fe39c672e421f04, with its two parents available:
+bash .github/bench/c35/supplement.sh
+```
+
+- [Initial harness and commands](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/fe66ee631ba502150b0ff9d50998de20338ccc9d/.github/bench/c35/run.sh) · [Raw process rows, paired CSV, cap checks, environment and binary/source hashes](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52208121063/artifacts/18016120111); artifact SHA-256 `c932fbca7b0627db4ebc8fee91c9166a686c5e3cfdc4b79e185d9a2518c5e75d`.
+- [Supplemental harness and commands](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/39fb32a11dd8ed797002b33c2fe39c672e421f04/.github/bench/c35/supplement.sh) · [Raw call timings, wire counts, process rows, environment and binary/source hashes](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52215250219/artifacts/18018162128); artifact SHA-256 `fd723c12447e87193d84d3ac75b2717fd0a2d554aa6c51f337f01d9226f53d54`.
+
+Both Actions artifacts have **30-day retention**. The pinned scripts, job references and tables above remain the reproduction record. The measurement-only workflow and probe are not part of the shipping binding or ordinary CI.
