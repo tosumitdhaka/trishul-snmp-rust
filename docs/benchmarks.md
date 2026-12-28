@@ -433,3 +433,89 @@ bash .github/bench/c35/supplement.sh
 - [Supplemental harness and commands](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/39fb32a11dd8ed797002b33c2fe39c672e421f04/.github/bench/c35/supplement.sh) · [Raw call timings, wire counts, process rows, environment and binary/source hashes](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52215250219/artifacts/18018162128); artifact SHA-256 `fd723c12447e87193d84d3ac75b2717fd0a2d554aa6c51f337f01d9226f53d54`.
 
 Both Actions artifacts have **30-day retention**. The pinned scripts, job references and tables above remain the reproduction record. The measurement-only workflow and probe are not part of the shipping binding or ordinary CI.
+
+## Python varbind formatting: reuse the name buffer for OID and IPv4 values
+
+A batch already formats each varbind name into a Rust `String`. Once Python owns the name, the binding can reuse that same buffer to format an OID or IPv4 **value** instead of allocating a new temporary string. Scalar conversion is unchanged. On a public `decode_v2c` call with 1,000 text-valued rows this removed **one Rust allocation per row** (1,763 → 763) and reduced reallocations from 925 to 259. With 1,000 mixed rows it removed 318 allocations (732 → 414). With no OID/IP values the four allocator metrics were identical at every size. This measures batch conversion, not an end-to-end poll, a faster BER decoder or a change to the OID's inline layout.
+
+**What was compared.** [Harness-only baseline](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/0ddc2e469388b989e150829bac579858ec5e1964) vs. [measured candidate](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/a135a688616a518fc483212eef79de0d7de5be94), same lockfiles, CPython 3.12.11, release binding, rustc 1.101.0. [The paired job](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52237745366/job/161539893097) built four distinct binaries: uninstrumented and Rust-allocation-metered for each revision. On the same Linux runner it alternated baseline/candidate order over six independent process pairs for each of three panels × four sizes, with one fixed allowed CPU and `PYTHONHASHSEED=0`. Each of the **288 fresh process records** covered one revision, cell and mode. All timing processes ran 32 warm-ups and then 1,024 calls (1/25 rows) or 512 calls (100/1,000 rows). Fixtures and checks were outside timing. Rows/s includes destroying the returned objects and timing-loop overhead; call latency excludes dropping the returned dict. RSS is the peak of the whole timing process in KiB, not incremental batch memory. Allocation processes used 32 calibrated windows per cell. They count Rust alloc/alloc_zeroed and realloc requests, **not** CPython allocations, resident bytes, or retained capacity. Realloc bytes are requested new sizes, not bytes copied; do not sum them with alloc bytes as a memory saving.
+
+**Why keep it.** For text/1,000, throughput rose from 1.606M to 1.662M rows/s; the paired median was **+3.27%** [ +2.19%, +4.69% ]. For mixed/1,000 the paired median was **+1.17%** [ −0.02%, +2.28% ]; no-text/1,000 was **−0.56%** [ −1.48%, +0.32% ]. The case for this change is the repeatable allocation reduction. Tail latency varied: mixed/1,000 p95 ranged up to **+12.99%**, p99 up to **+55.45%**; no-text/100 p95 ranged from **−15.83% to +16.27%**, and no-text/1 p99 reached **+56.42%**. No blanket throughput, tail-latency or RSS improvement follows. Text/1 and mixed/1 are two sets of timings on **the same payload and typed result**, not two independent fixture behaviors.
+
+**Per-batch Rust allocation requests** (baseline → candidate; B = requested bytes). The six pairs had the same per-metric relative change for each allocation cell. Divide counts and requested sizes by the row count for per-row values.
+
+| Values/rows | Rust allocs | Alloc B | Reallocs | Realloc B | Allocs/row |
+| --- | --- | --- | --- | --- | --- |
+| text/1 | 8 → 7 | 905 → 851 | 4 → 3 | 376 → 268 | 8.000 → 7.000 |
+| text/25 | 50 → 25 | 6817 → 6379 | 26 → 9 | 1456 → 692 | 2.000 → 1.000 |
+| text/100 | 182 → 82 | 27958 → 26346 | 94 → 28 | 4780 → 2032 | 1.820 → 0.820 |
+| text/1000 | 1763 → 763 | 275176 → 259164 | 925 → 259 | 45688 → 18340 | 1.763 → 0.763 |
+| mixed/1 | 8 → 7 | 905 → 851 | 4 → 3 | 376 → 268 | 8.000 → 7.000 |
+| mixed/25 | 25 → 17 | 4797 → 4639 | 11 → 6 | 748 → 476 | 1.000 → 0.680 |
+| mixed/100 | 81 → 49 | 20132 → 19590 | 38 → 17 | 2168 → 1240 | 0.810 → 0.490 |
+| mixed/1000 | 732 → 414 | 194157 → 189069 | 357 → 145 | 18824 → 10132 | 0.732 → 0.414 |
+| no-text/1 | 6 → 6 | 382 → 382 | 2 → 2 | 196 → 196 | 6.000 → 6.000 |
+| no-text/25 | 11 → 11 | 3679 → 3679 | 4 → 4 | 332 → 332 | 0.440 → 0.440 |
+| no-text/100 | 31 → 31 | 16044 → 16044 | 11 → 11 | 808 → 808 | 0.310 → 0.310 |
+| no-text/1000 | 250 → 250 | 156495 → 156495 | 92 → 92 | 6316 → 6316 | 0.250 → 0.250 |
+
+<details>
+<summary>All 12 throughput, RSS and call-latency comparisons</summary>
+
+Before → after are medians across processes on each revision. Relative changes are medians of the six **within-pair** percentages, not ratios of the two summary medians. Brackets are the minimum and maximum observed pairwise percentages, not confidence intervals. Higher rows/s is better; lower latency is better.
+
+| Values/rows | Rows/s (thousands) | Paired throughput Δ [min, max] | Peak RSS (KiB) | Paired RSS Δ [min, max] |
+| --- | --- | --- | --- | --- |
+| text/1 | 364.13 → 369.23 | +1.05% [-3.00, +4.31] | 31772 → 31594 | -0.48% [-0.67, -0.40] |
+| text/25 | 1441.91 → 1486.51 | +3.22% [+2.12, +5.13] | 31638 → 31636 | +0.02% [-0.39, +0.11] |
+| text/100 | 1593.62 → 1649.53 | +3.91% [+2.48, +5.51] | 31822 → 31710 | -0.48% [-0.87, +0.46] |
+| text/1000 | 1605.92 → 1662.03 | +3.27% [+2.19, +4.69] | 32346 → 32232 | -0.40% [-0.80, -0.11] |
+| mixed/1 | 365.18 → 373.76 | +2.42% [+1.52, +5.43] | 31660 → 31586 | -0.30% [-0.76, +0.29] |
+| mixed/25 | 1793.61 → 1836.58 | +2.48% [+1.83, +3.28] | 31710 → 31578 | -0.39% [-0.83, +0.14] |
+| mixed/100 | 2030.12 → 2064.45 | +1.69% [+0.70, +2.63] | 31780 → 31662 | -0.36% [-1.09, +0.53] |
+| mixed/1000 | 2096.71 → 2121.88 | +1.17% [-0.02, +2.28] | 32280 → 32146 | -0.40% [-0.92, +0.09] |
+| no-text/1 | 477.53 → 478.44 | +0.76% [-4.30, +2.61] | 31642 → 31618 | -0.05% [-0.40, +0.04] |
+| no-text/25 | 2152.22 → 2146.67 | -0.39% [-2.51, +0.27] | 31648 → 31554 | -0.36% [-0.84, +0.04] |
+| no-text/100 | 2407.38 → 2396.74 | -0.40% [-1.16, +1.20] | 31704 → 31770 | +0.30% [-0.50, +0.68] |
+| no-text/1000 | 2499.15 → 2481.70 | -0.56% [-1.48, +0.32] | 32126 → 32158 | -0.01% [-0.31, +0.51] |
+
+| Values/rows | p50 µs; paired Δ [min, max] | p95 µs; paired Δ [min, max] | p99 µs; paired Δ [min, max] |
+| --- | --- | --- | --- |
+| text/1 | 2.229 → 2.184; -1.77% [-4.81, -0.86] | 2.420 → 2.384; -1.47% [-4.83, +0.00] | 2.690 → 2.650; +1.35% [-15.76, +42.48] |
+| text/25 | 15.839 → 15.239; -3.43% [-4.52, -3.10] | 16.055 → 15.554; -3.09% [-5.00, -2.06] | 24.175 → 23.625; -1.76% [-5.82, +14.53] |
+| text/100 | 57.689 → 55.795; -3.31% [-3.82, -2.94] | 66.254 → 63.840; -3.64% [-9.65, -2.80] | 74.836 → 68.829; -11.73% [-35.82, +6.06] |
+| text/1000 | 584.189 → 565.394; -3.15% [-5.01, -2.56] | 603.952 → 583.759; -2.99% [-4.62, -2.47] | 631.980 → 617.688; -1.33% [-9.93, +5.15] |
+| mixed/1 | 2.224 → 2.174; -2.03% [-3.54, -0.45] | 2.420 → 2.359; -2.09% [-3.29, -1.23] | 2.741 → 2.595; -4.92% [-22.94, -1.89] |
+| mixed/25 | 12.479 → 12.123; -3.04% [-3.42, -2.03] | 12.634 → 12.293; -2.77% [-3.57, -0.96] | 20.463 → 20.123; -1.40% [-3.36, +10.25] |
+| mixed/100 | 44.478 → 43.657; -1.74% [-2.49, -1.29] | 51.983 → 49.017; -4.86% [-11.20, +2.93] | 54.197 → 53.020; -1.90% [-19.78, +2.72] |
+| mixed/1000 | 437.258 → 429.418; -1.79% [-2.40, -0.75] | 454.751 → 447.368; -1.16% [-2.59, +12.99] | 471.137 → 470.966; +0.40% [-6.13, +55.45] |
+| no-text/1 | 1.628 → 1.633; +0.68% [-1.22, +3.14] | 1.794 → 1.823; +1.09% [-1.65, +5.55] | 2.009 → 1.994; +0.32% [-33.67, +56.42] |
+| no-text/25 | 10.164 → 10.209; +0.44% [-0.21, +3.46] | 10.274 → 10.360; +0.59% [-0.11, +3.31] | 18.029 → 18.179; -0.28% [-20.99, +2.52] |
+| no-text/100 | 36.854 → 37.050; +0.48% [-0.08, +0.65] | 38.828 → 38.643; -0.47% [-15.83, +16.27] | 46.468 → 46.708; +1.01% [-24.56, +15.04] |
+| no-text/1000 | 359.202 → 361.776; +0.80% [+0.00, +1.14] | 376.553 → 379.845; +0.28% [-0.80, +2.05] | 398.114 → 405.949; +1.67% [-8.76, +4.97] |
+
+</details>
+
+<details>
+<summary>Payload identity, typed-result parity and reproduction</summary>
+
+All four binary arms saw identical packet bytes and typed varbind sequences per cell. The digest covers ordered names, Python type names and value representations; separate assertions check packet metadata, types, values, duplicate names and sentinel behavior. The retained [independent BER fixture and binding regression](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/a135a688616a518fc483212eef79de0d7de5be94/crates/trishul-snmp-py/tests/test_decode_formatting.py) includes scratch growth past 64 bytes, long-to-short names/values, saved results checked after a later call, all supported fixture value types and out-of-range counter rejection. **22 binding tests passed on each uninstrumented release build**; both revisions also passed the pre-existing Rust `decode_unsigned_fast_path_and_9_byte_edge_cases` test. No new unsigned decoder or OID layout change is represented here.
+
+| Values/rows | Wire bytes | Wire SHA-256 | Typed varbind result SHA-256 |
+| --- | --- | --- | --- |
+| text/1 | 116 | `ae4a093afec359ba7adae8608c5026259dbeff9586780336052e9329181c6b9a` | `2ae83f32a86164b226b1b171f02e88a8b167b9da8a899a048f4b934cd3796aea` |
+| text/25 | 774 | `788c1de0372ae10102def261139d403ec389e32aa4ebdea7635092ea72f6aada` | `b8e8e25805b82c263a66dcaa34db5fd5e1011148547cb6f1f3798c175a640fa1` |
+| text/100 | 2811 | `08848aec59d2f180e7cafe6bb58cb7516c064d8728ddbe351dab75e768bdf7f6` | `34c3ba5e17536287600b7d1a3e0603d3893f255db3a0ab9b72c3bcad5676b55c` |
+| text/1000 | 27441 | `8a54dbaec4c48f2eecd6956b06126a3c2ff2289de4da3f61ea50ddd5c73f5a9a` | `5b59d4b19fb28bf37200073d63792fe5abe4dabc936a47da40801bbfbc0f6835` |
+| mixed/1 | 116 | `ae4a093afec359ba7adae8608c5026259dbeff9586780336052e9329181c6b9a` | `2ae83f32a86164b226b1b171f02e88a8b167b9da8a899a048f4b934cd3796aea` |
+| mixed/25 | 639 | `4f8e555cefe33b265f3775812b354657d9c105461b33a3a79aab5056cd0a8957` | `2e8f79036be3af24632680cf558b0ec12523bff8adf6c849daf215fe2b8f3b6d` |
+| mixed/100 | 2307 | `a52057ae45632700fd6ffb875c448320d3262d24a0f1a37a84d724b133448c4e` | `6ac62cf07d83fc1bbcb511dbb77932b43f4f61167afce4aeffad74351c8ba1ad` |
+| mixed/1000 | 22204 | `ba2d8188e13e8f1598b1414400a9756352e3cd5b470f5b28c30c7b42d298a2c3` | `0ab2d4812ec2d0420084fbfdec7401c8aee4655c526fa781d3e4444fadd2e97b` |
+| no-text/1 | 74 | `087387b7d6947c86b1d01b8ddcebe5df8c6c260e3bdd78d6237554e0afb20109` | `ae2e611813bf43dea2212d7c4340afe63ca501da08dd1af08743068f5f484169` |
+| no-text/25 | 551 | `ecdce5da8fbedbd68e03b999ce04cf3c6a6487693978a66db9ebc69698054f02` | `a262be48c47aeef552001a9797e0eca2f8fdd7b45e86762d79e4af946cadb589` |
+| no-text/100 | 2045 | `4ffb9dab62b3844bf8283f0abc32697a81a9e12dee892db26e61d842e8c7e703` | `984fbdc122650717f6c1a6f2024c12898bab636040b49d92c27e46a3633227b2` |
+| no-text/1000 | 19766 | `18ba147090c419664c7a5668afee33106c9ea7b7f3f9c53a1bd882f880b95204` | `f1f060d5363b6da1e6ac9b4242e43b8e521fed33f4b08bd3228aa82ee62c9742` |
+
+Historical [workflow](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/a135a688616a518fc483212eef79de0d7de5be94/.github/workflows/stage-c37-format.yml), [driver/build commands and probes](https://github.com/tosumitdhaka/trishul-snmp-rust/tree/a135a688616a518fc483212eef79de0d7de5be94/.github/bench/c37-format), [paired job output](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52237745366/job/161539893097), and [raw artifact](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52237745366/artifacts/18027480524) (30-day retention). The artifact includes per-call samples, raw allocation windows and source/binary hashes. Raw JSONL SHA-256: `012cdca011cf9cd4f8a6def0127bb7f43b7469b3311a95e810d4498315c82a37`; uploaded archive SHA-256: `f892cfad46774aa1f2404e36e5b1c70ce22711ca63bbe255557b80398ddbf690`. The gated measurement workflow and Rust allocator overlay are not shipped or part of normal CI.
+
+</details>
