@@ -7,7 +7,8 @@ use trishul_snmp::{Manager, Oid, SnmpValue, Target, V2cConfig, WalkOptions};
 
 #[cfg(feature = "v3")]
 use trishul_snmp::{
-    AuthKey, AuthProtocol, PrivKey, PrivProtocol, UsmLocalEngine, UsmUser, V3Config,
+    AuthKey, AuthProtocol, ErrorStatus, PrivKey, PrivProtocol, UsmLocalEngine, UsmUser, V3Config,
+    VarBind,
 };
 
 #[path = "support/fleet.rs"]
@@ -161,6 +162,21 @@ fn bench_client_loopback(c: &mut Criterion) {
     // 3. v3 authPriv (SHA-256 + AES-128) warm GET & 200-OID bulkwalk
     #[cfg(feature = "v3")]
     {
+        // Independent release-mode expectations, never inferred from the response.
+        let uptime = VarBind::new(
+            Oid::from_arcs(&[1, 3, 6, 1, 2, 1, 1, 3, 0]).unwrap(),
+            SnmpValue::TimeTicks(42),
+        );
+        let expected: Vec<VarBind> = make_200_subtree_objects()
+            .into_iter()
+            .skip(1)
+            .take(200)
+            .map(|(target, data)| match (target, data) {
+                (Target::Numeric(oid), ObjectValue::Static(value)) => VarBind::new(oid, value),
+                _ => panic!("non-static benchmark row"),
+            })
+            .collect();
+        assert_eq!(expected.len(), 200);
         let (v3_manager, v3_responder, v3_task) = rt.block_on(async {
             let user = UsmUser::auth_priv(
                 "benchuser",
@@ -192,13 +208,19 @@ fn bench_client_loopback(c: &mut Criterion) {
                 .await
                 .unwrap();
             // Warmup discovery + KDF cache
-            let _ = mgr.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap();
+            let response = mgr.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap();
+            assert_eq!(response.error_status, ErrorStatus::NoError);
+            assert_eq!(response.error_index, 0);
+            assert_eq!(response.varbinds.as_slice(), std::slice::from_ref(&uptime));
             (mgr, resp, t)
         });
 
         c.bench_function("client_loopback/v3_authpriv_get", |b| {
             b.to_async(&rt).iter(|| async {
-                black_box(v3_manager.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap());
+                let response = v3_manager.get(["1.3.6.1.2.1.1.3.0"]).await.unwrap();
+                assert_eq!(response.error_status, ErrorStatus::NoError);
+                assert_eq!(response.error_index, 0);
+                assert_eq!(response.varbinds.as_slice(), std::slice::from_ref(&uptime));
             });
         });
 
@@ -211,7 +233,7 @@ fn bench_client_loopback(c: &mut Criterion) {
                     .bulkwalk("1.3.6.1.4.1.99999.1.1", opts)
                     .await
                     .unwrap();
-                debug_assert_eq!(rows.len(), 200);
+                assert_eq!(rows, expected);
                 black_box(rows);
             });
         });
