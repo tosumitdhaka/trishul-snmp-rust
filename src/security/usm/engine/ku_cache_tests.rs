@@ -49,7 +49,15 @@ fn shared_parallel_first_use_inserts_once_per_key() {
     });
     assert_eq!(cache.len(), 2);
     let singleton = UsmKeyCache::with_capacity(0);
-    assert!(singleton.get_or_derive(AuthProtocol::Sha256, b"fixture-a").1);
-    assert!(singleton.get_or_derive(AuthProtocol::Sha256, b"fixture-b").1);
+    assert!(
+        singleton
+            .get_or_derive(AuthProtocol::Sha256, b"fixture-a")
+            .1
+    );
+    assert!(
+        singleton
+            .get_or_derive(AuthProtocol::Sha256, b"fixture-b")
+            .1
+    );
     assert_eq!(singleton.len(), 1);
 }
