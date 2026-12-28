@@ -975,3 +975,5 @@ fn usm_user_rejects_underlength_localized_priv_key() {
         "{err}"
     );
 }
+
+mod plaintext_oracle;
