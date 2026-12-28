@@ -5,11 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased] (target: 0.2.5)
 
 ### Fixed
 
-- Python `V2cClient.get_many` and `V3Client.get_many` now return a batch error (for example a timeout or invalid OID) without issuing extra per-OID requests. A response with an agent error or unexpected varbind count still falls back to ordered single-OID results (#23).
+- Python `V2cClient.get_many` and `V3Client.get_many` raise the mapped batch exception without starting a binding-level fallback for each OID. A response with an agent error or an unexpected varbind count still falls back to ordered single-OID requests. Transport retries and the Rust manager's `tooBig` splitting are unchanged (#23, #41).
+- Replaced the removed nightly rustdoc feature gate used on docs.rs and added a CI regression check (#27). This does not rebuild earlier releases on docs.rs.
+
+### Changed
+
+- MIB lookup borrows each OID prefix rather than constructing a new owned probe. Sidecar precedence and ownership of results are unchanged (#25, #42).
+- Shared UDP delivery reserves a queue slot before copying. Eligible dispatchers can share an immutable receive buffer; public raw subscribers still get independent, mutable vectors (#34, #43).
+- Python `SharedPoller` reuses the owned host and community values when looking up an existing session. When formatting varbinds, it reuses a scratch buffer for OID and IPv4 values. The 12-arc inline OID layout is unchanged (#35, #37, #43).
+
+### Benchmarks and tests
+
+- Compared the [v0.2.4 release source with this candidate](docs/benchmarks/release-v0.2.4-v0.2.5.md) in six paired runs. Long MIB prefix and miss throughput improved by 16.5% and 40.8% on the local 5,000-object fixture. Warm 64-target Python polling saved 128 Rust allocations per batch with little throughput change. Some individual Python p99s more than doubled; this is not a general latency guarantee.
+- Added a same-revision comparison of generic and production shared UDP polling. This measures two paths, not a release speedup (#24, #42). See the [benchmark methods and limitations](docs/benchmarks.md).
+- Fixed the SNMPv3 benchmark's peer setup and added release-mode checks for decoded GETs and all 200 walk rows. The candidate includes the benchmark repair and regression tests, **not** the experimental discovery, engine-ID, key-cache or plaintext encoding changes. The combined measurements could not rule out a material p99 regression; the separate plaintext experiment consistently slowed encoding a one-varbind `noAuthNoPriv` GET. [Evidence and disposition](docs/benchmarks/stage-d-disposition.md) (#36, #44).
+
+## [0.2.4] - 2026-12-21
+
+### Fixed
+
 - **Concurrent SNMPv3 `EngineRecoveryPending` race & leaked waiter entries (#30)**: Keyed pending SNMPv3 recovery reports by `msg_id` (`UsmEngineState::recovery_by_msg_id` with FIFO oldest-entry eviction via `recovery_order`, bounded at 64 entries) with `SecurityModel::take_recovery_for_msg_id`, keeping `recovery_report` synchronized on `take_recovery()` and avoiding fallback cross-delivery when `inbound_msg_id` is `Some(_)`. Stored `(request_id, WaiterSlot)` in `msg_id_waiters` so `RequestDispatcher::claim_error_waiter` removes the matching `request_waiters` entry in O(1) so error/recovery paths never leave stale entries.
 - **`v1_get_bulk` empty non-repeater handling & `error_index` remapping (#31)**: Preserved empty `NoError` `GetNext` responses for non-repeaters and repeaters as `SnmpValue::EndOfMibView`, and remapped forwarded `error_index` to the caller's 1-based input OID index instead of the single-OID sub-request index.
 - **`V3ReplayGuard::check_with_auth` LRU ordering (#32)**: Deferred `touch_engine` until after boots, time-window, and duplicate-salt checks succeed (and skipped redundant touches for newly adopted engines) so rejected or replayed packets cannot keep stale engine entries hot in the LRU cache.

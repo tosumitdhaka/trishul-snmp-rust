@@ -1,6 +1,6 @@
 # Rust Library Guide (`trishul-snmp`)
 
-This guide covers practical, copy-pasteable patterns for `trishul-snmp` (`v0.2.2` / `v0.2.3`) beyond the basic quickstart in [`README.md`](../README.md).
+This guide covers practical, copy-pasteable patterns for `trishul-snmp` (`v0.2.x`) beyond the basic quickstart in [`README.md`](../README.md).
 
 ## 1. Ergonomic OID Construction (`oid!`) & Single-VarBind `get_one`
 
@@ -82,8 +82,8 @@ async fn poll_fleet_v3(hosts: &[&str]) -> Result<(), trishul_snmp::Error> {
 ```
 
 - `Manager::connect_v1_shared`, `Manager::connect_v2c_shared`, and `Manager::connect_v3_shared` multiplex all targets over one socket (supporting concurrent tasks targeting the same peer).
-- `UsmKeyCache` avoids repeating the 1 MiB RFC 3414 `password_to_ku` KDF per device (bounded LRU cache, default 1,024 entries).
-- `EngineCache` avoids repeating the RFC 3414 engine-discovery round-trip on reconnect while advancing `engineTime` monotonically (bounded LRU cache, default 4,096 entries).
+- `UsmKeyCache` avoids repeating the 1 MiB RFC 3414 `password_to_ku` KDF per device (256 shared entries by default; hits do not change insertion order). Each model also has separate, 64-entry LRU caches for localized keys.
+- `EngineCache` avoids repeating the RFC 3414 engine-discovery round-trip on reconnect while advancing `engineTime` monotonically (4,096 entries by default; reads do not promote entries, and updating an existing key does not move it).
 
 ## 3. Prebound Sockets (`UdpClient::from_socket` / `from_std_socket`)
 

@@ -1,4 +1,4 @@
-# `trishul-snmp-rust` Architecture (`v0.2.3`)
+# `trishul-snmp-rust` Architecture (`v0.2.x`)
 
 This document describes the current architecture of `trishul-snmp-rust` — workspace layout, module dependency DAG, zero-copy BER/OID/USM internals, concurrent transport multiplexing, notification/responder pipelines, error taxonomy, and deterministic test seams.
 
@@ -7,7 +7,7 @@ This document describes the current architecture of `trishul-snmp-rust` — work
 | Area | Choice |
 |---|---|
 | **Safety** | `#![forbid(unsafe_code)]` across library, CLI, and PyO3 bindings; `Zeroizing` key material and redacted `Debug` on all credentials |
-| **Codec** | Hand-rolled zero-copy reverse `BerWriter` and slice-borrowing `BerReader` (strict BER/DER validation; `rasn` is `dev-dependencies` only for differential pin tests) |
+| **Codec** | Forward-writing `BerWriter` and slice-borrowing `BerReader` (strict BER/DER validation; `rasn` is `dev-dependencies` only for differential pin tests) |
 | **OID & VarBind Memory** | 12-arc inline `Oid` (56 B, zero heap allocs for typical OIDs); `SnmpValue` (32 B, `ObjectIdentifier(Box<Oid>)`); boxed `Option<Box<VarBindEnrichment>>` (`VarBind` = 96 B) |
 | **Async Runtime** | Async-first on Tokio; concurrent request-ID/msg-ID demultiplexing with no session-wide lock |
 | **Crypto** | Pure-Rust RustCrypto (`hmac`, `md-5`, `sha1`, `sha2`, `aes`, `cfb-mode`, `des`, `subtle`, `zeroize`); DES-CBC intentionally unsupported |
@@ -33,7 +33,7 @@ trishul-snmp-rust/
 │   │   ├── value.rs                # SnmpValue enum (Integer(i32), Box<Oid>, Ipv4Addr, etc.)
 │   │   └── varbind.rs              # VarBind (96 B), boxed VarBindEnrichment, Response, ErrorStatus
 │   ├── codec/
-│   │   ├── mod.rs                  # Zero-copy BerWriter (reverse) & BerReader (borrowing)
+│   │   ├── mod.rs                  # BerWriter (nested-length backfill) & BerReader (borrowing)
 │   │   ├── types_codec.rs          # Strict BER encode/decode for Oid & SnmpValue
 │   │   ├── pdu.rs                  # Typed Pdu (Standard | V1Trap), StandardPduKind, V1TrapFields
 │   │   ├── message.rs              # SNMPv1/v2c SnmpMessage encode/decode & version checks
@@ -87,7 +87,7 @@ trishul-snmp-rust/
 ## 3. Core Subsystems
 
 ### 3.1 Zero-Copy BER Codec (`src/codec/`)
-- **Encode (`BerWriter`):** Writes ASN.1 TLV fields **in reverse** into a single pre-sized `Vec<u8>`, computing exact definite lengths as frames close without temporary buffers or two-pass length calculation. For SNMPv3 authenticated packets, `encode_v3_message_with_auth_offset` writes a zeroed `authParams` placeholder and returns its exact byte offset so `stamp_auth` splices the truncated HMAC in place.
+- **Encode (`BerWriter`):** Appends ASN.1 TLV fields in order. When a nested frame closes, the writer backfills its definite length and adjusts tracked offsets. A complete SNMPv3 packet may use intermediate buffers; this is not a single-allocation guarantee. For SNMPv3 authenticated packets, `encode_v3_message_with_auth_offset` writes a zeroed `authParams` placeholder and returns its exact byte offset so `stamp_auth` splices the truncated HMAC in place.
 - **Decode (`BerReader`):** Borrows `&[u8]` slices directly with zero intermediate TLV allocations, rejecting indefinite lengths, constructed `OCTET STRING`s, trailing bytes, non-minimal unsigned integer encodings, oversized integers, and OIDs exceeding `MAX_OID_ARCS` (128).
 - **Regression Pins:** `tests/rasn_pins.rs` retains `rasn` as a dev-dependency to cross-check wire semantics alongside `fixtures/wire-golden/` and 7 `cargo-fuzz` targets.
 
@@ -100,8 +100,8 @@ trishul-snmp-rust/
 - **Enum Dispatch (`SecurityModel`):** Static `Community(CommunityModel) | Usm(Box<UsmModel>)` dispatch returning typed `UnwrapOutcome` (`Ok`, `NotForUs`, `Malformed`, `AuthFailed`, `EngineRecoveryPending`).
 - **Pre-Compiled Key Templates:** `CompiledAuthKey` caches the pre-keyed HMAC state and `CompiledPrivCipher` caches expanded AES/3DES key schedules, eliminating per-packet KDF and key-schedule setup.
 - **Bounded Shared Caches (`src/security/usm/engine.rs`):**
-  - `UsmKeyCache`: Thread-safe bounded LRU (default 1,024 entries) sharing RFC 3414 `Ku` keys across sessions using identical passphrases.
-  - `EngineCache`: Thread-safe bounded LRU (default 4,096 entries) sharing discovered `(engine_id, engine_boots, engine_time, monotonic_ref)` per `(host, port)`, updated automatically on `usmStatsNotInTimeWindows` recovery or `Manager::rediscover_engine()`.
+  - `UsmKeyCache`: Shares RFC 3414 `Ku` keys across sessions with the same authentication protocol and passphrase. The shared cache holds 256 entries by default and evicts in insertion order, without promoting hits. Per-model localized-key caches are separate 64-entry LRUs.
+  - `EngineCache`: Bounded cache (default 4,096 entries; insertion order, not access order) sharing discovered `(engine_id, engine_boots, engine_time, monotonic_ref)` per `(host, port)`, updated automatically on `usmStatsNotInTimeWindows` recovery or `Manager::rediscover_engine()`.
 - **Strict RFC 3414 Enforcement:** Enforces asymmetric ±150 s time windows, boot-rollback rejection, `authNoPriv` `notInTimeWindows` REPORT recovery under `authPriv`, `msgID`/`msgMaxSize` validation, and `Zeroizing` on all key material and passphrases.
 
 ### 3.4 Transport & Concurrent Multiplexing (`src/transport/`)

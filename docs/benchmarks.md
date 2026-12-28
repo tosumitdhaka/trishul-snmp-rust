@@ -7,7 +7,9 @@ This document records reproducible performance benchmarks for `trishul-snmp-rust
 3. **`trishul-snmp-rust v0.2.0` vs `trishul-snmp` (Python `v0.7.2`) vs `pysnmp 7.1.32`** — microbenchmarks, walk/bulkwalk/responder/fleet/5k-MIB workloads, end-to-end UDP loopback throughput, and cold startup latency.
 4. **PyO3 Python Bindings (`trishul-snmp-rust`)** — calling `trishul-snmp-rust v0.2.0` directly from Python across real FFI (with GIL release during Tokio I/O and full Python object marshaling).
 5. **`v0.2.3` Hot-Path Optimization Delta** — measured loopback throughput and latency gains from Phase 2 Waves 1–3 optimizations over the `v0.2.2` baseline.
-6. [Shared UDP polling and MIB prefix lookup](#shared-udp-polling-and-mib-prefix-lookup) — synthetic fixtures, measured on the unreleased changes in PR #42.
+6. [Shared UDP polling and MIB prefix lookup](#shared-udp-polling-and-mib-prefix-lookup) — synthetic fixtures measured at PR #42 before the shared-transport changes in PR #43. These are not v0.2.5 end-to-end release figures.
+7. [Stage D results and disposition](benchmarks/stage-d-disposition.md) records the repaired USM benchmark and four experiments. None of their runtime changes is included in the conservative v0.2.5 candidate.
+8. [v0.2.4 vs the conservative v0.2.5 candidate](benchmarks/release-v0.2.4-v0.2.5.md): six paired runs of native MIB lookup and shared UDP polling, Python batch requests, warm polling and row decoding, plus common-dependency controls and all tail warnings.
 
 ## Running the Criterion Suite
 
@@ -27,7 +29,7 @@ cargo bench --all-features --bench codec
 |---|---|
 | `benches/codec.rs` | BER v2c 1-VB `GetRequest` & 25-VB `Response` encode/decode |
 | `benches/oid.rs` | `Oid::parse`, `Oid::display`, `Oid::clone`, and prefix matching |
-| `benches/usm.rs` | `password_to_ku`, `stamp_auth`, `verify_auth`, and warm v3 `authPriv` wrap/unwrap |
+| `benches/usm.rs` | Warm v3 SHA-256/AES-128 `authPriv` wrap and unwrap, with an explicitly established synthetic peer |
 | `benches/mib.rs` | Fixture bundle `enrich_varbinds` and 5,000-object MIB `lookup_exact` / `lookup_prefix` |
 | `benches/responder.rs` | 1,500-OID bulk load, `lookup_exact`, `lookup_next_many(25)`, and loopback GET / GETBULK |
 | `benches/client_loopback.rs` | Sequential & concurrent (16/32-task) v2c GET, 16-target shared-socket fleet polling, 200-OID `walk` & `bulkwalk`, and v3 `authPriv` GET / `bulkwalk` |

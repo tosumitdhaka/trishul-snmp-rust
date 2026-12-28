@@ -101,7 +101,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends snmpd snmp
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: TSNMP_SNMPD=1 cargo test --locked --all-features --test conformance_snmpd -- --ignored
+      - run: TSNMP_SNMPD=1 cargo test --locked --all-features --test conformance_snmpd -- --ignored --show-output
 
   python-bindings:
     name: Python Bindings (PyO3)
@@ -120,13 +120,8 @@ jobs:
             crates/trishul-snmp-py -> target
       - run: cargo fmt --manifest-path crates/trishul-snmp-py/Cargo.toml -- --check
       - run: cargo clippy --manifest-path crates/trishul-snmp-py/Cargo.toml -- -D warnings
-      - name: Build and test Python bindings
-        run: |
-          python -m venv .venv
-          . .venv/bin/activate
-          python -m pip install --upgrade pip maturin pytest
-          maturin develop --manifest-path crates/trishul-snmp-py/Cargo.toml --release
-          pytest -v crates/trishul-snmp-py/tests
+      - name: Build and test the installed Python wheel
+        run: bash .github/scripts/test-installed-wheel.sh
 
   security:
     name: Security Audit & Deny

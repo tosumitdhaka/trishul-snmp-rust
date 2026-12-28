@@ -1,7 +1,8 @@
 use super::*;
 use crate::codec::pdu::PduKind;
 use crate::codec::v3::{
-    MSG_FLAG_REPORTABLE, UsmSecurityParameters, encode_scoped_pdu, encode_v3_message,
+    MSG_FLAG_REPORTABLE, UsmSecurityParameters, decode_v3_message, encode_scoped_pdu,
+    encode_v3_message,
 };
 use crate::security::usm::kdf::{auth_localized_key_length, localize_key};
 use crate::types::value::SnmpValue;
@@ -98,6 +99,43 @@ fn discovered_with(auth: AuthProtocol) -> UsmModel {
     let model = UsmModel::new(user("simulator", auth), Vec::new(), None, clock(), rng());
     model.adopt_engine_state(engine_id(), 2, 500);
     model
+}
+
+#[test]
+fn outbound_peer_snapshot_preserves_owned_ids_and_clone_isolation() {
+    // Discovery limits the length, but the public direct-adopt path does not.
+    for len in [1, 5, 32, 33, 255] {
+        let model = fresh_with(AuthProtocol::Sha256).with_context_engine_id(b"proxy".to_vec());
+        let id = vec![0x81; len];
+        model.adopt_engine_state(id.clone(), 3, 100);
+        let clone = model.clone();
+        let mut diagnostic_id = model.peer_engine_id();
+        diagnostic_id.fill(0);
+        assert_eq!(model.peer_engine_id(), id);
+
+        let pdu = get_pdu();
+        let first = model.wrap_pdu(&pdu).unwrap();
+        model.adopt_engine_state(id.clone(), 4, 1);
+        let rebooted = model.wrap_pdu(&pdu).unwrap();
+        model.adopt_engine_state(vec![0x82; 8], 1, 0);
+        model.state.lock_unpoisoned().clear_peer_state();
+        assert!(model.wrap_pdu(&pdu).is_err());
+        assert_eq!(clone.peer_engine_id(), id);
+
+        let view = decode_v3_message(&first).unwrap();
+        let later = decode_v3_message(&rebooted).unwrap();
+        assert_eq!(view.usm_params.engine_id, id);
+        assert_eq!(later.usm_params.engine_id, id);
+        assert_eq!(
+            (view.usm_params.engine_boots, later.usm_params.engine_boots),
+            (3, 4)
+        );
+        assert_ne!(view.msg_id, later.msg_id);
+        let (proxy, _, decoded) = decode_scoped_pdu_ref(&view.msg_data_bytes).unwrap();
+        assert_eq!(proxy, b"proxy");
+        assert_eq!(decoded, pdu);
+        assert_eq!(clone.unwrap_message(&first), UnwrapOutcome::Ok(pdu));
+    }
 }
 
 #[test]
@@ -433,6 +471,41 @@ fn parse_discovery_response_accepts_valid_report() {
     let bytes = discovery_report(&[0x80, 0x00, 0x01, 0x02, 0x03], 7, 9876);
     model.parse_discovery_response(&bytes, 1).unwrap();
     assert_eq!(model.peer_engine_id(), vec![0x80, 0x00, 0x01, 0x02, 0x03]);
+}
+
+#[test]
+fn discovery_owns_accepted_state_and_preserves_it_on_rejection() {
+    let cache = Arc::new(EngineCache::new());
+    let host = "127.0.0.1";
+    let port = 161;
+    let model =
+        fresh_with(AuthProtocol::None).with_engine_cache(Arc::clone(&cache), host.into(), port);
+    let engine = [0x80; 32];
+    let mut report = discovery_report(&engine, 3, 77);
+    model.parse_discovery_response(&report, 1).unwrap();
+    report.fill(0);
+    let saved = cache.get(host, port).unwrap();
+    assert_eq!(saved.engine_id, engine);
+    assert_eq!((saved.engine_boots, saved.engine_time), (3, 77));
+
+    // Neither a bad envelope nor a rejected REPORT may replace known-good state.
+    for (bytes, expected_id, reason) in [
+        (discovery_report(&[0x81; 5], 4, 1), 7, "probe msgID"),
+        (discovery_report(&[0x81; 4], 4, 1), 1, "RFC 3411 bounds"),
+        (discovery_report(&[0x81; 5], -1, 1), 1, "invalid response"),
+        (discovery_report(&[0x81; 5], 4, -1), 1, "invalid response"),
+    ] {
+        let result = model.parse_discovery_response(&bytes, expected_id);
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains(reason), "{err}");
+        let state = model.state.lock_unpoisoned();
+        assert_eq!(state.peer_engine_id, engine);
+        assert_eq!((state.peer_engine_boots, state.peer_engine_time), (3, 77));
+        assert_eq!(state.monotonic_ref, Some(saved.monotonic_ref));
+        drop(state);
+        assert_eq!(cache.get(host, port).unwrap(), saved);
+    }
 }
 
 #[test]
@@ -902,3 +975,5 @@ fn usm_user_rejects_underlength_localized_priv_key() {
         "{err}"
     );
 }
+
+mod plaintext_oracle;
