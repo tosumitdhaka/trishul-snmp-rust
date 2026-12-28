@@ -460,6 +460,16 @@ impl std::fmt::Debug for V3Config {
     }
 }
 
+// A real discovered engine ID fits in 32 bytes (RFC 3411). The snapshot
+// borrows only wrap-local scratch, never the model state or its lock guard.
+const INLINE_PEER_ID_BYTES: usize = 32;
+
+struct OutboundEngine<'a> {
+    engine_id: Cow<'a, [u8]>,
+    engine_boots: u32,
+    engine_time: u32,
+}
+
 /// The USM security model.
 ///
 /// Interior mutability: all engine state lives behind one `std::sync::Mutex`
@@ -591,9 +601,10 @@ impl UsmModel {
             self.user.priv_protocol(),
         );
         let priv_proto = self.user.priv_protocol();
+        let mut peer_id = [0; INLINE_PEER_ID_BYTES];
         let (engine, msg_id, salt, compiled) = {
             let mut state = self.state.lock_unpoisoned();
-            let engine = self.select_outbound_engine(pdu.kind(), &mut state, now)?;
+            let engine = self.select_outbound_engine(pdu.kind(), &mut state, now, &mut peer_id)?;
             let msg_id = state.next_msg_id();
             let compiled = self.compiled_keys(&engine.engine_id, &mut state)?;
             let salt = match priv_proto {
@@ -1107,12 +1118,13 @@ impl UsmModel {
 
     // ── engine selection / recovery ────────────────────────────────────────
 
-    fn select_outbound_engine(
+    fn select_outbound_engine<'a>(
         &self,
         kind: PduKind,
         state: &mut UsmEngineState,
         now: Duration,
-    ) -> Result<UsmLocalEngine, Error> {
+        peer_id: &'a mut [u8; INLINE_PEER_ID_BYTES],
+    ) -> Result<OutboundEngine<'a>, Error> {
         if kind == PduKind::SnmpV2Trap {
             let local = self.local_engine.as_ref().ok_or_else(|| {
                 Error::Protocol(ProtocolError::new(
@@ -1122,7 +1134,11 @@ impl UsmModel {
             })?;
             let (advanced, anchor) = advance_local_engine(local, state.local_engine_anchor, now);
             state.local_engine_anchor = anchor;
-            return Ok(advanced);
+            return Ok(OutboundEngine {
+                engine_id: Cow::Owned(advanced.engine_id),
+                engine_boots: advanced.engine_boots,
+                engine_time: advanced.engine_time,
+            });
         }
         if state.peer_engine_id.is_empty() {
             return Err(Error::Protocol(ProtocolError::new(
@@ -1130,8 +1146,16 @@ impl UsmModel {
             )));
         }
         let (engine_boots, engine_time) = state.current_engine_boots_and_time(now);
-        Ok(UsmLocalEngine {
-            engine_id: state.peer_engine_id.clone(),
+        let id = state.peer_engine_id.as_slice();
+        let engine_id = if let Some(buf) = peer_id.get_mut(..id.len()) {
+            buf.copy_from_slice(id);
+            Cow::Borrowed(&*buf)
+        } else {
+            // Preserve unrestricted IDs accepted via public direct adoption.
+            Cow::Owned(id.to_vec())
+        };
+        Ok(OutboundEngine {
+            engine_id,
             engine_boots,
             engine_time,
         })
