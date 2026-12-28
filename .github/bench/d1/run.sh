@@ -31,7 +31,9 @@ PY
   mkdir -p "$wd/examples/d0"
   python3 .github/bench/d1/extend_probe.py "$wd"
   sha256sum "$wd/examples/d0_probe.rs" | cut -d' ' -f1 > "$T/evidence/probe-$arm.sha"
-  for kind in plain alloc; do
+  kinds=(plain alloc)
+  if [[ "${D1_TAIL_ONLY:-0}" = 1 ]]; then kinds=(plain); fi
+  for kind in "${kinds[@]}"; do
     target="$T/target-$arm-$kind"; build="$T/build-$arm-$kind"
     cp "$wd/.github/bench/stage-d/$kind.rs" "$wd/examples/d0/counter.rs"
     (cd "$wd"; CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$build" cargo build --locked --release --all-features --example d0_probe --message-format=json > "$T/$arm-$kind.cargo.jsonl")
@@ -50,5 +52,10 @@ PY
 done
 cmp "$T/evidence/probe-A.sha" "$T/evidence/probe-B.sha"
 sha256sum "$T"/bin/* | tee "$T/evidence/bin.sha"
-test "$(cut -d' ' -f1 "$T/evidence/bin.sha" | sort -u | wc -l)" -eq 4
-python3 .github/bench/d1/pairs.py "$T/bin" "$T/evidence" "$cpu"
+if [[ "${D1_TAIL_ONLY:-0}" = 1 ]]; then
+  test "$(cut -d' ' -f1 "$T/evidence/bin.sha" | sort -u | wc -l)" -eq 2
+  python3 .github/bench/d1/tails.py "$T/bin" "$T/evidence" "$cpu"
+else
+  test "$(cut -d' ' -f1 "$T/evidence/bin.sha" | sort -u | wc -l)" -eq 4
+  python3 .github/bench/d1/pairs.py "$T/bin" "$T/evidence" "$cpu"
+fi
