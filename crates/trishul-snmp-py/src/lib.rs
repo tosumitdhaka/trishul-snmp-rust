@@ -649,7 +649,7 @@ impl SharedPoller {
                             let _permit = permit_sem.acquire_owned().await.map_err(|e| {
                                 Error::InvalidInput(format!("semaphore closed: {e}"))
                             })?;
-                            let key = (host.clone(), port, community.clone());
+                            let key = (host, port, community);
                             let cached = {
                                 let guard = sessions_ref
                                     .read()
@@ -659,7 +659,7 @@ impl SharedPoller {
                             let (mgr, ephemeral) = if let Some(mgr) = cached {
                                 (mgr, false)
                             } else {
-                                let cfg = V2cConfig::new(host, community)
+                                let cfg = V2cConfig::new(key.0.as_str(), key.2.as_str())
                                     .with_port(port)
                                     .with_timeout(timeout)
                                     .with_retries(retries);
