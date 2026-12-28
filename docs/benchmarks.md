@@ -253,3 +253,83 @@ On a 128-arc miss the borrowed probes eliminated **115 allocations and 32,200 re
 The original 16-target Criterion control in this **earlier** run measured production at 1.0203× generic throughput on the candidate. It used fixed generic-then-production order and a different host and harness from the supplemental latency run; those figures should not be combined.
 
 [Exact MIB timing/allocation commands](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/bfc4ba9954b47e29e343e6420d43b03a77aac61f/.github/workflows/stage-b-measurements.yml) · [Job log with all six medians and confidence intervals](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52161567378/job/161295474280) · [Raw Criterion samples and allocation CSVs; 30-day retention](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52161567378/artifacts/17997261652), SHA-256 `d2e2a39bb13f4397f89229ae5dfc7a263151ac29109e6ea9ba6fba700df30705`. To run the retained time benchmarks: `cargo bench --locked --all-features --bench mib -- 'mib/lookup_'`. The allocator and latency probes were measurement tools, not changes to the library or permanent CI jobs.
+
+## Shared receive buffers: four-session fan-out and full queues
+
+**Unreleased experiment for [#34](https://github.com/tosumitdhaka/trishul-snmp-rust/issues/34), [PR #43](https://github.com/tosumitdhaka/trishul-snmp-rust/pull/43).** When four polling sessions share one peer, a single inbound packet can be delivered to four subscribers. The baseline copied the packet before checking each subscriber's bounded queue. The candidate checks for a free slot first. Specialized dispatchers can share one immutable `Arc<[u8]>` on multi-subscriber peers; public callers still receive independent, mutable vectors. A sole subscriber still takes the owned-vector path.
+
+**Result:** For four sessions polling 1,200-byte values at concurrency 32, the candidate requested about three fewer allocations per operation (24.03 → 21.03) and 3,750 fewer bytes (43,015 → 39,265). Median paired throughput was 1.0334× baseline; per-request p99 was 0.9465× baseline. Both improved in all six pairs. A single specialized subscriber did not save allocations; its small sequential GET throughput varied little (1.0051× paired median). The results do not imply an improvement for every topology or for deployed networks.
+
+### Experiment
+
+The [baseline](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/35bd0edbfe62a49f4f6e17b118c218952e1127a3) adds only the measurement harness to [post-#42 main](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/d3f339fc7ea8a3ac8bd74ffb4e2d0ac726b6e46b). The [candidate](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/b3c2d1fc46db3cf799703727e989defc837c5024) uses the same fixtures, lockfile and optimized build flags. Six alternating baseline/candidate process pairs per topology ran on one AMD EPYC 7763 runner (Linux 7.0.0-1024-azure, x86-64, Rust and Cargo 1.101.0), pinned to CPUs 0–1 with two Tokio workers. Time and allocation measurements used separate executables. The 14 existing Criterion fleet arms also smoke-tested on both revisions; the timings below are from the matched workload, not from those smoke tests or a comparison against a published release.
+
+Topology labels are **peers / sessions per peer / concurrent requests**. Small GETs return a `TimeTicks` value. The 1,200 B GET returns that many octets in its value, not a 1,200-byte wire packet. BULK is one GETBULK operation returning 16 checked varbinds, each with a 64-byte value. Both dispatcher arms used loopback, the same two-second request timeout and zero retries. Each non-pressure process warmed 512 operations and validated 8,192 measured responses, including status, response count, OIDs and values. Across both revisions and six pairs, 1,081,344 timed GET/GETBULK operations completed with no reported channel drops.
+
+The **Queue** controls use raw public subscribers: three prefilled 256-slot queues and one paced, consuming subscriber on the same peer. For each revision and packet size, 12,288 measured datagrams reached the active consumer and exactly 36,864 deliveries were dropped at the three full queues. Each stored packet's sequence and payload were checked. These are expected channel-delivery drops, not lost network datagrams. With 4,096-byte packets, reserving before copying cut allocation calls per datagram from 5 to 2 and requested bytes from 16,576 to 4,320 without changing those counts.
+
+### Timings and allocation counts
+
+Cells show baseline → candidate medians of six process measurements. GET latency measures the awaited client operation (not time until the task starts); pressure latency includes sending the packet and receiving it at the active subscriber. Throughput includes batch scheduling and validation. RSS is the whole process's high-water mark, including the local responder and harness, not per-packet memory.
+
+| Case | Operations/s | p50 / p95 / p99 (µs) | Peak RSS (KiB) |
+|---|---:|---:|---:|
+| Prod 1/1/1 small GET | 11,761 → 11,811 | 53.3 / 65.7 / 73.3 → 53.5 / 65.8 / 73.3 | 3,800 → 3,830 |
+| Prod 16/1/16 small GET | 55,074 → 55,138 | 201.7 / 253.1 / 269.9 → 201.0 / 253.1 / 270.4 | 4,358 → 4,354 |
+| Prod 16/1/32 small GET | 62,945 → 62,841 | 345.9 / 445.0 / 486.4 → 346.2 / 445.9 / 490.7 | 4,426 → 4,446 |
+| Generic 16/1/16 small GET | 54,309 → 54,178 | 203.4 / 256.2 / 276.0 → 203.5 / 256.5 / 274.4 | 4,428 → 4,352 |
+| Generic 1/2/16 small GET | 50,654 → 51,044 | 217.3 / 259.2 / 285.2 → 217.6 / 258.6 / 279.3 | 3,968 → 3,902 |
+| Prod 1/2/16 small GET | 51,312 → 51,401 | 215.9 / 257.0 / 285.2 → 214.7 / 255.8 / 282.8 | 3,942 → 3,938 |
+| Prod 1/4/32 small GET | 52,099 → 52,974 | 402.4 / 498.2 / 560.5 → 394.2 / 491.8 / 552.5 | 3,984 → 4,008 |
+| Prod 1/1/16 1200 B GET | 49,289 → 49,371 | 224.5 / 274.0 / 297.1 → 225.0 / 273.4 / 297.4 | 4,222 → 4,334 |
+| Prod 1/2/16 1200 B GET | 47,475 → 47,679 | 231.6 / 279.5 / 314.5 → 231.2 / 278.9 / 312.0 | 4,192 → 4,210 |
+| Prod 1/4/32 1200 B GET | 46,144 → 47,614 | 441.2 / 563.0 / 649.6 → 426.9 / 548.2 / 617.4 | 4,402 → 4,454 |
+| Prod 1/4/16 BULK | 34,557 → 35,440 | 304.7 / 389.0 / 419.3 → 298.5 / 374.3 / 407.7 | 4,340 → 4,216 |
+| Queue 1/4/1 64 B | 30,319 → 30,344 | 32.1 / 34.5 / 50.2 → 32.1 / 34.5 / 50.2 | 3,810 → 3,846 |
+| Queue 1/4/1 4096 B | 28,979 → 29,267 | 33.4 / 36.0 / 52.2 → 33.1 / 35.6 / 52.3 | 6,680 → 6,642 |
+
+The separate calibrated counting process includes other Rust allocations in the workload (Tokio, manager, responder and harness), not just the receive buffer. Reallocation requests are shown separately, not included in byte or allocation-call totals. Generic controls kept their call counts but requested about 32 extra bytes per operation with 16 peers and 64 extra bytes with two sessions on one peer.
+
+| Case | Allocation calls/op | Requested bytes/op | Reallocation calls/op | Requested reallocation bytes/op |
+|---|---:|---:|---:|---:|
+| Prod 1/1/1 small GET | 14.000 → 14.000 | 3,019.0 → 3,019.0 | 0.0 → 0.0 | 0.0 → 0.0 |
+| Prod 16/1/16 small GET | 13.066 → 13.066 | 2,956.6 → 2,956.6 | 0.0 → 0.0 | 0.0 → 0.0 |
+| Prod 16/1/32 small GET | 13.035 → 13.035 | 2,954.4 → 2,954.4 | 0.0 → 0.0 | 0.0 → 0.0 |
+| Generic 16/1/16 small GET | 16.066 → 16.066 | 3,663.6 → 3,695.6 | 0.0 → 0.0 | 0.0 → 0.0 |
+| Generic 1/2/16 small GET | 19.063 → 19.063 | 3,996.5 → 4,060.5 | 0.0 → 0.0 | 0.0 → 0.0 |
+| Prod 1/2/16 small GET | 15.063 → 14.063 | 3,096.0 → 3,069.0 | 0.0 → 0.0 | 0.0 → 0.0 |
+| Prod 1/4/32 small GET | 19.031 → 16.031 | 3,380.5 → 3,259.5 | 0.0 → 0.0 | 0.0 → 0.0 |
+| Prod 1/1/16 1200 B GET | 15.063 → 15.063 | 13,760.5 → 13,760.5 | 2.0 → 2.0 | 3,735.0 → 3,735.0 |
+| Prod 1/2/16 1200 B GET | 18.063 → 17.063 | 23,514.0 → 22,277.0 | 2.0 → 2.0 | 3,739.5 → 3,739.5 |
+| Prod 1/4/32 1200 B GET | 24.031 → 21.031 | 43,015.5 → 39,265.3 | 2.0 → 2.0 | 3,741.8 → 3,741.8 |
+| Prod 1/4/16 BULK | 100.062 → 97.064 | 47,741.1 → 43,758.3 | 2.0 → 2.0 | 3,060.0 → 3,060.0 |
+| Queue 1/4/1 64 B | 5.000 → 2.000 | 448.0 → 288.0 | 0.0 → 0.0 | 0.0 → 0.0 |
+| Queue 1/4/1 4096 B | 5.000 → 2.000 | 16,576.0 → 4,320.0 | 0.0 → 0.0 | 0.0 → 0.0 |
+
+**Paired candidate/baseline ratios**, median (min–max) across six process pairs. Above 1 means more throughput, higher tail latency, or higher peak RSS, respectively. The paired medians need not equal the ratios of the table medians.
+
+| Case | Operations/s | p99 latency | Peak RSS |
+|---|---:|---:|---:|
+| Prod 1/1/1 small GET | 1.0051 (0.9955–1.0080) | 0.9939 (0.9860–1.0214) | 1.0121 (0.9705–1.0888) |
+| Prod 16/1/16 small GET | 1.0022 (0.9912–1.0135) | 0.9992 (0.9829–1.0124) | 0.9968 (0.9393–1.0187) |
+| Prod 16/1/32 small GET | 0.9978 (0.9866–1.0127) | 1.0003 (0.9567–1.0504) | 1.0242 (0.9563–1.0372) |
+| Generic 16/1/16 small GET | 0.9978 (0.9892–1.0057) | 0.9938 (0.9767–1.0108) | 0.9949 (0.9467–1.0279) |
+| Generic 1/2/16 small GET | 1.0077 (0.9996–1.0133) | 0.9839 (0.9716–0.9947) | 0.9834 (0.9312–1.0248) |
+| Prod 1/2/16 small GET | 0.9989 (0.9945–1.0211) | 0.9996 (0.9487–1.0062) | 0.9864 (0.9421–1.0597) |
+| Prod 1/4/32 small GET | 1.0131 (0.9968–1.0450) | 0.9940 (0.9530–1.0163) | 0.9991 (0.9696–1.0400) |
+| Prod 1/1/16 1200 B GET | 0.9986 (0.9944–1.0070) | 1.0065 (0.9785–1.0164) | 1.0118 (0.9943–1.0362) |
+| Prod 1/2/16 1200 B GET | 1.0053 (0.9659–1.0101) | 0.9903 (0.9391–1.0500) | 1.0034 (0.9924–1.0363) |
+| Prod 1/4/32 1200 B GET | 1.0334 (1.0181–1.0590) | 0.9465 (0.9261–0.9848) | 1.0037 (0.9864–1.0416) |
+| Prod 1/4/16 BULK | 1.0277 (1.0173–1.0302) | 0.9726 (0.9464–0.9881) | 0.9723 (0.9613–0.9991) |
+| Queue 1/4/1 64 B | 1.0009 (0.9947–1.0128) | 1.0033 (0.9627–1.0724) | 1.0038 (0.9760–1.0389) |
+| Queue 1/4/1 4096 B | 1.0092 (0.9993–1.0173) | 0.9955 (0.9598–1.0332) | 1.0003 (0.9781–1.0114) |
+
+[Exact timing and allocation commands](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/b3c2d1fc46db3cf799703727e989defc837c5024/.github/workflows/stage-c34.yml) · [Matched job log](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52186643815/job/161376463342) · [Raw durations, process CSVs and provenance; 30-day retention](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52186643815/artifacts/18007360651), SHA-256 `b8cba017b6502b6aebd6d6050782b42b88d4ed6ff4c8f62d5589ca3380474523`. The temporary probes, allocator and workflow are not part of the shipping library or regular CI.
+
+### Rust 1.88 V3 compatibility check
+
+The [first MSRV test run](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52186643688/job/161376463538) saw a timeout on the first manager's GET after **both** authenticated sessions had connected, using two distinct peers, a 300 ms timeout and zero retries. Those peers did not use the multi-subscriber Arc path; other shared routing code did change. The original test and its timeout were left unchanged.
+
+The [matched Rust 1.88 diagnostic](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52193283868/job/161397798353) recorded every process, alternating revisions on the same runner. On **each** revision: 20/20 runs of the unchanged failing test, 6/6 runs of its original 17-test parallel suite, 10/10 runs of the added same-peer regression and 2/2 runs of the expanded 18-test suite passed. Both revisions received the same test-only overlay for the last two groups. All **76 process outcomes** passed, as did the [ordinary workspace MSRV job](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52193283838/job/161397798547). The new regression verifies two independent discovery exchanges, distinct authenticated GET results, owned mutable raw-observer frames and orderly deregistration on one shared peer. The original timeout was **not reproduced**; its cause remains unexplained. No timeout, retry, authentication or shipping code was changed to make it pass.
+
+[Diagnostic commands and exact tested revisions](https://github.com/tosumitdhaka/trishul-snmp-rust/blob/d73d6b191903a8836a9d4b5ad81464b343154575/.github/workflows/stage-c34.yml) · [Per-process outputs and provenance; 30-day retention](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52193283868/artifacts/18009621359), SHA-256 `9d41b2160caeddd19d7a37fd57052c9b01bb2f8cf3fb00443ca02e83be86b208`.

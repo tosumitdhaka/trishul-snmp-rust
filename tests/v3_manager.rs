@@ -580,10 +580,7 @@ async fn shared_peer_v3_discovery_and_authenticated_gets_keep_payloads_independe
         );
     }
 
-    let (first, second) = tokio::join!(
-        a.get(["1.3.6.1.2.1.1.1.0"]),
-        b.get(["1.3.6.1.2.1.1.3.0"])
-    );
+    let (first, second) = tokio::join!(a.get(["1.3.6.1.2.1.1.1.0"]), b.get(["1.3.6.1.2.1.1.3.0"]));
     let first = first.unwrap();
     let second = second.unwrap();
     for response in [&first, &second] {
