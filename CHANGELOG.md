@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Benchmarks and tests
 
+- Compared the [v0.2.4 release source with this candidate](docs/benchmarks/release-v0.2.4-v0.2.5.md) in six paired runs. Long MIB prefix and miss throughput improved by 16.5% and 40.8% on the local 5,000-object fixture. Warm 64-target Python polling saved 128 Rust allocations per batch with little throughput change. Some individual Python p99s more than doubled; this is not a general latency guarantee.
 - Added a same-revision comparison of generic and production shared UDP polling. This measures two paths, not a release speedup (#24, #42). See the [benchmark methods and limitations](docs/benchmarks.md).
 - Fixed the SNMPv3 benchmark's peer setup and added release-mode checks for decoded GETs and all 200 walk rows. The candidate includes the benchmark repair and regression tests, **not** the experimental discovery, engine-ID, key-cache or plaintext encoding changes. The combined measurements could not rule out a material p99 regression; the separate plaintext experiment consistently slowed encoding a one-varbind `noAuthNoPriv` GET. [Evidence and disposition](docs/benchmarks/stage-d-disposition.md) (#36, #44).
 

@@ -9,6 +9,7 @@ This document records reproducible performance benchmarks for `trishul-snmp-rust
 5. **`v0.2.3` Hot-Path Optimization Delta** — measured loopback throughput and latency gains from Phase 2 Waves 1–3 optimizations over the `v0.2.2` baseline.
 6. [Shared UDP polling and MIB prefix lookup](#shared-udp-polling-and-mib-prefix-lookup) — synthetic fixtures measured at PR #42 before the shared-transport changes in PR #43. These are not v0.2.5 end-to-end release figures.
 7. [Stage D results and disposition](benchmarks/stage-d-disposition.md) records the repaired USM benchmark and four experiments. None of their runtime changes is included in the conservative v0.2.5 candidate.
+8. [v0.2.4 vs the conservative v0.2.5 candidate](benchmarks/release-v0.2.4-v0.2.5.md): six paired runs of native MIB lookup and shared UDP polling, Python batch requests, warm polling and row decoding, plus common-dependency controls and all tail warnings.
 
 ## Running the Criterion Suite
 

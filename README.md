@@ -78,6 +78,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full module dependenc
 
 ## Benchmarks
 
+[**v0.2.4 → v0.2.5 candidate: paired Rust and Python measurements**](docs/benchmarks/release-v0.2.4-v0.2.5.md) · On a 5,000-object fixture, 128-arc MIB misses gained 40.8% in throughput and fell from 117 to 2 allocations. Fleet throughput moved little. See the per-workload results, including the Python p99 outliers; the candidate is not published.
+
 Every table below compares **same-ecosystem alternatives** apples-to-apples on the same idle Linux `x86_64` host (2-vCPU Intel Xeon 6985P-C, `rustc 1.100.1` `--release` with `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `CPython 3.11.2`, Net-SNMP `5.9.3`) over `127.0.0.1` UDP loopback against the same external 301-OID `SnmpResponder`. Rust library and CLI tables compare the pre-sprint `v0.1.1` release (`2026-10-06`) against the measured `v0.2.3` release and the ecosystem flagbearer. These figures measure local protocol processing and loopback UDP, not WAN/device latency.
 
 ### 1. Native Rust Library: `trishul-snmp` vs. `snmp2` (Rust Ecosystem Flagbearer)
