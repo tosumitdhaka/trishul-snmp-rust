@@ -15,26 +15,60 @@ def unique(p,old,new):
  t=p.read_text();assert t.count(old)==1,(p,old,t.count(old));p.write_text(t.replace(old,new,1))
 def wt(name):
  d=tmp/name;subprocess.run(["git","worktree","add","--detach",str(d),base],check=True);assert cap(["git","rev-parse","HEAD"],d)==base;return d
-def change14(d):
- for f in ["src/types/oid.rs","src/codec/types_codec.rs"]:unique(d/f,"const INLINE_ARCS: usize = 12;","const INLINE_ARCS: usize = 14;")
-def logpatch(d,name): (out/name).write_text(cap(["git","diff","--","src"],d)+"\n")
-assert cap(["git","rev-parse","HEAD^"])==base
-changes=cap(["git","diff","--name-only",base,"HEAD"]).splitlines()
-assert changes and all(n.startswith(".github/bench/c37-layout/") or n==".github/workflows/stage-c37-layout.yml" for n in changes),changes
-ap=sorted(os.sched_getaffinity(0));assert len(ap)>=2;os.sched_setaffinity(0,ap[:2]);mask=sorted(os.sched_getaffinity(0))
-flags=os.environ.get("RUSTFLAGS","");globs=["--locked","--release","--all-features","-p","trishul-snmp"]
-meta={"base":base,"head":cap(["git","rev-parse","HEAD"]),"changes":changes,"affinity":mask,"runner":cap(["uname","-a"]),"cpu":cap(["lscpu"]),"rust":cap(["rustc","-vV"]),"cargo":cap(["cargo","-V"]),"flags":flags,"cargo_args":globs,"lock_sha256":sha(root/"Cargo.lock"),"helper_sha256":{p.name:sha(p) for p in H.iterdir() if p.is_file()},"pairs":["AB","BA"]*3,"tokio_threads":2,"apc_length_source":"https://github.com/networkupstools/nut/blob/ef4de71aeb48f2f63ae06498ad6a6f2679ec6a3f/drivers/apc-mib.c","apc_unique_literal_lengths":{"13":4,"14":61,"16":9,"18":48},"synthetic_mix_1000":[[2,5],[9,235],[12,200],[13,250],[14,250],[32,50],[128,10]],"warning":"Driver literal lengths are not observed polling frequencies. Both layouts use synthetic inputs. No external service or hardware was polled."}
-(out/"metadata.json").write_text(json.dumps(meta,indent=2))
-# Build stock12 before stock14; retain every original guard in both worktrees.
-a=wt("A");g=wt("B-stock");change14(g);logpatch(g,"two-thresholds-only.patch")
-assert len([l for l in (out/"two-thresholds-only.patch").read_text().splitlines() if l.startswith("+") and not l.startswith("+++")])==2
-os.environ["CARGO_TARGET_DIR"]=str(tmp/"guard-target")
-logrun(["cargo","check","--lib",*globs],"stock12-check.txt",a)
-# stock Oid bound test is real and is NOT modified or run under relaxed guards.
-logrun(["cargo","test","--lib",*globs,"size_of_oid_is_at_most_56","--","--nocapture"],"stock12-bound-test.txt",a)
-assert re.search(r"test result: ok\. 1 passed", (out/"stock12-bound-test.txt").read_text())
-rc=logrun(["cargo","check","--lib",*globs,"--message-format=json"],"stock14-check.jsonl",g,False)
+files=["src/types/oid.rs","src/codec/types_codec.rs"]
 guards={"src/types/oid.rs":("Oid",56),"src/types/varbind.rs":("VarBind",104)}
+def orig(f):return subprocess.check_output(["git","show",base+":"+f],cwd=root)
+def change14(d):
+ for f in files:unique(d/f,"const INLINE_ARCS: usize = 12;","const INLINE_ARCS: usize = 14;")
+def logpatch(d,name): (out/name).write_text(cap(["git","diff","--","src"],d)+"\n")
+def verify_sources(d,n,replacements=None):
+ replacements=replacements or {}
+ for f in set(files)|set(guards):
+  expected=orig(f).decode()
+  if f in files:
+   token="const INLINE_ARCS: usize = 12;"
+   assert expected.count(token)==1;expected=expected.replace(token,f"const INLINE_ARCS: usize = {n};")
+  if f in replacements:
+   a,b=replacements[f];assert expected.count(a)==1;expected=expected.replace(a,b,1)
+  assert (d/f).read_bytes()==expected.encode(),(d,f)
+  print("SOURCE",d/f,sha(d/f),cap(["git","hash-object",f],d),flush=True)
+ changed=cap(["git","diff","--name-only","--","src"],d).splitlines()
+ assert sorted(changed)==sorted((set(files) if n==14 else set())|set(replacements)),(changed,n,replacements)
+ assert sha(d/"Cargo.lock")==sha(root/"Cargo.lock")
+ assert cap(["git","rev-parse","HEAD"],d)==base
+def fresh_target(label):
+ # Cargo versions supporting build.build-dir may otherwise separate intermediates
+ # from target-dir. Explicitly isolate both (and disable any compiler wrappers).
+ d=tmp/("target-"+label);assert not d.exists(),d
+ os.environ.update(CARGO_TARGET_DIR=str(d),CARGO_BUILD_TARGET_DIR=str(d),
+                   CARGO_BUILD_BUILD_DIR=str(d),CARGO_INCREMENTAL="0",
+                   RUSTC_WRAPPER="",RUSTC_WORKSPACE_WRAPPER="")
+ print("FRESH TARGET & BUILD DIRECTORY",label,d,flush=True);return d
+def record_compile(d,name,td):
+ lines=(out/name).read_text().splitlines()
+ cmd=[l for l in lines if "Running " in l and "--crate-name trishul_snmp " in l and "src/lib.rs" in l and str(td) in l]
+ assert cmd,(d,name,"Missing real rustc invocation for core library in fresh build.")
+ print("RUSTC",d/"Cargo.toml",cmd[0],flush=True)
+ outlibs=[]
+ for line in lines:
+  if not line.startswith("{"):continue
+  j=json.loads(line)
+  if j.get("reason")=="compiler-artifact" and j["target"]["name"].replace("-","_")=="trishul_snmp" and j["target"]["src_path"].endswith("/src/lib.rs"):
+   assert pathlib.Path(j["target"]["src_path"]).resolve()==(d/"src/lib.rs").resolve(),j
+   assert not j["fresh"],j
+   for p in map(P,j["filenames"]):
+    assert p.is_relative_to(td),p
+    if p.is_file():outlibs.append([str(p),sha(p)])
+ if outlibs:print("CORE ARTIFACTS",json.dumps(outlibs),flush=True)
+ return outlibs
+def cargo(d,sub,opts,log,ok=True):
+ return logrun(["cargo",sub,"-v","--manifest-path",str(d/"Cargo.toml"),*globs,*opts],log,d,ok)
+def remove_target(td):
+ assert td.parent==tmp and td.name.startswith("target-") and td.is_dir()
+ shutil.rmtree(td)
+def primary(m,d):
+ paths={str((d/P(s["file_name"])).resolve().relative_to(d.resolve())) for s in m["spans"] if s["is_primary"]}
+ assert len(paths)==1,(d,m);return paths.pop()
 def errors(file):
  result=[]
  for line in (out/file).read_text().splitlines():
@@ -42,43 +76,91 @@ def errors(file):
   j=json.loads(line)
   if j.get("reason")=="compiler-message" and j["message"]["level"]=="error":result.append(j["message"])
  return result
-b=wt("B-diag");change14(b);issues=[]
-if rc:
- for m in errors("stock14-check.jsonl"):
-  paths={s["file_name"] for s in m["spans"] if s["is_primary"]};assert len(paths)==1,m;f=next(iter(paths));assert f in guards and m["code"]["code"]=="E0080",m
-  typ,bound=guards[f];exact=f"const _: () = assert!(std::mem::size_of::<{typ}>() <= {bound});";assert exact in m["rendered"],m;issues.append(f)
- assert issues and len(set(issues))==len(issues),issues
- (out/"stock14-errors.txt").write_text("\n".join(m["rendered"] for m in errors("stock14-check.jsonl")))
- print((out/"stock14-errors.txt").read_text(),flush=True)
- # Ask rustc to report actual widths for only the failed layout assertions, in
- # the disposable diagnostic tree. Do not change the bound unit test.
- for f in issues:
-  t,bound=guards[f];unique(b/f,f"const _: () = assert!(std::mem::size_of::<{t}>() <= {bound});",f"const _: [(); {bound}] = [(); std::mem::size_of::<{t}>()];")
- logpatch(b,"diagnostic-width-readout.patch")
- assert logrun(["cargo","check","--lib",*globs,"--message-format=json"],"width-readout.jsonl",b,False)!=0
- seen=set()
- for m in errors("width-readout.jsonl"):
-  f=next(s["file_name"] for s in m["spans"] if s["is_primary"]);assert f in issues and m["code"]["code"]=="E0308",m
-  t,bound=guards[f];match=re.search(r"(?:array with a size of|expected an array with a size of) "+str(bound)+r".*?(?:with a size of|size is) (\d+)",m["rendered"],re.S)
-  assert match,m["rendered"];actual=int(match[1]);assert bound<actual<=bound+16,(bound,actual)
-  unique(b/f,f"const _: [(); {bound}] = [(); std::mem::size_of::<{t}>()];",f"const _: () = assert!(std::mem::size_of::<{t}>() == {actual});");seen.add(f)
- assert set(issues)==seen
-logpatch(b,"diagnostic-measurement-only.patch")
-decision={"stock14_exit":rc,"failing_stock_guards":issues,"stock12_bound_intact":True,"shipping":"retain 12; no threshold or size-bound change is part of this PR","stock14_patch_sha256":sha(out/"two-thresholds-only.patch"),"diagnostic_overlay_sha256":sha(out/"diagnostic-measurement-only.patch")}
+previous="a8170e8926a32d11701b8c12824b77f604aed9c2"
+assert cap(["git","rev-parse","HEAD^"])==previous and cap(["git","rev-parse","HEAD^^"])==base
+changes=cap(["git","diff","--name-only",base,"HEAD"]).splitlines()
+assert set(changes)=={".github/workflows/stage-c37-layout.yml",*[".github/bench/c37-layout/"+n for n in ("driver.py","probe.rs","allocator.rs")]},changes
+ap=sorted(os.sched_getaffinity(0));assert len(ap)>=2;os.sched_setaffinity(0,ap[:2]);mask=sorted(os.sched_getaffinity(0))
+flags=os.environ.get("RUSTFLAGS","");globs=["--locked","--release","--all-features","-p","trishul-snmp"]
+meta={"base":base,"head":cap(["git","rev-parse","HEAD"]),"changes":changes,"affinity":mask,"runner":cap(["uname","-a"]),"cpu":cap(["lscpu"]),"rust":cap(["rustc","-vV"]),"cargo":cap(["cargo","-V"]),"flags":flags,"cargo_args":globs,"lock_sha256":sha(root/"Cargo.lock"),"helper_sha256":{p.name:sha(p) for p in H.iterdir() if p.is_file()},"pairs":["AB","BA"]*3,"tokio_threads":2,"apc_length_source":"https://github.com/networkupstools/nut/blob/ef4de71aeb48f2f63ae06498ad6a6f2679ec6a3f/drivers/apc-mib.c","apc_unique_literal_lengths":{"13":4,"14":61,"16":9,"18":48},"synthetic_mix_1000":[[2,5],[9,235],[12,200],[13,250],[14,250],[32,50],[128,10]],"warning":"Driver literal lengths are not observed polling frequencies. Both layouts use synthetic inputs. No external service or hardware was polled."}
+meta["excluded_prior_run"]="52254670704: shared output directories; both binaries acted as capacity 12. Do not pool."
+(out/"metadata.json").write_text(json.dumps(meta,indent=2))
+a=wt("A");g=wt("B-stock");change14(g);verify_sources(a,12);verify_sources(g,14)
+logpatch(g,"two-thresholds-only.patch")
+assert sum(l.startswith("+") and not l.startswith("+++") for l in (out/"two-thresholds-only.patch").read_text().splitlines())==2
+td=fresh_target("guard12")
+cargo(a,"check",["--lib","--message-format=json"],"stock12-check.txt")
+assert record_compile(a,"stock12-check.txt",td)
+cargo(a,"test",["--lib","size_of_oid_is_at_most_56","--","--nocapture"],"stock12-bound-test.txt")
+assert re.search(r"test result: ok\. 1 passed",(out/"stock12-bound-test.txt").read_text())
+remove_target(td)
+td=fresh_target("stock14")
+rc=cargo(g,"check",["--lib","--message-format=json"],"stock14-check.jsonl",False)
+record_compile(g,"stock14-check.jsonl",td)
+assert rc!=0,"UNEXPECTED independent 14 stock build passed: STOP; do not label results"
+err=errors("stock14-check.jsonl");assert err
+issues=[]
+for m in err:
+ f=primary(m,g);assert f in guards and m["code"]["code"]=="E0080",m
+ typ,bound=guards[f];exact=f"const _: () = assert!(std::mem::size_of::<{typ}>() <= {bound});"
+ assert any(exact in line["text"] for s in m["spans"] if s["is_primary"] for line in s["text"]),m
+ issues.append(f)
+assert "src/types/oid.rs" in issues and len(set(issues))==len(issues),issues
+(out/"stock14-errors.txt").write_text("\n".join(m["rendered"] for m in err));print((out/"stock14-errors.txt").read_text(),flush=True)
+remove_target(td)
+# A *third* isolated build asks rustc for the widths without modifying stock14.
+w=wt("B-width-readout");change14(w);width_patch={};widths={}
+for f in issues:
+ t,bound=guards[f];old=f"const _: () = assert!(std::mem::size_of::<{t}>() <= {bound});"
+ readout=f"const _: [(); {bound}] = [(); std::mem::size_of::<{t}>()];"
+ width_patch[f]=(old,readout);unique(w/f,old,readout)
+verify_sources(w,14,width_patch);logpatch(w,"diagnostic-width-readout.patch")
+td=fresh_target("width14")
+assert cargo(w,"check",["--lib","--message-format=json"],"width-readout.jsonl",False)!=0
+record_compile(w,"width-readout.jsonl",td)
+for m in errors("width-readout.jsonl"):
+ f=primary(m,w)
+ assert f in issues and f not in widths and m["code"]["code"]=="E0308",m
+ _,bound=guards[f]
+ matches=set(re.findall(r"(?:found (?:one|an array) (?:with a size of|of length) )(\d+)",m["rendered"]))
+ assert len(matches)==1,m["rendered"];actual=int(matches.pop());assert bound<actual<=bound+16,(bound,actual)
+ widths[f]=actual;print("RUSTC WIDTH",f,actual,m["rendered"],flush=True)
+assert set(issues)==set(widths);remove_target(td)
+b=wt("B-diag");change14(b);diag={}
+for f,actual in widths.items():
+ t,_=guards[f];diag[f]=(width_patch[f][0],f"const _: () = assert!(std::mem::size_of::<{t}>() == {actual});")
+ unique(b/f,*diag[f])
+verify_sources(b,14,diag);logpatch(b,"diagnostic-measurement-only.patch")
+td=fresh_target("diag14");cargo(b,"check",["--lib","--message-format=json"],"diagnostic-check.txt")
+assert record_compile(b,"diagnostic-check.txt",td);remove_target(td)
+decision={"stock14_exit":rc,"failing_stock_guards":issues,"observed_widths":widths,"stock12_bound_intact":True,"shipping":"retain 12; no threshold or size-bound change is part of this PR","stock14_patch_sha256":sha(out/"two-thresholds-only.patch"),"diagnostic_overlay_sha256":sha(out/"diagnostic-measurement-only.patch")}
 print("STOCK GATE",json.dumps(decision),flush=True);(out/"stock-gate.json").write_text(json.dumps(decision,indent=2))
-bins={}
-for arm,d in [("A",a),("B",b)]:
- assert sha(d/"Cargo.lock")==meta["lock_sha256"]
- # Identical injected probes, benchmark modules and locks. Independent binaries;
- # no allocator override compiled in the timing executable.
+bins={};ident={};hashes={}
+for arm,d,n in [("A",a,12),("B",b,14)]:
+ verify_sources(d,n,diag if n==14 else None)
  x=d/"examples";parts=x/"c37parts";parts.mkdir(parents=True);shutil.copy(H/"allocator.rs",parts);shutil.copy(H/"probe.rs",parts)
  for name,pre in [("timing","const COUNT:bool=false;mod counter {pub fn calibrate(){} pub fn measure(_:impl FnMut())->[u64;4]{unreachable!()}}"),("alloc",'const COUNT:bool=true;#[path="c37parts/allocator.rs"] mod counter;')]:
   (x/f"c37_{name}.rs").write_text(pre+'\n#[path="../benches/support/mib_fixture.rs"] mod fixture;\ninclude!("c37parts/probe.rs");\n')
- os.environ["CARGO_TARGET_DIR"]=str(tmp/"probe-target")
- logrun(["cargo","build",*globs,"--example","c37_timing","--example","c37_alloc"],f"build-{arm}.txt",d)
- bins[arm]={}
+ td=fresh_target(f"perf{n}");cargo(d,"build",["--example","c37_timing","--example","c37_alloc","--message-format=json"],f"build-{arm}.txt")
+ assert record_compile(d,f"build-{arm}.txt",td)
+ bins[arm]={};ident[arm]={};hashes[arm]={}
  for name in ["timing","alloc"]:
-  path=tmp/f"{name}-{arm}";shutil.copy2(tmp/"probe-target/release/examples"/f"c37_{name}",path);bins[arm][name]=path
+  path=tmp/f"{name}-{arm}";shutil.copy2(td/"release/examples"/f"c37_{name}",path);bins[arm][name]=path;hashes[arm][name]=sha(path)
+  rows=[json.loads(l) for l in cap([str(path),"identity"]).splitlines()]
+  assert [r["arcs"] for r in rows]==[12,13,14,32],rows
+  assert [r["inline"] for r in rows]==[k<=n for k in [12,13,14,32]],rows
+  for r in rows:
+   if arm=="A":assert 0<r["oid_bytes"]<=56 and 0<r["varbind_bytes"]<=104,r
+   if arm=="B":
+    assert r["oid_bytes"]==widths["src/types/oid.rs"],r
+    assert r["varbind_bytes"]==widths["src/types/varbind.rs"] if "src/types/varbind.rs" in widths else 0<r["varbind_bytes"]<=104,r
+   if name=="alloc":
+    assert r["clone_counts"]==([0,0,0,0] if r["arcs"]<=n else [1,4*r["arcs"],0,0]),r
+   else:assert r["clone_counts"] is None
+  ident[arm][name]=rows;print("BINARY IDENTITY",arm,name,hashes[arm][name],json.dumps(rows),flush=True)
+ remove_target(td)
+for exe in ("timing","alloc"):assert hashes["A"][exe]!=hashes["B"][exe]
+(out/"treatment-identity.json").write_text(json.dumps({"sha256":hashes,"identity":ident},indent=2))
 with (out/"raw.jsonl").open("w") as raw:
  def emit(arm,p,name,args):
   cmd=[str(bins[arm][name]),*args];data=cap(cmd).splitlines();assert data
@@ -95,6 +177,8 @@ with (out/"raw.jsonl").open("w") as raw:
 raw=[json.loads(l) for l in (out/"raw.jsonl").read_text().splitlines()]
 for x in raw:
  if x["kind"]=="sizes":print("LAYOUT",json.dumps(x))
+ if x["kind"]=="alloc" and x["op"]=="clone" and x["cohort"] in ("12","13","14","32"):
+  assert x["alloc_calls"]==x["n"]*int(int(x["cohort"])>(12 if x["arm"]=="A" else 14)),x
 for p in range(6):
  achecks=sorted((x["cohort"],x["wire_digest"],x["items"]) for x in raw if x["kind"]=="fixture" and x["pair"]==p and x["arm"]=="A")
  bchecks=sorted((x["cohort"],x["wire_digest"],x["items"]) for x in raw if x["kind"]=="fixture" and x["pair"]==p and x["arm"]=="B");assert len(achecks)==18 and achecks==bchecks
@@ -118,4 +202,4 @@ for (k,op,c,m),pairs in sorted(groups.items()):
  summary.append({"kind":k,"op":op,"cohort":c,"metric":m,"pairs":ab,"median_A":statistics.median(x[0] for x in ab),"median_B":statistics.median(x[1] for x in ab),"paired_delta_pct_median_range":([statistics.median(rat),min(rat),max(rat)] if len(rat)==6 else None)})
 (out/"summary.json").write_text(json.dumps(summary,indent=2));print("Records",len(raw),"raw_sha256",sha(out/"raw.jsonl"),"summary_sha256",sha(out/"summary.json"))
 for row in summary:
- if (row["kind"]=="alloc" and row["op"]=="clone" and row["metric"]=="alloc_calls") or (row["kind"]=="dense" and row["metric"] in ("vec_capacity_bytes","retained_rss_kib")) or (row["kind"]=="walk" and row["metric"] in ("batch_p50_ms","batch_p95_ms","requests")):print("CELL",json.dumps(row))
+ if (row["kind"]=="time" and (row["cohort"] in ("12","13","14","mix","apc_lengths") or row["op"]=="mib_5k")) or (row["kind"]=="alloc" and row["op"]=="clone" and row["metric"]=="alloc_calls") or (row["kind"]=="dense" and row["metric"] in ("vec_capacity_bytes","retained_rss_kib")) or (row["kind"]=="walk" and row["metric"] in ("batch_p50_ms","batch_p95_ms","requests")):print("CELL",json.dumps(row))

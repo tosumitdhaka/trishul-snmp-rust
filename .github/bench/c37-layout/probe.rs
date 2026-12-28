@@ -75,8 +75,25 @@ async fn walk(c:&str){
  println!("{}",json!({"kind":"walk","op":if bulk{"bulkwalk"}else{"walk"},"cohort":c,"n":32,"rows":200,"requests_preflight":rq,"responses_preflight":rp,"whole_walk_ns":samples,"peak_rss_kib":rss("VmHWM:")}));
  }responder.close();server.abort();let _=server.await;
 }
+// Behavioral treatment sentinel, checked before any timing. Compare addresses
+// while the Oid remains borrowed/pinned by the stack binding; no raw read.
+fn identity() {
+ if COUNT { counter::calibrate(); }
+ for n in [12,13,14,32] {
+  let arcs=key(n,0);
+  let o=Oid::from_arcs(&arcs).unwrap();
+  assert_eq!(o.arcs().len(),n);
+  let lo=std::ptr::from_ref(&o).addr();
+  let p=o.arcs().as_ptr().addr();
+  let inline=p>=lo && p.checked_add(n*size_of::<u32>()).unwrap()<=lo+size_of::<Oid>();
+  let clone_counts=if COUNT {
+   Some(counter::measure(|| {drop(black_box(black_box(&o).clone()));}))
+  } else {None};
+  println!("{}",json!({"arcs":n,"inline":inline,"clone_counts":clone_counts,"oid_bytes":size_of::<Oid>(),"varbind_bytes":size_of::<VarBind>()}));
+ }
+}
 fn main(){
  let args:Vec<_>=std::env::args().collect();match args[1].as_str(){
  "sizes"=>println!("{}",json!({"kind":"sizes","oid":[size_of::<Oid>(),align_of::<Oid>()],"value":[size_of::<SnmpValue>(),align_of::<SnmpValue>()],"varbind":[size_of::<VarBind>(),align_of::<VarBind>()]})),
- "micro"=>micro(),"dense"=>dense(&args[2]),"walk"=>tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(walk(&args[2])),_=>panic!("probe mode")}
+ "identity"=>identity(),"micro"=>micro(),"dense"=>dense(&args[2]),"walk"=>tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(walk(&args[2])),_=>panic!("probe mode")}
 }
