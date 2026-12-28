@@ -1,0 +1,31 @@
+name: Stage D0 stock USM fixture preflight
+on:
+  push:
+    branches: [perf/measured-usm-allocation-36]
+    paths: [.github/workflows/d0-stock-preflight.yml]
+permissions:
+  contents: read
+jobs:
+  stock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8c671e3ba2c4cf88f4e7fa454c52f89b9007861b
+          persist-credentials: false
+      - name: Exercise the unmodified post-C microbenchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 8c671e3ba2c4cf88f4e7fa454c52f89b9007861b
+          rustup toolchain install 1.101.0 --profile minimal
+          rustc +1.101.0 -Vv
+          sha256sum Cargo.lock benches/usm.rs
+          set +e
+          cargo +1.101.0 bench --locked --all-features --bench usm -- --test 2>&1 | tee "$RUNNER_TEMP/stock.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf 'stock release smoke exit=%s\n' "$code"
+          test "$code" -ne 0
+          grep -F 'SNMPv3 USM engine discovery has not completed; cannot wrap request' "$RUNNER_TEMP/stock.log"
