@@ -22,8 +22,9 @@ use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::{Pdu, PduKind, StandardPduKind};
 use crate::codec::v3::{
     MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, V3EncodeInput,
-    V3MessageRef, decode_scoped_pdu_ref, decode_v3_message_ref, encode_scoped_pdu,
-    encode_v3_message, encode_v3_message_with_auth_offset,
+    V3MessageRef, decode_scoped_pdu, decode_scoped_pdu_ref, decode_v3_message,
+    decode_v3_message_ref, encode_scoped_pdu, encode_v3_message,
+    encode_v3_message_with_auth_offset,
 };
 use crate::error::{EngineReport, Error, ProtocolError};
 use crate::security::usm::auth::CompiledAuthKey;
@@ -460,16 +461,6 @@ impl std::fmt::Debug for V3Config {
     }
 }
 
-// A real discovered engine ID fits in 32 bytes (RFC 3411). The snapshot
-// borrows only wrap-local scratch, never the model state or its lock guard.
-const INLINE_PEER_ID_BYTES: usize = 32;
-
-struct OutboundEngine<'a> {
-    engine_id: Cow<'a, [u8]>,
-    engine_boots: u32,
-    engine_time: u32,
-}
-
 /// The USM security model.
 ///
 /// Interior mutability: all engine state lives behind one `std::sync::Mutex`
@@ -601,10 +592,9 @@ impl UsmModel {
             self.user.priv_protocol(),
         );
         let priv_proto = self.user.priv_protocol();
-        let mut peer_id = [0; INLINE_PEER_ID_BYTES];
         let (engine, msg_id, salt, compiled) = {
             let mut state = self.state.lock_unpoisoned();
-            let engine = self.select_outbound_engine(pdu.kind(), &mut state, now, &mut peer_id)?;
+            let engine = self.select_outbound_engine(pdu.kind(), &mut state, now)?;
             let msg_id = state.next_msg_id();
             let compiled = self.compiled_keys(&engine.engine_id, &mut state)?;
             let salt = match priv_proto {
@@ -1061,7 +1051,7 @@ impl UsmModel {
     }
 
     fn parse_discovery_response(&self, data: &[u8], expected_msg_id: u32) -> Result<(), Error> {
-        let view = decode_v3_message_ref(data).map_err(|error| {
+        let view = decode_v3_message(data).map_err(|error| {
             Error::Protocol(ProtocolError::new(format!(
                 "Engine discovery: invalid response: {error}"
             )))
@@ -1073,7 +1063,7 @@ impl UsmModel {
             ))));
         }
         let (_engine_id, _context, pdu) =
-            decode_scoped_pdu_ref(view.msg_data_bytes).map_err(|error| {
+            decode_scoped_pdu(&view.msg_data_bytes).map_err(|error| {
                 Error::Protocol(ProtocolError::new(format!(
                     "Engine discovery: cannot decode ScopedPDU: {error}"
                 )))
@@ -1100,13 +1090,9 @@ impl UsmModel {
         let now = self.clock.monotonic();
         {
             let mut state = self.state.lock_unpoisoned();
-            state.adopt_engine_state(p.engine_id.to_vec(), boots, time, now);
+            state.adopt_engine_state(p.engine_id.clone(), boots, time, now);
         }
-        // The receive buffer goes away after discovery. Only a configured fleet
-        // cache needs an owned copy in addition to the model's peer identity.
-        if self.engine_cache.is_some() {
-            self.store_cached_engine(p.engine_id.to_vec(), boots, time, now);
-        }
+        self.store_cached_engine(p.engine_id.clone(), boots, time, now);
         crate::log::debug!(
             engine_id_len = p.engine_id.len(),
             engine_boots = boots,
@@ -1118,13 +1104,12 @@ impl UsmModel {
 
     // ── engine selection / recovery ────────────────────────────────────────
 
-    fn select_outbound_engine<'a>(
+    fn select_outbound_engine(
         &self,
         kind: PduKind,
         state: &mut UsmEngineState,
         now: Duration,
-        peer_id: &'a mut [u8; INLINE_PEER_ID_BYTES],
-    ) -> Result<OutboundEngine<'a>, Error> {
+    ) -> Result<UsmLocalEngine, Error> {
         if kind == PduKind::SnmpV2Trap {
             let local = self.local_engine.as_ref().ok_or_else(|| {
                 Error::Protocol(ProtocolError::new(
@@ -1134,11 +1119,7 @@ impl UsmModel {
             })?;
             let (advanced, anchor) = advance_local_engine(local, state.local_engine_anchor, now);
             state.local_engine_anchor = anchor;
-            return Ok(OutboundEngine {
-                engine_id: Cow::Owned(advanced.engine_id),
-                engine_boots: advanced.engine_boots,
-                engine_time: advanced.engine_time,
-            });
+            return Ok(advanced);
         }
         if state.peer_engine_id.is_empty() {
             return Err(Error::Protocol(ProtocolError::new(
@@ -1146,16 +1127,8 @@ impl UsmModel {
             )));
         }
         let (engine_boots, engine_time) = state.current_engine_boots_and_time(now);
-        let id = state.peer_engine_id.as_slice();
-        let engine_id = if let Some(buf) = peer_id.get_mut(..id.len()) {
-            buf.copy_from_slice(id);
-            Cow::Borrowed(&*buf)
-        } else {
-            // Preserve unrestricted IDs accepted via public direct adoption.
-            Cow::Owned(id.to_vec())
-        };
-        Ok(OutboundEngine {
-            engine_id,
+        Ok(UsmLocalEngine {
+            engine_id: state.peer_engine_id.clone(),
             engine_boots,
             engine_time,
         })

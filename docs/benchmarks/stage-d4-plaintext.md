@@ -1,5 +1,7 @@
 # Stage D4: plaintext ScopedPDU fusion was not accepted
 
+> **Experimental result, not in the v0.2.5 candidate.** The measurements below describe the pinned treatment, not the shipping runtime. See the [final Stage D disposition](stage-d-disposition.md).
+
 A draft encoder wrote the plaintext ScopedPDU directly into the final SNMPv3 buffer. It kept the existing auth tag location/stamp after final BER layout and the existing AES/3DES ciphertext path. **The experiment removed allocations but missed its latency and throughput gate on the smallest plaintext GET.** These are measurements of an experimental implementation, not gains in a published version.
 
 The control was [`51cb8bcc`](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/51cb8bccea755d7f4151c0446eb89bf5d15374a4), the accepted D3 code plus a common wire oracle. The candidate was [`980ea27b`](https://github.com/tosumitdhaka/trishul-snmp-rust/commit/980ea27b1db3fff2c456f6ea00a1b85043f23444). The [run and raw logs](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52334314832/job/161861107416) used the [frozen harness](https://github.com/tosumitdhaka/trishul-snmp-rust/tree/2af5a5c5aa5fe52d7e88b4bca6b24c4f3dfd74dd/.github/bench/d4). The [504 raw rows](stage-d4-plaintext.csv) preserve observations, including unfavorable tails. The original runner [artifact](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52334314832/artifacts/18067187406) has SHA-256 `b869fea66fe9eba706a1d81ec253d869d7ee6d59a8dd0cf768ac61bb4c4fc2e3`.

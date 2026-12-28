@@ -1,5 +1,7 @@
 # D2: snapshot the peer engine ID without allocating per ordinary outgoing request
 
+> **Experimental result, not in the v0.2.5 candidate.** The measurements below describe the pinned treatment, not the shipping runtime. See the [final Stage D disposition](stage-d-disposition.md).
+
 A discovered SNMPv3 peer has a 5–32-byte engine ID. The manager previously cloned its `Vec<u8>` under the model mutex on every outgoing wrap, even after discovery. The change copies at most 32 bytes into wrap-local storage in that same transaction. The private snapshot borrows that local storage, **not** the mutex guard or mutable model state. Encoding and authentication still happen after the lock is released. The ID remains owned by the state exactly as before.
 
 This does not truncate the public direct-adoption API: a longer ID still takes the original heap-copy path. Local traps keep their separately owned local authoritative identity, while peer INFORMs and proxy context IDs keep their original selection rules. No public type, wire format, cipher, authentication procedure, key-cache behavior, feature or package version changed in this experiment.

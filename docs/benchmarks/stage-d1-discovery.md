@@ -1,5 +1,7 @@
 # Stage D1: borrowing the discovery REPORT buffer
 
+> **Experimental result, not in the v0.2.5 candidate.** The measurements below describe the pinned treatment, not the shipping runtime. See the [final Stage D disposition](stage-d-disposition.md).
+
 **Scope:** SNMPv3 *cold discovery*, not ordinary authenticated traffic. The discovery handler uses the same envelope and ScopedPDU decoders as the owning wrappers but no longer copies their temporary byte fields. The decoded PDU still owns its values. The model takes its own engine-ID copy after validation; a configured fleet cache takes a second independent copy. The public codec API, outbound message encoding, and authentication and recovery rules do not change.
 
 ## Allocations per completed operation

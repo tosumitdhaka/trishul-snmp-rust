@@ -1,5 +1,7 @@
 # D3: borrow the fleet Ku lookup key on a new session
 
+> **Experimental result, not in the v0.2.5 candidate.** The measurements below describe the pinned treatment, not the shipping runtime. See the [final Stage D disposition](stage-d-disposition.md).
+
 A new SNMPv3 session can reuse a fleet cache entry even though it has no localized or compiled keys yet. In this case the first wrap of a GET took **one fewer Rust allocation** for authNoPriv with one fixture passphrase, or **two fewer** for AES authPriv with distinct authentication and privacy fixture passphrases. In both cases the owned, zeroizing Ku returned to the caller is still cloned. An established session bypasses this lookup, and an empty fleet cache still creates its key. This is neither a zero-allocation request nor a change to the key derivation or security protocol.
 
 ## What changed and what did not

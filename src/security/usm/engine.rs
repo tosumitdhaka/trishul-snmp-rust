@@ -262,76 +262,7 @@ impl std::fmt::Debug for KeyMaterial {
     }
 }
 
-// The map owns zeroizing material; a lookup only borrows the caller's bytes.
-// Both forms hash and compare the same typed (protocol, byte slice) pair.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct KuLookup<'a>(AuthProtocol, &'a [u8]);
-
-trait KuKeyRef {
-    fn as_lookup(&self) -> KuLookup<'_>;
-}
-
-impl KuKeyRef for KuLookup<'_> {
-    fn as_lookup(&self) -> KuLookup<'_> {
-        *self
-    }
-}
-
-#[derive(Clone)]
-struct KuCacheKey {
-    protocol: AuthProtocol,
-    material: KeyMaterial,
-}
-
-impl KuCacheKey {
-    fn new(protocol: AuthProtocol, passphrase: &[u8]) -> Self {
-        Self {
-            protocol,
-            material: KeyMaterial::new(&[passphrase]),
-        }
-    }
-}
-
-impl KuKeyRef for KuCacheKey {
-    fn as_lookup(&self) -> KuLookup<'_> {
-        // This key is constructed from exactly one length-prefixed part.
-        KuLookup(self.protocol, &self.material.0[4..])
-    }
-}
-
-impl PartialEq for dyn KuKeyRef + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_lookup() == other.as_lookup()
-    }
-}
-
-impl Eq for dyn KuKeyRef + '_ {}
-
-impl std::hash::Hash for dyn KuKeyRef + '_ {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.as_lookup().hash(state);
-    }
-}
-
-impl PartialEq for KuCacheKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_lookup() == other.as_lookup()
-    }
-}
-
-impl Eq for KuCacheKey {}
-
-impl std::hash::Hash for KuCacheKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.as_lookup().hash(state);
-    }
-}
-
-impl<'a> std::borrow::Borrow<dyn KuKeyRef + 'a> for KuCacheKey {
-    fn borrow(&self) -> &(dyn KuKeyRef + 'a) {
-        self
-    }
-}
+type KuCacheKey = (AuthProtocol, KeyMaterial);
 
 struct KuCacheInner {
     entries: HashMap<KuCacheKey, Zeroizing<Vec<u8>>>,
@@ -408,17 +339,16 @@ impl UsmKeyCache {
         protocol: AuthProtocol,
         passphrase: &[u8],
     ) -> (Zeroizing<Vec<u8>>, bool) {
-        let lookup = KuLookup(protocol, passphrase);
-        let query: &dyn KuKeyRef = &lookup;
+        let ku_key = (protocol, KeyMaterial::new(&[passphrase]));
         {
             let guard = self.inner.read_unpoisoned();
-            if let Some(ku) = guard.entries.get(query) {
+            if let Some(ku) = guard.entries.get(&ku_key) {
                 return (ku.clone(), false);
             }
         }
         let ku = password_to_ku(passphrase, protocol);
         let mut guard = self.inner.write_unpoisoned();
-        if let Some(existing) = guard.entries.get(query) {
+        if let Some(existing) = guard.entries.get(&ku_key) {
             return (existing.clone(), false);
         }
         while guard.entries.len() >= guard.capacity {
@@ -428,7 +358,6 @@ impl UsmKeyCache {
                 break;
             }
         }
-        let ku_key = KuCacheKey::new(protocol, passphrase);
         guard.order.push_back(ku_key.clone());
         guard.entries.insert(ku_key, ku.clone());
         (ku, true)
