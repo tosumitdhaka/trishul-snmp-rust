@@ -581,6 +581,9 @@ pub(crate) fn advance_local_engine(
 }
 
 #[cfg(test)]
+mod ku_cache_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
