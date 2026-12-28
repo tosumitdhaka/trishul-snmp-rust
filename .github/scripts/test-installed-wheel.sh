@@ -13,7 +13,8 @@ build="$tmp/build/bin/python"
 "$tmp/build/bin/maturin" build --release --locked \
     --manifest-path crates/trishul-snmp-py/Cargo.toml --out "$tmp/dist" --interpreter "$build"
 wheels=("$tmp/dist"/*.whl)
-test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
+test "${#wheels[@]}" -eq 1
+test -f "${wheels[0]}"
 python -m venv "$tmp/install"
 p="$tmp/install/bin/python"
 "$p" -I -m pip install --no-index --no-deps "${wheels[0]}"

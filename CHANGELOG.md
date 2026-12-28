@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Benchmarks and tests
 
 - Added a same-revision comparison of generic and production shared UDP polling. This measures two paths, not a release speedup (#24, #42). See the [benchmark methods and limitations](docs/benchmarks.md).
-- Fixed the SNMPv3 benchmark's peer setup and added release-mode checks for decoded GETs and all 200 walk rows. The candidate includes the benchmark repair and regression tests, **not** the experimental discovery, engine-ID, key-cache or plaintext encoding changes. The combined measurements could not rule out a material p99 regression; the separate plaintext experiment consistently slowed a small GET. [Evidence and disposition](docs/benchmarks/stage-d-disposition.md) (#36, #44).
+- Fixed the SNMPv3 benchmark's peer setup and added release-mode checks for decoded GETs and all 200 walk rows. The candidate includes the benchmark repair and regression tests, **not** the experimental discovery, engine-ID, key-cache or plaintext encoding changes. The combined measurements could not rule out a material p99 regression; the separate plaintext experiment consistently slowed encoding a one-varbind `noAuthNoPriv` GET. [Evidence and disposition](docs/benchmarks/stage-d-disposition.md) (#36, #44).
 
 ## [0.2.4] - 2026-12-21
 

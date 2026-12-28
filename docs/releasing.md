@@ -26,13 +26,15 @@ This runbook covers cutting a synchronized release across:
    RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly-2026-12-21 doc --lib --no-deps --all-features --locked -j 1
    cargo check --examples --all-features
    ```
-4. **Verify PyO3 bindings & package tarballs:**
+4. **Verify the installed PyO3 wheel and list the Rust package contents.** The script below uses Linux and Python 3.11+ to build and inspect the artifact. The wheel still targets Python 3.10+ through ABI3.
    ```bash
    bash .github/scripts/test-installed-wheel.sh
    cargo package --list -p trishul-snmp
    ```
 
 The wheel check installs the local artifact in a fresh virtual environment outside the checkout. It runs both binding test files, an authenticated Python V3 loopback test, and `tsnmp version` for both Rust entry points. This does not publish a package. The alias's exact registry dependency becomes installable only after the new canonical crate is published.
+
+For the unreleased v0.2.5 candidate, the [Linux wheel check](https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52367979401/job/161976480367) installed a local `cp310-abi3-manylinux_2_34_x86_64` wheel under CPython 3.11.18 and passed all 22 binding tests. A separate authenticated Python V3 test verified four loopback datagrams (discovery, known GET, timed-out multi-OID GET, known GET); invalid input added none. Both CLI entry points reported 0.2.5. This was a local artifact check, not a PyPI publication or verification on every supported platform.
 
 ## 2. Tag & Publish
 
