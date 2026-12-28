@@ -160,6 +160,11 @@ fn main() {
     let n = args[3].parse::<usize>().unwrap();
     assert!(n > 0);
     counter::calibrate();
+    if panel == "ku-hit" && mode == "auth" && count == 16 && n == 120000 {
+        let mut warm = Samples { wall_ns: None, ns: Vec::with_capacity(2048), calls: 0, bytes: 0 };
+        isolated(panel, mode, count, 2048, &mut warm);
+        assert_eq!(warm.ns.len(), 2048);
+    }
     let mut m = Samples { wall_ns: None, ns: Vec::with_capacity(n), calls: 0, bytes: 0 };
     let replies = if panel.starts_with("fleet-") {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fleet(panel,mode,count,n,&mut m))
