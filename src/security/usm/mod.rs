@@ -21,8 +21,8 @@ use zeroize::Zeroizing;
 use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::{Pdu, PduKind, StandardPduKind};
 use crate::codec::v3::{
-    MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, V3EncodeInput,
-    V3MessageRef, decode_scoped_pdu_ref, decode_v3_message_ref, encode_scoped_pdu,
+    MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, V3EncodeData,
+    V3EncodeInput, V3MessageRef, decode_scoped_pdu_ref, decode_v3_message_ref, encode_scoped_pdu,
     encode_v3_message, encode_v3_message_with_auth_offset,
 };
 use crate::error::{EngineReport, Error, ProtocolError};
@@ -621,20 +621,30 @@ impl UsmModel {
             .context_engine_id
             .as_deref()
             .unwrap_or(&engine.engine_id);
-        let mut scoped = encode_scoped_pdu(ctx_engine_id, &self.context_name, pdu)?;
-        let padded_ct: Option<Vec<u8>> = compiled.priv_cipher.as_ref().and_then(|cipher| {
-            cipher.encrypt_scoped_pdu_raw(
-                &mut scoped,
-                engine.engine_boots,
-                engine.engine_time,
-                &salt,
-            )
-        });
-        let (msg_data_slice, priv_params, wrap_octet): (&[u8], &[u8], bool) =
-            if compiled.priv_cipher.is_some() {
-                (padded_ct.as_deref().unwrap_or(&scoped), &salt[..], true)
+        let mut scoped;
+        let padded_ct;
+        let (data, priv_params): (V3EncodeData<'_>, &[u8]) =
+            if let Some(cipher) = &compiled.priv_cipher {
+                scoped = encode_scoped_pdu(ctx_engine_id, &self.context_name, pdu)?;
+                padded_ct = cipher.encrypt_scoped_pdu_raw(
+                    &mut scoped,
+                    engine.engine_boots,
+                    engine.engine_time,
+                    &salt,
+                );
+                (
+                    V3EncodeData::Ciphertext(padded_ct.as_deref().unwrap_or(&scoped)),
+                    &salt,
+                )
             } else {
-                (&scoped, &[][..], false)
+                (
+                    V3EncodeData::Plaintext {
+                        context_engine_id: ctx_engine_id,
+                        context_name: &self.context_name,
+                        pdu,
+                    },
+                    &[],
+                )
             };
 
         let auth_len = compiled.auth.tag_len();
@@ -648,8 +658,7 @@ impl UsmModel {
                 engine_time: i64::from(engine.engine_time),
                 username: self.user.username.as_bytes(),
                 priv_params,
-                msg_data_bytes: msg_data_slice,
-                msg_data_wrap_octet_string: wrap_octet,
+                data,
             },
             auth_len,
         )?;

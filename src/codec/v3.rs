@@ -80,8 +80,7 @@ pub fn encode_v3_message(
             engine_time: usm_params.engine_time,
             username: &usm_params.username,
             priv_params: &usm_params.priv_params,
-            msg_data_bytes,
-            msg_data_wrap_octet_string: false,
+            data: V3EncodeData::Encoded(msg_data_bytes),
         },
         &usm_params.auth_params,
     )?;
@@ -98,10 +97,19 @@ pub(crate) struct V3EncodeInput<'a> {
     pub engine_time: i64,
     pub username: &'a [u8],
     pub priv_params: &'a [u8],
-    pub msg_data_bytes: &'a [u8],
-    /// When `true`, `msg_data_bytes` is raw ciphertext that must be wrapped in
-    /// an `OCTET STRING` (`0x04`) TLV directly in the output buffer.
-    pub msg_data_wrap_octet_string: bool,
+    pub data: V3EncodeData<'a>,
+}
+
+/// How the existing message data should be written into the outer sequence.
+#[derive(Clone, Copy)]
+pub(crate) enum V3EncodeData<'a> {
+    Encoded(&'a [u8]),
+    Ciphertext(&'a [u8]),
+    Plaintext {
+        context_engine_id: &'a [u8],
+        context_name: &'a [u8],
+        pdu: &'a Pdu,
+    },
 }
 
 /// Encodes a full SNMPv3 message into a single `BerWriter` buffer with an
@@ -135,16 +143,23 @@ fn encode_v3_message_with_auth_offset_inner(
         engine_time,
         username,
         priv_params,
-        msg_data_bytes,
-        msg_data_wrap_octet_string,
+        data,
     } = *input;
+    let data_hint = match data {
+        V3EncodeData::Encoded(bytes) => bytes.len(),
+        V3EncodeData::Ciphertext(bytes) => bytes.len() + 4,
+        V3EncodeData::Plaintext {
+            context_engine_id,
+            context_name,
+            pdu,
+        } => scoped_body_hint(context_engine_id, context_name, pdu)?,
+    };
     let expected_body = 64
         + engine_id.len()
         + username.len()
         + auth_params.len()
         + priv_params.len()
-        + msg_data_bytes.len()
-        + if msg_data_wrap_octet_string { 4 } else { 0 };
+        + data_hint;
     let mut writer = BerWriter::with_capacity(expected_body + 16);
     writer.write_tlv_with_hint(SEQUENCE_TAG, expected_body, |w| {
         write_signed_tlv(w, INTEGER_TAG, SNMP_V3_VERSION)?;
@@ -167,12 +182,18 @@ fn encode_v3_message_with_auth_offset_inner(
                 uw.write_tlv(OCTET_STRING_TAG, priv_params)
             })
         })?;
-        if msg_data_wrap_octet_string {
-            w.write_tlv(OCTET_STRING_TAG, msg_data_bytes)?;
-        } else {
-            w.write_bytes(msg_data_bytes);
+        match data {
+            V3EncodeData::Encoded(bytes) => {
+                w.write_bytes(bytes);
+                Ok(())
+            }
+            V3EncodeData::Ciphertext(bytes) => w.write_tlv(OCTET_STRING_TAG, bytes),
+            V3EncodeData::Plaintext {
+                context_engine_id,
+                context_name,
+                pdu,
+            } => write_scoped_pdu(w, data_hint, context_engine_id, context_name, pdu),
         }
-        Ok(())
     })?;
     let (buf, tracked) = writer.into_parts();
     Ok((buf, tracked.unwrap_or(0)))
@@ -351,19 +372,37 @@ pub fn encode_scoped_pdu(
     context_name: &[u8],
     pdu: &Pdu,
 ) -> Result<Vec<u8>, ProtocolError> {
+    let hint = scoped_body_hint(engine_id, context_name, pdu)?;
+    let mut writer = BerWriter::with_capacity(hint + 16);
+    write_scoped_pdu(&mut writer, hint, engine_id, context_name, pdu)?;
+    Ok(writer.into_vec())
+}
+
+fn scoped_body_hint(
+    engine_id: &[u8],
+    context_name: &[u8],
+    pdu: &Pdu,
+) -> Result<usize, ProtocolError> {
     if pdu.kind() == crate::codec::pdu::PduKind::Trap {
         return Err(ProtocolError::new(
             "SNMPv1 Trap-PDU (0xA4) is not valid in SNMPv3",
         ));
     }
-    let expected_body = 24 + engine_id.len() + context_name.len() + pdu.varbinds().len() * 28;
-    let mut writer = BerWriter::with_capacity(expected_body + 16);
-    writer.write_tlv_with_hint(SEQUENCE_TAG, expected_body, |w| {
+    Ok(24 + engine_id.len() + context_name.len() + pdu.varbinds().len() * 28)
+}
+
+fn write_scoped_pdu(
+    writer: &mut BerWriter,
+    hint: usize,
+    engine_id: &[u8],
+    context_name: &[u8],
+    pdu: &Pdu,
+) -> Result<(), ProtocolError> {
+    writer.write_tlv_with_hint(SEQUENCE_TAG, hint, |w| {
         w.write_tlv(OCTET_STRING_TAG, engine_id)?;
         w.write_tlv(OCTET_STRING_TAG, context_name)?;
         write_pdu(w, pdu)
-    })?;
-    Ok(writer.into_vec())
+    })
 }
 
 /// Decodes a ScopedPDU, borrowing `contextEngineID` and `contextName` slices
@@ -609,8 +648,7 @@ mod tests {
                 engine_time: usm.engine_time,
                 username: &usm.username,
                 priv_params: &usm.priv_params,
-                msg_data_bytes: &scoped,
-                msg_data_wrap_octet_string: false,
+                data: V3EncodeData::Encoded(&scoped),
             },
             12,
         )
