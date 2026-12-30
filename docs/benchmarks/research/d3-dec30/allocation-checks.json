@@ -1,0 +1,212 @@
+[
+  {
+    "panel": "wrap",
+    "mode": "none",
+    "width": 16,
+    "expected_saved": 0,
+    "deltas": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "ok": true
+  },
+  {
+    "panel": "wrap",
+    "mode": "auth",
+    "width": 16,
+    "expected_saved": 0,
+    "deltas": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-hit",
+    "mode": "auth",
+    "width": 1,
+    "expected_saved": 1,
+    "deltas": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-miss",
+    "mode": "auth",
+    "width": 1,
+    "expected_saved": 0,
+    "deltas": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-hit",
+    "mode": "auth",
+    "width": 16,
+    "expected_saved": 1,
+    "deltas": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-miss",
+    "mode": "auth",
+    "width": 16,
+    "expected_saved": 0,
+    "deltas": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-hit",
+    "mode": "aes",
+    "width": 1,
+    "expected_saved": 2,
+    "deltas": [
+      2,
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-miss",
+    "mode": "aes",
+    "width": 1,
+    "expected_saved": 0,
+    "deltas": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-hit",
+    "mode": "aes",
+    "width": 16,
+    "expected_saved": 2,
+    "deltas": [
+      2,
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-miss",
+    "mode": "aes",
+    "width": 16,
+    "expected_saved": 0,
+    "deltas": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-hit",
+    "mode": "aes-same",
+    "width": 1,
+    "expected_saved": 2,
+    "deltas": [
+      2,
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-miss",
+    "mode": "aes-same",
+    "width": 1,
+    "expected_saved": 1,
+    "deltas": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-hit",
+    "mode": "aes-same",
+    "width": 16,
+    "expected_saved": 2,
+    "deltas": [
+      2,
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    "ok": true
+  },
+  {
+    "panel": "ku-miss",
+    "mode": "aes-same",
+    "width": 16,
+    "expected_saved": 1,
+    "deltas": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "ok": true
+  }
+]

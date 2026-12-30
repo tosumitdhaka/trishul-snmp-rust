@@ -1,0 +1,111 @@
+{
+  "purpose": "Unmerged isolated D3 experiment, not v0.2.5 shipping code",
+  "date_utc": "2026-12-30",
+  "branch": "research/d3-ku-cache-regression-dec30",
+  "commits": {
+    "baseline": "9a6a9eea29a91f447006821fc173e06c7259b146",
+    "common-tests": "fcfc01f56e08a943af612733fd0304effa44cd43",
+    "candidate": "8b33a269a2a0687b480b45a6075ddd063992b7fe",
+    "driver": "cea09082834e6b031cec5e60495826c338f77bbc",
+    "allocator donor": "28d6617c868985658610bffef69e00bb4c5e1d39"
+  },
+  "artifact": {
+    "url": "https://github.com/tosumitdhaka/trishul-snmp-rust/actions/runs/52664931384/artifacts/18208807336",
+    "run": 52664931384,
+    "job": 162982096643,
+    "id": 18208807336,
+    "bytes": 48322527,
+    "sha256": "d0d033669e2e4a15db96450c5ac21e1462cc88a78bfce724301eaadbc3a9390e",
+    "expires_utc": "2027-02-28T03:50:46Z"
+  },
+  "host": {
+    "os": "Ubuntu 24.04 x86_64 GNU/Linux",
+    "kernel": "7.0.0-1018-aws",
+    "cpu": "Intel Xeon 6975P-C",
+    "available_logical_cpus": 4,
+    "pinned_cpu": 0,
+    "rustc": "1.101.0 (4fe83d837 2026-12-22)",
+    "cargo": "1.101.0 (6b5fa4792 2026-12-16)"
+  },
+  "source_sha256": {
+    "A": [
+      "074afde767330c2bbea83474d26a0201cdf02ad9dc0025038482e835cd96ae07  src/security/usm/engine.rs",
+      "8403dd9bae690f9c73ce2c4e2110c2bca423e67fe64073f188ae7ffcfadf1911  src/security/usm/mod.rs",
+      "55d24e28294df075cd5632116519ed828982e435d568e51fb3d657c4f0182046  Cargo.toml",
+      "8b96d6e169374ae08b7e0272e1c0046f2c4756bca8a26d1e238345647ee55b38  Cargo.lock",
+      "2bfed90047745dd80dc920bc2db0bf4bf5d364e8b3fe39a6e50217ae98ea5e28  benches/support/usm_fixture.rs"
+    ],
+    "B": [
+      "7e8700b82f346ced710f0bd29b90a265ae8204e7584aab5feea0b781387ba030  src/security/usm/engine.rs",
+      "8403dd9bae690f9c73ce2c4e2110c2bca423e67fe64073f188ae7ffcfadf1911  src/security/usm/mod.rs",
+      "55d24e28294df075cd5632116519ed828982e435d568e51fb3d657c4f0182046  Cargo.toml",
+      "8b96d6e169374ae08b7e0272e1c0046f2c4756bca8a26d1e238345647ee55b38  Cargo.lock",
+      "2bfed90047745dd80dc920bc2db0bf4bf5d364e8b3fe39a6e50217ae98ea5e28  benches/support/usm_fixture.rs"
+    ]
+  },
+  "binary_sha256": {
+    "A-alloc": "a867fa5aaa3b604044a55d2b9d6716a8d05c5b02d5b99cb4023ffd02f4f6d8da",
+    "A-plain": "514d8dcf985f46f379feab4b60826fba99b6577be6570972eee204ef6a3c8b26",
+    "B-alloc": "d0b8a09bbc60331120a8b72e46ec76b915fa6609c6e078bf7ca0f81e5419a66c",
+    "B-plain": "6c2582739c38a68d869fd6aa05d2ab3badc9482eb86326251863763d2c303f4c"
+  },
+  "harness_sha256": [
+    "c78b985e833048c44f7d71db1483a43c1ca3dd975b0ae14babbad4cb83532860  .github/research/d3/pairs.py",
+    "9f90697aa36498085872150d6767d52a6285d88e130345eaaa74920c6e43a115  .github/research/d3/probe.rs",
+    "d76a322ca60603223348081b49f38c4a7aa6f87da97ff46f6a7552b1acff862e  .github/research/d3/run.sh"
+  ],
+  "graph_verification": "The two cargo tree files in the artifact compare byte-identically after worktree path normalization. The locked manifests and fixture have equal hashes.",
+  "functional": {
+    "baseline_usm_passed": 63,
+    "candidate_usm_passed": 64,
+    "v3_passed_per_arm": 18,
+    "v3_ignored_per_arm": 1,
+    "deterministic_wire_messages_equal": 80,
+    "ordinary_ci_run": 52664931400,
+    "ordinary_ci_passed": 12,
+    "ordinary_ci_total": 12,
+    "net_snmp_conformance": 7,
+    "python_binding_tests": 22
+  },
+  "original_run_completion": {
+    "rows": 1472,
+    "panels": 26,
+    "validated_observations": 67659264,
+    "decision": "HOLD"
+  },
+  "raw_aggregate": {
+    "rows": 1472,
+    "responses": 2079072,
+    "observations": 67659264,
+    "counts": {
+      "time": {
+        "rows": 580,
+        "observations": 33816576
+      },
+      "rss": {
+        "rows": 580,
+        "observations": 33816576
+      },
+      "alloc": {
+        "rows": 312,
+        "observations": 26112
+      }
+    },
+    "failures": 0
+  },
+  "independent_trace_reconciliation": [
+    {
+      "metrics": 182,
+      "counts": {
+        "context": 78,
+        "pass": 102,
+        "uncertain": 2
+      },
+      "rows": 1472,
+      "duration_samples_revalidated": 33816576,
+      "expected_group_count": 78,
+      "actual_group_count": 78
+    }
+  ],
+  "sanitization": "Source and binary basenames/hash values retained; host identifiers, private absolute runner paths, signed URLs, credentials, raw packets, and per-operation trace payloads omitted. Individual trace basenames are retained to locate the corresponding arrays in the original artifact. All 1472 process records and 182 summary records retained without changing measured fields. Archive data are parsed and serialized JSON records, not necessarily byte-identical encoding of raw original files."
+}
