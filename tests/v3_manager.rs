@@ -87,6 +87,34 @@ async fn v3_agent(user: &UsmUser) -> (Arc<FakeAgent>, u16) {
 }
 
 #[tokio::test]
+async fn simultaneous_cold_connections_use_independent_transports_to_the_same_peer() {
+    let u = user("two-cold", AuthProtocol::Sha256);
+    let (agent, port) = v3_agent(&u).await;
+    let (left, right) = tokio::join!(
+        Manager::connect_v3(v3_config(port, u.clone())),
+        Manager::connect_v3(v3_config(port, u)),
+    );
+    let left = left.unwrap();
+    let right = right.unwrap();
+    let (description, uptime) = tokio::join!(
+        left.get(["1.3.6.1.2.1.1.1.0"]),
+        right.get(["1.3.6.1.2.1.1.3.0"]),
+    );
+    assert_eq!(
+        description.unwrap().varbinds[0].value,
+        SnmpValue::OctetString(b"v3 agent".to_vec())
+    );
+    assert_eq!(
+        uptime.unwrap().varbinds[0].value,
+        SnmpValue::TimeTicks(12345)
+    );
+    assert_eq!(agent.received().len(), 4);
+    left.close().await;
+    right.close().await;
+    agent.stop();
+}
+
+#[tokio::test]
 async fn v3_manager_connects_and_gets() {
     let (agent, port) = v3_agent(&user("simulator", AuthProtocol::Sha256)).await;
     let manager = Manager::connect_v3(v3_config(port, user("simulator", AuthProtocol::Sha256)))

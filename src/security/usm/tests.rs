@@ -442,6 +442,15 @@ fn sha256_authed_message_rejected_with_wrong_same_protocol_key() {
 
 /// Builds a noAuth REPORT datagram for discovery/recovery parsing.
 fn discovery_report(engine_id: &[u8], boots: i64, time: i64) -> Vec<u8> {
+    discovery_report_with_context(engine_id, engine_id, boots, time)
+}
+
+fn discovery_report_with_context(
+    authoritative_id: &[u8],
+    context_id: &[u8],
+    boots: i64,
+    time: i64,
+) -> Vec<u8> {
     let report = crate::codec::pdu::Pdu::from_kind(
         PduKind::Report,
         1_i32,
@@ -453,9 +462,9 @@ fn discovery_report(engine_id: &[u8], boots: i64, time: i64) -> Vec<u8> {
         )],
     )
     .unwrap();
-    let scoped = encode_scoped_pdu(engine_id, b"", &report).unwrap();
+    let scoped = encode_scoped_pdu(context_id, b"", &report).unwrap();
     let usm = UsmSecurityParameters {
-        engine_id: engine_id.to_vec(),
+        engine_id: authoritative_id.to_vec(),
         engine_boots: boots,
         engine_time: time,
         username: Vec::new(),
@@ -471,6 +480,77 @@ fn parse_discovery_response_accepts_valid_report() {
     let bytes = discovery_report(&[0x80, 0x00, 0x01, 0x02, 0x03], 7, 9876);
     model.parse_discovery_response(&bytes, 1).unwrap();
     assert_eq!(model.peer_engine_id(), vec![0x80, 0x00, 0x01, 0x02, 0x03]);
+}
+
+#[test]
+fn discovery_retains_authoritative_id_not_scoped_context_at_both_bounds() {
+    let context_id = [0x82; 11];
+    let max = i32::MAX;
+    for n in [5, 32] {
+        let authoritative_id = vec![0x81; n];
+        for cached in [false, true] {
+            let cache = Arc::new(EngineCache::new());
+            let mut model = fresh_with(AuthProtocol::None);
+            if cached {
+                model = model.with_engine_cache(Arc::clone(&cache), "localhost".into(), 161);
+            }
+            let mut report = discovery_report_with_context(
+                &authoritative_id,
+                &context_id,
+                i64::from(max),
+                i64::from(max),
+            );
+            model.parse_discovery_response(&report, 1).unwrap();
+            report.fill(0);
+
+            let state = model.state.lock_unpoisoned();
+            assert_eq!(state.peer_engine_id, authoritative_id);
+            assert_eq!(state.peer_engine_boots, max as u32);
+            assert_eq!(state.peer_engine_time, max as u32);
+            drop(state);
+            if cached {
+                let entry = cache.get("localhost", 161).unwrap();
+                assert_eq!(entry.engine_id, authoritative_id);
+                assert_eq!(
+                    (entry.engine_boots, entry.engine_time),
+                    (max as u32, max as u32)
+                );
+            } else {
+                assert!(cache.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_rediscovery_clears_old_state_when_exchange_fails() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    type Reply<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send + 'a>>;
+    struct Offline;
+    impl RawExchange for Offline {
+        fn send_raw_and_receive<'a>(&'a self, _datagram: &'a [u8]) -> Reply<'a> {
+            Box::pin(async { Err(Error::Protocol(ProtocolError::new("fixture offline"))) })
+        }
+    }
+
+    let cache = Arc::new(EngineCache::new());
+    let host = "localhost";
+    let model =
+        fresh_with(AuthProtocol::None).with_engine_cache(Arc::clone(&cache), host.into(), 161);
+    model
+        .parse_discovery_response(&discovery_report(&[0x81; 5], 1, 7), 1)
+        .unwrap();
+    assert!(cache.get(host, 161).is_some());
+
+    let error = model.rediscover_engine(&Offline).await.unwrap_err();
+    assert!(error.to_string().contains("fixture offline"));
+    assert!(cache.get(host, 161).is_none());
+    let state = model.state.lock_unpoisoned();
+    assert!(state.peer_engine_id.is_empty());
+    assert_eq!((state.peer_engine_boots, state.peer_engine_time), (0, 0));
+    assert!(state.monotonic_ref.is_none());
 }
 
 #[test]
