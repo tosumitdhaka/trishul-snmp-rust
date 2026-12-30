@@ -139,6 +139,77 @@ fn outbound_peer_snapshot_preserves_owned_ids_and_clone_isolation() {
 }
 
 #[test]
+fn shared_adopt_and_wrap_emit_only_complete_owned_snapshots() {
+    use std::sync::Barrier;
+
+    struct Frozen;
+    impl Clock for Frozen {
+        fn monotonic(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn unix(&self) -> u64 {
+            1_700_000_000
+        }
+    }
+
+    let short = (vec![0x81; 8], 3_u32, 100_u32);
+    let long = (vec![0x82; 96], 8_u32, 400_u32);
+    let model = UsmModel::new(
+        user("simulator", AuthProtocol::Sha256),
+        Vec::new(),
+        None,
+        Arc::new(Frozen),
+        rng(),
+    );
+    let pdu = get_pdu();
+    let mut saved = Vec::new();
+    for (id, boots, time) in [&short, &long] {
+        model.adopt_engine_state(id.clone(), *boots, *time);
+        saved.push(model.wrap_pdu(&pdu).unwrap());
+    }
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..128 {
+                let (id, boots, time) = if i % 2 == 0 { &short } else { &long };
+                gate.wait();
+                model.adopt_engine_state(id.clone(), *boots, *time);
+                gate.wait();
+            }
+        });
+        let mut concurrent = Vec::with_capacity(128);
+        for _ in 0..128 {
+            gate.wait();
+            concurrent.push(model.wrap_pdu(&pdu));
+            gate.wait();
+        }
+        saved.extend(concurrent.into_iter().map(Result::unwrap));
+    });
+    // The result of the race may be either generation. Decoding only after
+    // all replacements also verifies that returned packets own their bytes.
+    let mut distinct = std::collections::HashSet::new();
+    for (i, wire) in saved.iter().enumerate() {
+        let view = decode_v3_message(wire).unwrap();
+        let params = &view.usm_params;
+        let expected = if params.engine_id == short.0 {
+            &short
+        } else {
+            &long
+        };
+        assert_eq!(&params.engine_id, &expected.0);
+        assert_eq!(params.engine_boots, i64::from(expected.1));
+        assert_eq!(params.engine_time, i64::from(expected.2));
+        if i < 2 {
+            assert_eq!(&params.engine_id, if i == 0 { &short.0 } else { &long.0 });
+        }
+        assert!(distinct.insert(view.msg_id));
+        let (context, _, actual) = decode_scoped_pdu_ref(&view.msg_data_bytes).unwrap();
+        assert_eq!(context, expected.0.as_slice());
+        assert_eq!(actual, pdu);
+    }
+}
+
+#[test]
 fn wrap_unwrap_roundtrip_auth() {
     let model = discovered();
     let raw = model.wrap_pdu(&get_pdu()).unwrap();
