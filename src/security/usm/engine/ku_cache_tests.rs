@@ -106,3 +106,52 @@ fn parallel_clear_and_insert_preserve_capacity_after_quiescence() {
     cache.clear();
     assert!(cache.is_empty());
 }
+
+#[test]
+fn borrowed_lookup_agrees_with_owned_hash_and_resolves_collisions() {
+    use super::{KuCacheKey, KuKeyRef, KuLookup};
+    use std::collections::HashMap;
+    use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
+
+    #[derive(Default)]
+    struct ConstantHasher;
+    impl Hasher for ConstantHasher {
+        fn write(&mut self, _: &[u8]) {}
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+
+    let ordinary = RandomState::new();
+    let mut colliding = HashMap::<KuCacheKey, usize, BuildHasherDefault<ConstantHasher>>::default();
+    let inputs = [
+        vec![],
+        vec![0],
+        vec![0, 0],
+        vec![0xff],
+        vec![0xff, 0],
+        vec![0x81; 255],
+        vec![0x81; 256],
+    ];
+    let protocols = [AuthProtocol::Sha1, AuthProtocol::Sha256];
+    for (i, protocol) in protocols.into_iter().enumerate() {
+        for (j, bytes) in inputs.iter().enumerate() {
+            let owned = KuCacheKey::new(protocol, bytes);
+            let query = KuLookup(protocol, bytes);
+            let borrowed: &dyn KuKeyRef = &query;
+            // The forced collision table cannot, by itself, detect unequal
+            // hashing of equal owned/borrowed views. Never log the hashes.
+            assert!(ordinary.hash_one(&owned) == ordinary.hash_one(borrowed));
+            assert!(colliding.insert(owned, i * inputs.len() + j).is_none());
+        }
+    }
+    for (i, protocol) in protocols.into_iter().enumerate() {
+        for (j, bytes) in inputs.iter().enumerate() {
+            let query = KuLookup(protocol, bytes);
+            let borrowed: &dyn KuKeyRef = &query;
+            assert_eq!(colliding.get(borrowed), Some(&(i * inputs.len() + j)));
+        }
+    }
+    let missing = KuLookup(AuthProtocol::Sha256, &[0xff, 1]);
+    assert!(!colliding.contains_key(&missing as &dyn KuKeyRef));
+}
