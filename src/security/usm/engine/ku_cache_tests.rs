@@ -90,8 +90,11 @@ fn parallel_clear_and_insert_preserve_capacity_after_quiescence() {
                     if worker == 3 {
                         cache.clear();
                     } else {
-                        let values: [&[u8]; 3] =
-                            [b"public-fixture-a", b"public-fixture-b", b"public-fixture-c"];
+                        let values: [&[u8]; 3] = [
+                            b"public-fixture-a",
+                            b"public-fixture-b",
+                            b"public-fixture-c",
+                        ];
                         let (returned, _) =
                             cache.get_or_derive(AuthProtocol::Sha256, values[(worker + round) % 3]);
                         assert!(!returned.is_empty());
