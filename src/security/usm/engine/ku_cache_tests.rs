@@ -61,3 +61,48 @@ fn shared_parallel_first_use_inserts_once_per_key() {
     );
     assert_eq!(singleton.len(), 1);
 }
+
+#[test]
+fn returned_ku_outlives_eviction_and_clear() {
+    let cache = UsmKeyCache::with_capacity(1);
+    let (returned, inserted) = cache.get_or_derive(AuthProtocol::Sha256, b"public-fixture-one");
+    assert!(inserted);
+    let (reference, inserted) = cache.get_or_derive(AuthProtocol::Sha256, b"public-fixture-one");
+    assert!(!inserted);
+    let (_, eviction_inserted) = cache.get_or_derive(AuthProtocol::Sha1, b"public-fixture-two");
+    assert!(eviction_inserted);
+    cache.clear();
+    assert!(cache.is_empty());
+    assert!(!returned.is_empty() && returned.as_slice() == reference.as_slice());
+}
+
+#[test]
+fn parallel_clear_and_insert_preserve_capacity_after_quiescence() {
+    let cache = UsmKeyCache::with_capacity(2);
+    let barrier = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let cache = &cache;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                for round in 0..8 {
+                    if worker == 3 {
+                        cache.clear();
+                    } else {
+                        let values: [&[u8]; 3] =
+                            [b"public-fixture-a", b"public-fixture-b", b"public-fixture-c"];
+                        let (returned, _) =
+                            cache.get_or_derive(AuthProtocol::Sha256, values[(worker + round) % 3]);
+                        assert!(!returned.is_empty());
+                    }
+                    assert!(cache.len() <= 2);
+                }
+            });
+        }
+    });
+    // clear() does not cancel an in-flight derivation. Only this quiescent
+    // clear is required to leave the cache empty.
+    cache.clear();
+    assert!(cache.is_empty());
+}
