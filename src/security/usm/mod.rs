@@ -22,9 +22,8 @@ use crate::codec::message::SnmpVersion;
 use crate::codec::pdu::{Pdu, PduKind, StandardPduKind};
 use crate::codec::v3::{
     MSG_FLAG_AUTH, MSG_FLAG_PRIV, MSG_FLAG_REPORTABLE, UsmSecurityParameters, V3EncodeInput,
-    V3MessageRef, decode_scoped_pdu, decode_scoped_pdu_ref, decode_v3_message,
-    decode_v3_message_ref, encode_scoped_pdu, encode_v3_message,
-    encode_v3_message_with_auth_offset,
+    V3MessageRef, decode_scoped_pdu_ref, decode_v3_message_ref, encode_scoped_pdu,
+    encode_v3_message, encode_v3_message_with_auth_offset,
 };
 use crate::error::{EngineReport, Error, ProtocolError};
 use crate::security::usm::auth::CompiledAuthKey;
@@ -1051,7 +1050,7 @@ impl UsmModel {
     }
 
     fn parse_discovery_response(&self, data: &[u8], expected_msg_id: u32) -> Result<(), Error> {
-        let view = decode_v3_message(data).map_err(|error| {
+        let view = decode_v3_message_ref(data).map_err(|error| {
             Error::Protocol(ProtocolError::new(format!(
                 "Engine discovery: invalid response: {error}"
             )))
@@ -1063,7 +1062,7 @@ impl UsmModel {
             ))));
         }
         let (_engine_id, _context, pdu) =
-            decode_scoped_pdu(&view.msg_data_bytes).map_err(|error| {
+            decode_scoped_pdu_ref(view.msg_data_bytes).map_err(|error| {
                 Error::Protocol(ProtocolError::new(format!(
                     "Engine discovery: cannot decode ScopedPDU: {error}"
                 )))
@@ -1090,9 +1089,13 @@ impl UsmModel {
         let now = self.clock.monotonic();
         {
             let mut state = self.state.lock_unpoisoned();
-            state.adopt_engine_state(p.engine_id.clone(), boots, time, now);
+            state.adopt_engine_state(p.engine_id.to_vec(), boots, time, now);
         }
-        self.store_cached_engine(p.engine_id.clone(), boots, time, now);
+        // The receive buffer goes away after discovery. Only a configured fleet
+        // cache needs an owned copy in addition to the model's peer identity.
+        if self.engine_cache.is_some() {
+            self.store_cached_engine(p.engine_id.to_vec(), boots, time, now);
+        }
         crate::log::debug!(
             engine_id_len = p.engine_id.len(),
             engine_boots = boots,
