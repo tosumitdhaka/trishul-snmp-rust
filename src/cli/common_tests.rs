@@ -67,14 +67,42 @@ fn parse_cli_security_builds_v3_noauthnopriv() {
     }
 }
 
+// Run environment-dependent assertions in a separate libtest process. A shared
+// lock would protect these two test functions but cannot protect unrelated
+// environment access inside the multithreaded test binary (including libc).
+fn ran_cli_env_fixture(test: &str, vars: &[(&str, &str)]) -> bool {
+    const CHILD: &str = "TRISHUL_SNMP_CLI_ENV_FIXTURE";
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::{test}");
+    if std::env::var(CHILD).as_deref() == Ok(test.as_str()) {
+        return false;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--test-threads=1"])
+        .env(CHILD, &test)
+        .env_remove("TSNMP_AUTH")
+        .env_remove("TSNMP_PRIV")
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "isolated fixture {test} failed");
+    // libtest exits successfully for a filter that matches zero tests. Require
+    // one executed test so a future rename cannot silently skip the assertion.
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
+        "isolated fixture {test} must execute exactly one passing test"
+    );
+    true
+}
+
 #[test]
 fn parse_cli_security_builds_v3_authpriv_from_env() {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap();
-    // SAFETY: guarded by ENV_LOCK; edition-2024 set_var is unsafe.
-    unsafe {
-        std::env::set_var("TSNMP_AUTH", "auth-secret");
-        std::env::set_var("TSNMP_PRIV", "priv-secret");
+    if ran_cli_env_fixture(
+        "parse_cli_security_builds_v3_authpriv_from_env",
+        &[("TSNMP_AUTH", "auth-secret"), ("TSNMP_PRIV", "priv-secret")],
+    ) {
+        return;
     }
     let mut security = security_args();
     security.snmp_version = "3".to_string();
@@ -99,11 +127,6 @@ fn parse_cli_security_builds_v3_authpriv_from_env() {
             );
         }
         CliSecurity::Community { .. } => panic!("expected v3 security"),
-    }
-    // SAFETY: guarded by ENV_LOCK.
-    unsafe {
-        std::env::remove_var("TSNMP_AUTH");
-        std::env::remove_var("TSNMP_PRIV");
     }
 }
 
@@ -201,11 +224,8 @@ fn parse_cli_security_rejects_local_engine_when_not_allowed() {
 
 #[test]
 fn parse_cli_security_rejects_missing_env_secret() {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap();
-    // SAFETY: guarded by ENV_LOCK.
-    unsafe {
-        std::env::remove_var("TSNMP_AUTH");
+    if ran_cli_env_fixture("parse_cli_security_rejects_missing_env_secret", &[]) {
+        return;
     }
     let mut security = security_args();
     security.snmp_version = "3".to_string();
